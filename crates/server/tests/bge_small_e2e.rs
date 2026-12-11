@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use embedroute_core::{BertConfig, BertWeights, Tokenizer, WordPieceTokenizer, max_abs_diff};
-use embedroute_gpu::{GpuBertModel, GpuContext};
+use embedroute_gpu::{GpuBertModel, GpuContext, WeightPrecision};
 use embedroute_router::{RouterConfig, SemanticRouter};
 use embedroute_server::RoutesManifest;
 use embedroute_server::backend::BertEmbedder;
@@ -49,8 +49,14 @@ fn real_bge_small_en_v1_5_matches_cpu_golden_and_routes_accurately() {
     let manifest_bytes = std::fs::read(&routes_path).expect("read routes.json");
     let manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes).expect("parse routes");
     let embedder = Arc::new(
-        BertEmbedder::from_weights(weights, tokenizer, 128, "BAAI/bge-small-en-v1.5", false)
-            .expect("init backend"),
+        BertEmbedder::from_weights(
+            weights.clone(),
+            tokenizer.clone(),
+            128,
+            "BAAI/bge-small-en-v1.5",
+            false,
+        )
+        .expect("init backend"),
     );
     let router = SemanticRouter::new(
         embedder,
@@ -88,4 +94,24 @@ fn real_bge_small_en_v1_5_matches_cpu_golden_and_routes_accurately() {
         .unwrap();
     assert!(!unrelated.matched);
     assert_eq!(unrelated.route, "general");
+
+    let f32_model = GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32)
+        .expect("upload f32 weights");
+    let f16_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
+            .expect("upload f16 packed weights");
+    assert!(f16_model.weight_bytes() < f32_model.weight_bytes());
+
+    let batch = tokenizer.encode("Compile WGSL compute shaders for Vulkan", 128);
+    let f32_emb = f32_model
+        .forward(&ctx, &batch.input_ids, &batch.attention_mask)
+        .unwrap();
+    let f16_emb = f16_model
+        .forward(&ctx, &batch.input_ids, &batch.attention_mask)
+        .unwrap();
+    let cos_sim: f32 = f32_emb.iter().zip(f16_emb.iter()).map(|(a, b)| a * b).sum();
+    assert!(
+        cos_sim > 0.999,
+        "real bge-small F16Packed cosine similarity {cos_sim} fell below 0.999"
+    );
 }

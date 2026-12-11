@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use embedroute_core::{
-    BertConfig, BertWeights, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_bias_cpu,
-    matmul_bias_f16_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,
-    pack_f16_matrix_row_major, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
+    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, Tensor, gelu_cpu,
+    layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_cpu, max_abs_diff,
+    multi_head_attention_cpu, pack_f16_matrix_row_major, rope_cpu, softmax_cpu, swiglu_cpu,
+    vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu,
-    matmul_bias_gpu, matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
+    GpuBertModel, GpuContext, GpuNomicModel, WeightPrecision, attention_gpu, gelu_gpu,
+    layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_gpu, rope_gpu, softmax_gpu,
+    swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -355,7 +357,7 @@ fn bert_forward_matches_cpu_golden_from_safetensors() {
             pooling,
         };
         let bytes = synthetic_safetensors(&cfg);
-        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg.clone()).unwrap();
         let gpu_model = GpuBertModel::from_weights(&ctx, &weights).unwrap();
 
         let cases = [
@@ -460,4 +462,194 @@ fn swiglu_matches_cpu_golden_across_shapes() {
             "swiglu ({rows}, {cols}): max_abs_diff={diff} exceeded {TOLERANCE}"
         );
     }
+}
+
+fn synthetic_nomic_safetensors(config: &NomicConfig) -> Vec<u8> {
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let make = |name: String, shape: Vec<usize>, seed: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.03 + seed)
+            .collect();
+        (name, shape, vals)
+    };
+    let h = config.hidden_size;
+    let inter = config.intermediate_size;
+    raw.push(make(
+        "embeddings.word_embeddings.weight".to_string(),
+        vec![config.vocab_size, h],
+        0.01,
+    ));
+    raw.push(make(
+        "embeddings.token_type_embeddings.weight".to_string(),
+        vec![config.type_vocab_size, h],
+        0.0,
+    ));
+    raw.push(("emb_ln.weight".to_string(), vec![h], vec![1.0; h]));
+    raw.push(("emb_ln.bias".to_string(), vec![h], vec![0.0; h]));
+
+    for i in 0..config.num_hidden_layers {
+        let s = (i as f32) * 0.005;
+        for (proj, seed) in [
+            ("attn.q_proj", s),
+            ("attn.k_proj", -s),
+            ("attn.v_proj", s * 0.5),
+            ("attn.out_proj", 0.01),
+        ] {
+            raw.push(make(
+                format!("encoder.layers.{i}.{proj}.weight"),
+                vec![h, h],
+                seed,
+            ));
+            raw.push((
+                format!("encoder.layers.{i}.{proj}.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+        }
+        raw.push((
+            format!("encoder.layers.{i}.norm1.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm1.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(make(
+            format!("encoder.layers.{i}.mlp.fc11.weight"),
+            vec![inter, h],
+            0.02,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc11.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(make(
+            format!("encoder.layers.{i}.mlp.fc12.weight"),
+            vec![inter, h],
+            -0.01,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc12.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(make(
+            format!("encoder.layers.{i}.mlp.fc2.weight"),
+            vec![h, inter],
+            -0.02,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc2.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm2.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm2.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+    }
+
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &bytes {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
+
+#[test]
+fn nomic_forward_matches_cpu_golden_from_safetensors() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let cfg = NomicConfig {
+        vocab_size: 64,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_seq_len: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+    };
+    let bytes = synthetic_nomic_safetensors(&cfg);
+    let weights = NomicWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let gpu_model = GpuNomicModel::from_weights(&ctx, &weights).unwrap();
+
+    let cases = [
+        (&[2_u32, 9, 14, 21, 3, 0][..], &[1_u32, 1, 1, 1, 1, 0][..]),
+        (
+            &[2_u32, 4, 5, 6, 7, 8, 9, 10, 3, 0][..],
+            &[1_u32, 1, 1, 1, 1, 1, 1, 1, 1, 0][..],
+        ),
+        (&[2_u32, 5, 3][..], &[1_u32, 1, 1][..]),
+    ];
+
+    for (ids, mask) in cases {
+        let expected = weights.forward_cpu(ids, mask).unwrap();
+        let actual = gpu_model.forward(&ctx, ids, mask).unwrap();
+        let diff = max_abs_diff(&expected, &actual).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "nomic forward len={}: max_abs_diff={diff} exceeded {TOLERANCE}",
+            ids.len()
+        );
+    }
+}
+
+#[test]
+fn bert_f16_packed_reduces_weight_bytes_and_preserves_cosine_similarity() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let cfg = BertConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Cls,
+    };
+    let bytes = synthetic_safetensors(&cfg);
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg.clone()).unwrap();
+    let f32_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32).unwrap();
+    let f16_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
+            .unwrap();
+
+    let expected_saved = cfg.num_hidden_layers
+        * (4 * cfg.hidden_size * cfg.hidden_size + 2 * cfg.hidden_size * cfg.intermediate_size)
+        * 2;
+    assert_eq!(
+        f32_model.weight_bytes() - f16_model.weight_bytes(),
+        expected_saved
+    );
+
+    let ids = [2_u32, 9, 14, 21, 3, 0];
+    let mask = [1_u32, 1, 1, 1, 1, 0];
+    let expected = weights.forward_cpu(&ids, &mask).unwrap();
+    let actual = f16_model.forward(&ctx, &ids, &mask).unwrap();
+    let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+    assert!(
+        cos_sim > 0.999,
+        "expected F16Packed cosine similarity > 0.999, got {cos_sim}"
+    );
 }

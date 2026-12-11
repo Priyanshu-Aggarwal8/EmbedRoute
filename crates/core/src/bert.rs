@@ -325,7 +325,7 @@ pub fn pool_cpu(
     }
 }
 
-fn load_tensor(
+pub(crate) fn load_tensor(
     st: &SafeTensors<'_>,
     candidates: &[&str],
     expected_shape: &[usize],

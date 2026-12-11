@@ -1,11 +1,13 @@
 pub mod bert;
 pub mod error;
+pub mod nomic;
 pub mod ops;
 pub mod tensor;
 pub mod tokenizer;
 
 pub use bert::{BertConfig, BertLayerWeights, BertWeights, PoolingStrategy, pool_cpu};
 pub use error::CoreError;
+pub use nomic::{NomicConfig, NomicLayerWeights, NomicWeights};
 pub use ops::{
     add_bias_cpu, f16_bits_to_f32, f32_to_f16_bits, gelu_cpu, l2_normalize_cpu, layer_norm_cpu,
     matmul_bias_cpu, matmul_bias_f16_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,

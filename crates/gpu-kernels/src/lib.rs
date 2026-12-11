@@ -4,8 +4,9 @@ pub mod context;
 pub mod dispatch;
 pub mod error;
 pub mod kernels;
+pub mod nomic;
 
-pub use bert::GpuBertModel;
+pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::GpuContext;
 pub use error::GpuError;
 pub use kernels::attention::attention_gpu;
@@ -16,3 +17,4 @@ pub use kernels::rope::rope_gpu;
 pub use kernels::softmax::softmax_gpu;
 pub use kernels::swiglu::swiglu_gpu;
 pub use kernels::vec_add::vec_add_gpu;
+pub use nomic::GpuNomicModel;
