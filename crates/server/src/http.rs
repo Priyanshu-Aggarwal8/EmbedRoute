@@ -1,33 +1,49 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use embedroute_router::{RouteDecision, SemanticRouter, TextEmbedder};
+use embedroute_router::{RouteDecision, TextEmbedder};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::BertEmbedder;
-use crate::{HotRouter, RoutesManifest, apply_matryoshka, build_router_from_manifest};
+use crate::{
+    HotRouter, RoutesManifest, ServerRuntime, apply_matryoshka, build_router_from_manifest,
+    encode_f32_base64, verify_bearer,
+};
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
     pub router: HotRouter,
     pub embedder: Arc<BertEmbedder>,
     pub routes_path: Option<PathBuf>,
+    pub runtime: ServerRuntime,
 }
 
 impl AppState {
-    pub fn new(router: Arc<SemanticRouter>, embedder: Arc<BertEmbedder>) -> Self {
+    pub fn new(router: impl Into<HotRouter>, embedder: Arc<BertEmbedder>) -> Self {
         Self {
-            router: HotRouter::new(router),
+            router: router.into(),
             embedder,
             routes_path: None,
+            runtime: ServerRuntime::default(),
         }
+    }
+
+    pub fn with_runtime(mut self, runtime: ServerRuntime) -> Self {
+        self.runtime = runtime;
+        self
     }
 }
 
@@ -63,13 +79,49 @@ pub struct EmbeddingsRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingValue {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+impl EmbeddingValue {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Float(v) => v.len(),
+            Self::Base64(s) => s.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_floats(&self) -> Option<&[f32]> {
+        match self {
+            Self::Float(v) => Some(v),
+            Self::Base64(_) => None,
+        }
+    }
+
+    pub fn as_base64(&self) -> Option<&str> {
+        match self {
+            Self::Float(_) => None,
+            Self::Base64(s) => Some(s),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EmbeddingItem {
     pub object: String,
     pub index: usize,
-    pub embedding: Vec<f32>,
+    pub embedding: EmbeddingValue,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,12 +182,114 @@ struct ErrorBody {
 pub fn build_http_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_context_middleware,
+        ))
         .with_state(state)
+}
+
+async fn request_context_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let req_id_name = HeaderName::from_static("x-request-id");
+    let req_id = req
+        .headers()
+        .get(&req_id_name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("er-{}", NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)));
+
+    if req.uri().path().starts_with("/v1/")
+        && state.runtime.api_key.is_some()
+        && !verify_bearer(
+            state.runtime.api_key.as_deref(),
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+        )
+    {
+        let mut res = (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "unauthorized".to_string(),
+            }),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&req_id) {
+            res.headers_mut().insert(req_id_name, val);
+        }
+        return res;
+    }
+
+    let mut res = next.run(req).await;
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        res.headers_mut().insert(req_id_name, val);
+    }
+    res
+}
+
+async fn run_guarded<T, Fut>(
+    state: &AppState,
+    work: Fut,
+) -> Result<T, (StatusCode, Json<ErrorBody>)>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, (StatusCode, Json<ErrorBody>)>> + Send,
+{
+    let _permit = match &state.runtime.inflight {
+        Some(sem) => Some(sem.clone().try_acquire_owned().map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorBody {
+                    error: "server inference queue is full".to_string(),
+                }),
+            )
+        })?),
+        None => None,
+    };
+
+    match state.runtime.request_timeout {
+        Some(dur) => tokio::time::timeout(dur, work).await.map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorBody {
+                    error: "request timed out".to_string(),
+                }),
+            )
+        })?,
+        None => work.await,
+    }
+}
+
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    match state.router.current() {
+        Ok(rt) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "utterances": rt.num_utterances(),
+                "dim": state.embedder.dim(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "error": err.to_string(),
+            })),
+        ),
+    }
 }
 
 async fn reload_routes(
@@ -314,6 +468,20 @@ async fn embeddings(
         ));
     }
 
+    let as_base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(other) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: format!(
+                        "unsupported encoding_format '{other}', expected 'float' or 'base64'"
+                    ),
+                }),
+            ));
+        }
+    };
     let dimensions = req.dimensions;
     let model_dim = state.embedder.dim();
     if let Some(d) = dimensions
@@ -332,39 +500,49 @@ async fn embeddings(
         .unwrap_or_else(|| state.embedder.model_name().to_string());
     let embedder = state.embedder.clone();
 
-    let (data, total_tokens) = tokio::task::spawn_blocking(move || {
-        let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
-        let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-        let raw_vectors = embedder.embed_batch(&refs).map_err(|err| {
+    let (data, total_tokens) = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
+            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let raw_vectors = embedder.embed_batch(&refs).map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: err.to_string(),
+                    }),
+                )
+            })?;
+            let vectors = apply_matryoshka(raw_vectors, dimensions, model_dim)
+                .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+            let items = vectors
+                .into_iter()
+                .enumerate()
+                .map(|(index, vec_vals)| {
+                    let embedding = if as_base64 {
+                        EmbeddingValue::Base64(encode_f32_base64(&vec_vals))
+                    } else {
+                        EmbeddingValue::Float(vec_vals)
+                    };
+                    EmbeddingItem {
+                        object: "embedding".to_string(),
+                        index,
+                        embedding,
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, (StatusCode, Json<ErrorBody>)>((items, tokens))
+        })
+        .await
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
-                    error: err.to_string(),
+                    error: e.to_string(),
                 }),
             )
-        })?;
-        let vectors = apply_matryoshka(raw_vectors, dimensions, model_dim)
-            .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
-        let items = vectors
-            .into_iter()
-            .enumerate()
-            .map(|(index, embedding)| EmbeddingItem {
-                object: "embedding".to_string(),
-                index,
-                embedding,
-            })
-            .collect::<Vec<_>>();
-        Ok::<_, (StatusCode, Json<ErrorBody>)>((items, tokens))
+        })?
     })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
-        )
-    })??;
+    .await?;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(
@@ -401,27 +579,30 @@ async fn route(
     let top_k = req.top_k;
     match req.input {
         EmbeddingInput::Single(input) => {
-            let decision = tokio::task::spawn_blocking(move || match top_k {
-                Some(k) => router.route_with_top_k(&input, k),
-                None => router.route(&input),
+            let decision = run_guarded(&state, async move {
+                tokio::task::spawn_blocking(move || match top_k {
+                    Some(k) => router.route_with_top_k(&input, k),
+                    None => router.route(&input),
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })
             })
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: e.to_string(),
-                    }),
-                )
-            })?
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: e.to_string(),
-                    }),
-                )
-            })?;
+            .await?;
 
             tracing::info!(
                 endpoint = "/v1/route",
@@ -444,30 +625,33 @@ async fn route(
                     }),
                 ));
             }
-            let decisions = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-                match top_k {
-                    Some(k) => router.route_batch_with_top_k(&refs, k),
-                    None => router.route_batch(&refs),
-                }
+            let decisions = run_guarded(&state, async move {
+                tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+                    match top_k {
+                        Some(k) => router.route_batch_with_top_k(&refs, k),
+                        None => router.route_batch(&refs),
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })
             })
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: e.to_string(),
-                    }),
-                )
-            })?
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: e.to_string(),
-                    }),
-                )
-            })?;
+            .await?;
 
             tracing::info!(
                 endpoint = "/v1/route",

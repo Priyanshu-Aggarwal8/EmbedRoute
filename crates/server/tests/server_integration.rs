@@ -7,13 +7,17 @@ use embedroute_core::{
     BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, WordPieceTokenizer,
 };
 use embedroute_gpu::WeightPrecision;
-use embedroute_router::{RouteDecision, RouteDefinition, RouterConfig, SemanticRouter};
+use embedroute_router::{
+    RouteDecision, RouteDefinition, RouterConfig, SemanticRouter, TextEmbedder,
+};
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::grpc::{
-    EmbedRouteGrpcService, GrpcEmbedRequest, GrpcEmbedResponse, GrpcRouteBatchRequest,
-    GrpcRouteBatchResponse, GrpcRouteRequest, JsonCodec,
+    EmbedRouteGrpcService, GrpcEmbedRequest, GrpcEmbedResponse, GrpcHealthRequest,
+    GrpcHealthResponse, GrpcHealthService, GrpcRouteBatchRequest, GrpcRouteBatchResponse,
+    GrpcRouteRequest, JsonCodec,
 };
 use embedroute_server::http::{AppState, EmbeddingsResponse, build_http_router};
+use embedroute_server::{ServerRuntime, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tonic::transport::{Endpoint, Server as TonicServer, server::TcpIncoming};
@@ -664,6 +668,8 @@ async fn matryoshka_dimensions_and_router_metrics_work_over_http_and_grpc() {
     assert_eq!(mrl.data[0].embedding.len(), 8);
     let norm: f32 = mrl.data[0]
         .embedding
+        .as_floats()
+        .unwrap()
         .iter()
         .map(|x| x * x)
         .sum::<f32>()
@@ -751,5 +757,157 @@ async fn matryoshka_dimensions_and_router_metrics_work_over_http_and_grpc() {
         .sum::<f32>()
         .sqrt();
     assert!((g_norm - 1.0).abs() < 1e-4);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn readyz_base64_request_id_bearer_auth_backpressure_and_grpc_health_work() {
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        api_key: Some(Arc::from("test-secret")),
+        inflight: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        request_timeout: None,
+    };
+    let app = build_http_router(
+        AppState::new(router.clone(), embedder.clone()).with_runtime(runtime.clone()),
+    );
+
+    let ready_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .header("x-request-id", "trace-42")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_res.status(), StatusCode::OK);
+    assert_eq!(ready_res.headers().get("x-request-id").unwrap(), "trace-42");
+
+    let unauth_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+    assert!(unauth_res.headers().get("x-request-id").is_some());
+
+    let b64_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-secret")
+                .body(Body::from(
+                    r#"{"input":"billing invoice","encoding_format":"base64"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b64_res.status(), StatusCode::OK);
+    let b64_bytes = axum::body::to_bytes(b64_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let b64_json: EmbeddingsResponse = serde_json::from_slice(&b64_bytes).unwrap();
+    let expected_vec = embedder.embed("billing invoice").unwrap();
+    assert_eq!(
+        b64_json.data[0].embedding.as_base64().unwrap(),
+        encode_f32_base64(&expected_vec)
+    );
+
+    let saturated_runtime = ServerRuntime {
+        api_key: None,
+        inflight: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        request_timeout: None,
+    };
+    let saturated_app = build_http_router(
+        AppState::new(router.clone(), embedder.clone()).with_runtime(saturated_runtime),
+    );
+    let full_res = saturated_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let grpc_svc = EmbedRouteGrpcService::new(router.clone(), embedder).with_runtime(runtime);
+    let grpc_health = GrpcHealthService::new(router);
+    let server_handle = tokio::spawn(async move {
+        TonicServer::builder()
+            .add_service(grpc_svc)
+            .add_service(grpc_health)
+            .serve_with_incoming(TcpIncoming::from(listener))
+            .await
+            .unwrap();
+    });
+    let uri = format!("http://{addr}");
+    let channel = Endpoint::from_shared(uri).unwrap().connect().await.unwrap();
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.unwrap();
+
+    let health_resp: GrpcHealthResponse = client
+        .unary(
+            tonic::Request::new(GrpcHealthRequest::default()),
+            PathAndQuery::from_static("/grpc.health.v1.Health/Check"),
+            JsonCodec::<GrpcHealthRequest, GrpcHealthResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(health_resp.status, "SERVING");
+
+    client.ready().await.unwrap();
+    let denied = client
+        .unary(
+            tonic::Request::new(GrpcRouteRequest {
+                input: "billing invoice".to_string(),
+                top_k: None,
+            }),
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Route"),
+            JsonCodec::<GrpcRouteRequest, RouteDecision>::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+
+    client.ready().await.unwrap();
+    let mut authed_req = tonic::Request::new(GrpcRouteRequest {
+        input: "billing invoice".to_string(),
+        top_k: None,
+    });
+    authed_req
+        .metadata_mut()
+        .insert("authorization", "Bearer test-secret".parse().unwrap());
+    let authed_resp: RouteDecision = client
+        .unary(
+            authed_req,
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Route"),
+            JsonCodec::<GrpcRouteRequest, RouteDecision>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(authed_resp.route, "billing");
+
     server_handle.abort();
 }

@@ -6,6 +6,7 @@ pub mod http;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use embedroute_core::{
     AnyTokenizer, BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy,
@@ -14,6 +15,7 @@ use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use tonic::transport::{Server as TonicServer, server::TcpIncoming};
 
 #[derive(Debug, Error)]
@@ -69,6 +71,85 @@ impl From<Arc<SemanticRouter>> for HotRouter {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct ServerRuntime {
+    pub request_timeout: Option<Duration>,
+    pub inflight: Option<Arc<Semaphore>>,
+    pub api_key: Option<Arc<str>>,
+}
+
+impl ServerRuntime {
+    pub fn from_config(cfg: &ServerConfig) -> Self {
+        Self {
+            request_timeout: cfg
+                .request_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            inflight: cfg
+                .max_inflight
+                .filter(|&cap| cap > 0)
+                .map(|cap| Arc::new(Semaphore::new(cap))),
+            api_key: cfg
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Arc::from),
+        }
+    }
+}
+
+pub fn verify_bearer(expected: Option<&str>, header_val: Option<&str>) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let Some(raw) = header_val else {
+        return false;
+    };
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .unwrap_or(raw)
+        .trim();
+    let a = token.as_bytes();
+    let b = exp.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn encode_f32_base64(values: &[f32]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub http_addr: String,
@@ -97,6 +178,12 @@ pub struct ServerConfig {
     pub semantic_cache_threshold: Option<f32>,
     #[serde(default)]
     pub route_index_path: Option<PathBuf>,
+    #[serde(default)]
+    pub max_inflight: Option<usize>,
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,16 +402,36 @@ pub async fn serve_dual_with_routes_path(
     embedder: Arc<backend::BertEmbedder>,
     routes_path: Option<PathBuf>,
 ) -> Result<(), ServerError> {
+    serve_dual_with_runtime(
+        http_addr,
+        grpc_addr,
+        router,
+        embedder,
+        routes_path,
+        ServerRuntime::default(),
+    )
+    .await
+}
+
+pub async fn serve_dual_with_runtime(
+    http_addr: SocketAddr,
+    grpc_addr: SocketAddr,
+    router: Arc<SemanticRouter>,
+    embedder: Arc<backend::BertEmbedder>,
+    routes_path: Option<PathBuf>,
+    runtime: ServerRuntime,
+) -> Result<(), ServerError> {
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
 
     let hot_router = HotRouter::new(router);
-    let app = http::build_http_router(http::AppState {
-        router: hot_router.clone(),
-        embedder: embedder.clone(),
-        routes_path,
-    });
-    let grpc_svc = grpc::EmbedRouteGrpcService::new(hot_router, embedder);
+    let mut app_state =
+        http::AppState::new(hot_router.clone(), embedder.clone()).with_runtime(runtime.clone());
+    app_state.routes_path = routes_path;
+    let app = http::build_http_router(app_state);
+    let grpc_svc =
+        grpc::EmbedRouteGrpcService::new(hot_router.clone(), embedder).with_runtime(runtime);
+    let grpc_health = grpc::GrpcHealthService::new(hot_router);
 
     let http_task = async move {
         axum::serve(http_listener, app)
@@ -335,6 +442,7 @@ pub async fn serve_dual_with_routes_path(
     let grpc_task = async move {
         TonicServer::builder()
             .add_service(grpc_svc)
+            .add_service(grpc_health)
             .serve_with_incoming_shutdown(TcpIncoming::from(grpc_listener), shutdown_signal())
             .await
             .map_err(ServerError::Tonic)
@@ -367,5 +475,21 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_f32_base64_and_verifies_bearer() {
+        let encoded = encode_f32_base64(&[1.0]);
+        assert_eq!(encoded, "AACAPw==");
+        assert!(verify_bearer(Some("secret-123"), Some("Bearer secret-123")));
+        assert!(verify_bearer(Some("secret-123"), Some("bearer secret-123")));
+        assert!(!verify_bearer(Some("secret-123"), Some("Bearer wrong")));
+        assert!(!verify_bearer(Some("secret-123"), None));
+        assert!(verify_bearer(None, None));
     }
 }

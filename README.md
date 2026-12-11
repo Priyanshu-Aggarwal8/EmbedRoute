@@ -6,7 +6,7 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 - Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`, `roberta` / `xlm-roberta`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
 - Keep every tensor operation explicit and readable: flat row-major `f32` storage (plus optional packed `f16` linear weights), CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
-- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/routes/reload`, `/v1/models`, `/metrics`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`: `Embed`, `Route`, `RouteBatch`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, and an automatic micro-batcher.
+- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/routes/reload`, `/v1/models`, `/metrics`, `/healthz`, `/readyz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`: `Embed`, `Route`, `RouteBatch`, plus `grpc.health.v1.Health/Check`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, persistent binary route index (`routes.idx`), and an automatic micro-batcher.
 
 ## Workspace structure
 
@@ -44,12 +44,23 @@ export EMBEDROUTE_EXACT_CACHE_CAP=1024         # optional L1 exact cache capacit
 export EMBEDROUTE_SEMANTIC_CACHE_CAP=0         # optional L1.5 semantic cache capacity override
 export EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD=0.96
 export EMBEDROUTE_ROUTE_INDEX=""               # optional binary route index cache path (e.g. routes.idx)
+export EMBEDROUTE_MAX_INFLIGHT=64              # optional bounded concurrent requests (429 when full)
+export EMBEDROUTE_REQUEST_TIMEOUT_MS=30000     # optional per-request timeout in ms (504 on expiry)
+export EMBEDROUTE_API_KEY=""                   # optional Bearer token protecting /v1/* and gRPC RPCs
 export EMBEDROUTE_HTTP_ADDR=0.0.0.0:8080
 export EMBEDROUTE_GRPC_ADDR=0.0.0.0:50051
-cargo run -p embedroute-server --release
+cargo run -p embedroute-server --release -- serve
 ```
 
-A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` / `roberta` when loading checkpoints without `config.json`. HTTP `POST /v1/embeddings` and gRPC `Embed` also support OpenAI-compatible Matryoshka `dimensions` truncation + L2 re-normalization.
+Built-in CLI subcommands (`serve` default, `verify`, `eval-routes`, `bench [iters]`):
+
+```bash
+embedroute-server verify                       # compare CPU golden reference vs active GPU backend
+embedroute-server eval-routes                  # evaluate routes.json utterances against loaded model
+embedroute-server bench 50                     # measure p50/p95 single-request latency & throughput
+```
+
+A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` / `roberta` when loading checkpoints without `config.json`. HTTP `POST /v1/embeddings` supports OpenAI-compatible Matryoshka `dimensions` and `encoding_format` (`float` or `base64`), and every HTTP response carries an `x-request-id` correlation header.
 
 ### Docker
 
@@ -101,7 +112,9 @@ cargo install naga-cli --locked --version 31.0.1
 ## Documentation
 
 - [Architecture overview](ARCHITECTURE.md)
-- [Roadmap to 1.0.0](ROADMAP.md)
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md)
+- [Roadmap](ROADMAP.md)
 - [Domain glossary](GLOSSARY.md)
 - [Architecture decision records](docs/adr)
 - [Tracer-bullet tickets](docs/tickets)

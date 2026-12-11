@@ -1,23 +1,19 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
-use embedroute_core::PoolingStrategy;
-use embedroute_server::{ServerConfig, load_server_components_auto, serve_dual_with_routes_path};
+use embedroute_core::{AnyTokenizer, ModelWeights, PoolingStrategy, max_abs_diff};
+use embedroute_router::TextEmbedder;
+use embedroute_server::backend::BertEmbedder;
+use embedroute_server::{
+    RoutesManifest, ServerConfig, ServerRuntime, load_server_components_auto,
+    parse_weight_precision, resolve_model_config, serve_dual_with_runtime,
+};
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
+fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
     let Some(model_path) = std::env::var_os("EMBEDROUTE_MODEL").map(PathBuf::from) else {
-        tracing::info!(
-            "set EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, and EMBEDROUTE_ROUTES to start the server"
-        );
-        return;
+        return Ok(None);
     };
     let vocab_path = if let Some(p) = std::env::var_os("EMBEDROUTE_VOCAB").map(PathBuf::from) {
         p
@@ -26,19 +22,20 @@ async fn main() {
     } else if model_path.with_file_name("vocab.txt").is_file() {
         model_path.with_file_name("vocab.txt")
     } else {
-        tracing::error!(
+        return Err(
             "EMBEDROUTE_VOCAB is required (no tokenizer.json or vocab.txt beside model)"
+                .to_string(),
         );
-        std::process::exit(1);
     };
-    let Some(routes_path) = std::env::var_os("EMBEDROUTE_ROUTES").map(PathBuf::from) else {
-        tracing::error!("EMBEDROUTE_ROUTES is required");
-        std::process::exit(1);
+    let routes_path = match std::env::var_os("EMBEDROUTE_ROUTES").map(PathBuf::from) {
+        Some(p) => p,
+        None if !require_routes => PathBuf::new(),
+        None => return Err("EMBEDROUTE_ROUTES is required".to_string()),
     };
 
-    let http_addr_str =
+    let http_addr =
         std::env::var("EMBEDROUTE_HTTP_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let grpc_addr_str =
+    let grpc_addr =
         std::env::var("EMBEDROUTE_GRPC_ADDR").unwrap_or_else(|_| "0.0.0.0:50051".to_string());
     let force_cpu = std::env::var("EMBEDROUTE_BACKEND")
         .map(|v| v.eq_ignore_ascii_case("cpu"))
@@ -69,22 +66,10 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(2);
-    let query_prefix = std::env::var("EMBEDROUTE_QUERY_PREFIX").ok();
-    let document_prefix = std::env::var("EMBEDROUTE_DOC_PREFIX").ok();
-    let exact_cache_capacity = std::env::var("EMBEDROUTE_EXACT_CACHE_CAP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let semantic_cache_capacity = std::env::var("EMBEDROUTE_SEMANTIC_CACHE_CAP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let semantic_cache_threshold = std::env::var("EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok());
-    let route_index_path = std::env::var_os("EMBEDROUTE_ROUTE_INDEX").map(PathBuf::from);
 
-    let cfg = ServerConfig {
-        http_addr: http_addr_str.clone(),
-        grpc_addr: grpc_addr_str.clone(),
+    Ok(Some(ServerConfig {
+        http_addr,
+        grpc_addr,
         model_path,
         vocab_path,
         routes_path,
@@ -97,21 +82,248 @@ async fn main() {
         model_name,
         batch_max_size,
         batch_window_ms,
-        query_prefix,
-        document_prefix,
-        exact_cache_capacity,
-        semantic_cache_capacity,
-        semantic_cache_threshold,
-        route_index_path,
+        query_prefix: std::env::var("EMBEDROUTE_QUERY_PREFIX").ok(),
+        document_prefix: std::env::var("EMBEDROUTE_DOC_PREFIX").ok(),
+        exact_cache_capacity: std::env::var("EMBEDROUTE_EXACT_CACHE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        semantic_cache_capacity: std::env::var("EMBEDROUTE_SEMANTIC_CACHE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        semantic_cache_threshold: std::env::var("EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok()),
+        route_index_path: std::env::var_os("EMBEDROUTE_ROUTE_INDEX").map(PathBuf::from),
+        max_inflight: std::env::var("EMBEDROUTE_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        request_timeout_ms: std::env::var("EMBEDROUTE_REQUEST_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+        api_key: std::env::var("EMBEDROUTE_API_KEY").ok(),
+    }))
+}
+
+fn build_verify_embedder(
+    cfg: &ServerConfig,
+    weights: ModelWeights,
+    tokenizer: Arc<AnyTokenizer>,
+    force_cpu: bool,
+) -> Result<BertEmbedder, String> {
+    let precision = parse_weight_precision(&cfg.precision).map_err(|e| e.to_string())?;
+    BertEmbedder::from_model_weights(
+        weights,
+        tokenizer,
+        cfg.max_seq_len,
+        &cfg.model_name,
+        precision,
+        force_cpu,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
+    let model_cfg = resolve_model_config(cfg).map_err(|e| e.to_string())?;
+    let arch = model_cfg.arch_name();
+    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_cfg)
+        .map_err(|e| e.to_string())?;
+    let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path).map_err(|e| e.to_string())?);
+    let cpu = build_verify_embedder(cfg, weights.clone(), tokenizer.clone(), true)?;
+    let target = build_verify_embedder(cfg, weights, tokenizer, cfg.force_cpu)?;
+
+    let prompt = "EmbedRoute hardware-agnostic verification prompt";
+    let expected = cpu.embed(prompt).map_err(|e| e.to_string())?;
+    let actual = target.embed(prompt).map_err(|e| e.to_string())?;
+    let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+    let diff = max_abs_diff(&expected, &actual).map_err(|e| e.to_string())?;
+    let min_cos = if cfg.precision.eq_ignore_ascii_case("i8")
+        || cfg.precision.eq_ignore_ascii_case("i8_packed")
+    {
+        0.99_f32
+    } else {
+        0.999_f32
     };
+    let report = serde_json::json!({
+        "model": target.model_name(),
+        "arch": arch,
+        "backend": target.backend_kind(),
+        "adapter": target.adapter_name(),
+        "precision": target.precision_kind(),
+        "dim": target.dim(),
+        "cosine_similarity": cos_sim,
+        "max_abs_diff": diff,
+        "passed": cos_sim >= min_cos,
+    });
+    println!("{report}");
+    if cos_sim < min_cos {
+        return Err(format!(
+            "cosine similarity {cos_sim} below threshold {min_cos}"
+        ));
+    }
+    Ok(())
+}
+
+fn run_eval_routes(cfg: &ServerConfig) -> Result<(), String> {
+    let (router, embedder) = load_server_components_auto(cfg).map_err(|e| e.to_string())?;
+    let manifest_bytes = std::fs::read(&cfg.routes_path).map_err(|e| e.to_string())?;
+    let manifest: RoutesManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| e.to_string())?;
+
+    let mut total = 0_usize;
+    let mut correct = 0_usize;
+    let start = Instant::now();
+    for route in &manifest.routes {
+        for utterance in &route.utterances {
+            total += 1;
+            let decision = router.route(utterance).map_err(|e| e.to_string())?;
+            if decision.matched && decision.route == route.name {
+                correct += 1;
+            }
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let accuracy = if total == 0 {
+        0.0
+    } else {
+        correct as f64 / total as f64
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "model": embedder.model_name(),
+            "backend": embedder.backend_kind(),
+            "precision": embedder.precision_kind(),
+            "routes": manifest.routes.len(),
+            "utterances": total,
+            "correct": correct,
+            "accuracy": accuracy,
+            "elapsed_ms": elapsed_ms,
+        })
+    );
+    Ok(())
+}
+
+fn run_bench(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
+    let model_cfg = resolve_model_config(cfg).map_err(|e| e.to_string())?;
+    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_cfg)
+        .map_err(|e| e.to_string())?;
+    let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path).map_err(|e| e.to_string())?);
+    let embedder = build_verify_embedder(cfg, weights, tokenizer, cfg.force_cpu)?;
+    let iters = iters.max(1);
+    let sample = "Compile hardware-agnostic WGSL compute shaders on Vulkan and Metal";
+
+    for _ in 0..3 {
+        let _ = embedder.embed(sample).map_err(|e| e.to_string())?;
+    }
+
+    let mut samples_ms = Vec::with_capacity(iters);
+    let wall_start = Instant::now();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let _ = embedder.embed(sample).map_err(|e| e.to_string())?;
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let total_secs = wall_start.elapsed().as_secs_f64().max(1e-9);
+    samples_ms.sort_by(f64::total_cmp);
+    let p50 = samples_ms[samples_ms.len() / 2];
+    let p95 = samples_ms[(samples_ms.len() * 95 / 100).min(samples_ms.len() - 1)];
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "model": embedder.model_name(),
+            "backend": embedder.backend_kind(),
+            "adapter": embedder.adapter_name(),
+            "precision": embedder.precision_kind(),
+            "iters": iters,
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "vec_per_sec": (iters as f64) / total_secs,
+        })
+    );
+    Ok(())
+}
+
+fn print_usage() {
+    println!(
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | --help]\n\
+         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8)"
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let mut args = std::env::args().skip(1);
+    let subcmd = args.next();
+    if matches!(subcmd.as_deref(), Some("help" | "--help" | "-h")) {
+        print_usage();
+        return;
+    }
+
+    let require_routes = matches!(subcmd.as_deref(), None | Some("serve" | "eval-routes"));
+    let cfg = match load_config_from_env(require_routes) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            tracing::info!(
+                "set EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, and EMBEDROUTE_ROUTES to start the server"
+            );
+            return;
+        }
+        Err(msg) => {
+            tracing::error!("{msg}");
+            std::process::exit(1);
+        }
+    };
+
+    match subcmd.as_deref() {
+        Some("verify") => {
+            if let Err(err) = run_verify(&cfg) {
+                tracing::error!(error = %err, "verification failed");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("eval-routes") => {
+            if let Err(err) = run_eval_routes(&cfg) {
+                tracing::error!(error = %err, "route evaluation failed");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("bench") => {
+            let iters = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            if let Err(err) = run_bench(&cfg, iters) {
+                tracing::error!(error = %err, "benchmark failed");
+                std::process::exit(1);
+            }
+            return;
+        }
+        None | Some("serve") => {}
+        Some(other) => {
+            tracing::error!("unknown subcommand '{other}'");
+            print_usage();
+            std::process::exit(1);
+        }
+    }
 
     let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {
         tracing::error!(error = %e, "failed to load model or routes");
         std::process::exit(1);
     });
 
-    let http_addr: SocketAddr = http_addr_str.parse().expect("valid HTTP address");
-    let grpc_addr: SocketAddr = grpc_addr_str.parse().expect("valid gRPC address");
+    let http_addr: SocketAddr = cfg.http_addr.parse().expect("valid HTTP address");
+    let grpc_addr: SocketAddr = cfg.grpc_addr.parse().expect("valid gRPC address");
+    let runtime = ServerRuntime::from_config(&cfg);
 
     tracing::info!(
         %http_addr,
@@ -120,15 +332,17 @@ async fn main() {
         arch = embedder.arch_kind(),
         precision = embedder.precision_kind(),
         adapter = embedder.adapter_name(),
+        auth_enabled = runtime.api_key.is_some(),
         "starting embedroute dual HTTP/gRPC server"
     );
 
-    if let Err(err) = serve_dual_with_routes_path(
+    if let Err(err) = serve_dual_with_runtime(
         http_addr,
         grpc_addr,
         router,
         embedder,
         Some(cfg.routes_path),
+        runtime,
     )
     .await
     {

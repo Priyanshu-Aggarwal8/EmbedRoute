@@ -15,8 +15,8 @@ use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
 use tower::Service;
 
-use crate::HotRouter;
 use crate::backend::BertEmbedder;
+use crate::{HotRouter, ServerRuntime, verify_bearer};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct GrpcEmbedRequest {
@@ -49,6 +49,17 @@ pub struct GrpcRouteBatchRequest {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct GrpcRouteBatchResponse {
     pub decisions: Vec<RouteDecision>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct GrpcHealthRequest {
+    #[serde(default)]
+    pub service: String,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct GrpcHealthResponse {
+    pub status: String,
 }
 
 #[derive(Debug)]
@@ -116,9 +127,56 @@ where
 }
 
 #[derive(Clone)]
+pub struct GrpcHealthService {
+    router: HotRouter,
+}
+
+impl GrpcHealthService {
+    pub fn new(router: impl Into<HotRouter>) -> Self {
+        Self {
+            router: router.into(),
+        }
+    }
+}
+
+impl NamedService for GrpcHealthService {
+    const NAME: &'static str = "grpc.health.v1.Health";
+}
+
+impl Service<http::Request<Body>> for GrpcHealthService {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        let router = self.router.clone();
+        match req.uri().path() {
+            "/grpc.health.v1.Health/Check" => {
+                let svc = HealthRpc { router };
+                let mut grpc = tonic::server::Grpc::new(JsonCodec::<
+                    GrpcHealthResponse,
+                    GrpcHealthRequest,
+                >::default());
+                Box::pin(async move { Ok(grpc.unary(svc, req).await) })
+            }
+            _ => Box::pin(async move {
+                let mut res = http::Response::new(Body::empty());
+                *res.status_mut() = http::StatusCode::NOT_FOUND;
+                Ok(res)
+            }),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct EmbedRouteGrpcService {
     router: HotRouter,
     embedder: Arc<BertEmbedder>,
+    runtime: ServerRuntime,
 }
 
 impl EmbedRouteGrpcService {
@@ -126,7 +184,47 @@ impl EmbedRouteGrpcService {
         Self {
             router: router.into(),
             embedder,
+            runtime: ServerRuntime::default(),
         }
+    }
+
+    pub fn with_runtime(mut self, runtime: ServerRuntime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+}
+
+fn check_grpc_auth(runtime: &ServerRuntime, headers: &http::HeaderMap) -> Result<(), Status> {
+    if verify_bearer(
+        runtime.api_key.as_deref(),
+        headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        Ok(())
+    } else {
+        Err(Status::unauthenticated("unauthorized"))
+    }
+}
+
+async fn run_grpc_guarded<T, Fut>(runtime: &ServerRuntime, work: Fut) -> Result<T, Status>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, Status>> + Send,
+{
+    let _permit = match &runtime.inflight {
+        Some(sem) => Some(
+            sem.clone()
+                .try_acquire_owned()
+                .map_err(|_| Status::resource_exhausted("server inference queue is full"))?,
+        ),
+        None => None,
+    };
+    match runtime.request_timeout {
+        Some(dur) => tokio::time::timeout(dur, work)
+            .await
+            .map_err(|_| Status::deadline_exceeded("request timed out"))?,
+        None => work.await,
     }
 }
 
@@ -146,10 +244,14 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let router = self.router.clone();
         let embedder = self.embedder.clone();
+        let runtime = self.runtime.clone();
 
         match req.uri().path() {
             "/embedroute.v1.EmbedRouteService/Embed" => {
-                let svc = EmbedRpc { embedder };
+                if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                let svc = EmbedRpc { embedder, runtime };
                 let mut grpc = tonic::server::Grpc::new(JsonCodec::<
                     GrpcEmbedResponse,
                     GrpcEmbedRequest,
@@ -157,14 +259,20 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             "/embedroute.v1.EmbedRouteService/Route" => {
-                let svc = RouteRpc { router };
+                if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                let svc = RouteRpc { router, runtime };
                 let mut grpc = tonic::server::Grpc::new(
                     JsonCodec::<RouteDecision, GrpcRouteRequest>::default(),
                 );
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             "/embedroute.v1.EmbedRouteService/RouteBatch" => {
-                let svc = RouteBatchRpc { router };
+                if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                let svc = RouteBatchRpc { router, runtime };
                 let mut grpc = tonic::server::Grpc::new(JsonCodec::<
                     GrpcRouteBatchResponse,
                     GrpcRouteBatchRequest,
@@ -180,8 +288,36 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
     }
 }
 
+struct HealthRpc {
+    router: HotRouter,
+}
+
+impl Service<Request<GrpcHealthRequest>> for HealthRpc {
+    type Response = Response<GrpcHealthResponse>;
+    type Error = Status;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<GrpcHealthRequest>) -> Self::Future {
+        let status = if self.router.current().is_ok() {
+            "SERVING"
+        } else {
+            "NOT_SERVING"
+        };
+        Box::pin(async move {
+            Ok(Response::new(GrpcHealthResponse {
+                status: status.to_string(),
+            }))
+        })
+    }
+}
+
 struct EmbedRpc {
     embedder: Arc<BertEmbedder>,
+    runtime: ServerRuntime,
 }
 
 impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
@@ -195,6 +331,7 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
 
     fn call(&mut self, req: Request<GrpcEmbedRequest>) -> Self::Future {
         let embedder = self.embedder.clone();
+        let runtime = self.runtime.clone();
         Box::pin(async move {
             let payload = req.into_inner();
             if payload.input.is_empty() {
@@ -214,16 +351,19 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
             let model = payload
                 .model
                 .unwrap_or_else(|| embedder.model_name().to_string());
-            let embeddings = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
-                let vectors = embedder
-                    .embed_batch(&refs)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                crate::apply_matryoshka(vectors, dimensions, model_dim)
-                    .map_err(Status::invalid_argument)
+            let embeddings = run_grpc_guarded(&runtime, async move {
+                tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
+                    let vectors = embedder
+                        .embed_batch(&refs)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    crate::apply_matryoshka(vectors, dimensions, model_dim)
+                        .map_err(Status::invalid_argument)
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
             })
-            .await
-            .map_err(|e| Status::internal(e.to_string()))??;
+            .await?;
 
             tracing::info!(
                 rpc = "EmbedRouteService/Embed",
@@ -238,6 +378,7 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
 
 struct RouteRpc {
     router: HotRouter,
+    runtime: ServerRuntime,
 }
 
 impl Service<Request<GrpcRouteRequest>> for RouteRpc {
@@ -251,18 +392,22 @@ impl Service<Request<GrpcRouteRequest>> for RouteRpc {
 
     fn call(&mut self, req: Request<GrpcRouteRequest>) -> Self::Future {
         let router_handle = self.router.clone();
+        let runtime = self.runtime.clone();
         Box::pin(async move {
             let payload = req.into_inner();
             let router = router_handle
                 .current()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            let decision = tokio::task::spawn_blocking(move || match payload.top_k {
-                Some(k) => router.route_with_top_k(&payload.input, k),
-                None => router.route(&payload.input),
+            let decision = run_grpc_guarded(&runtime, async move {
+                tokio::task::spawn_blocking(move || match payload.top_k {
+                    Some(k) => router.route_with_top_k(&payload.input, k),
+                    None => router.route(&payload.input),
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| Status::internal(e.to_string()))
             })
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .await?;
 
             tracing::info!(
                 rpc = "EmbedRouteService/Route",
@@ -281,6 +426,7 @@ impl Service<Request<GrpcRouteRequest>> for RouteRpc {
 
 struct RouteBatchRpc {
     router: HotRouter,
+    runtime: ServerRuntime,
 }
 
 impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
@@ -294,6 +440,7 @@ impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
 
     fn call(&mut self, req: Request<GrpcRouteBatchRequest>) -> Self::Future {
         let router_handle = self.router.clone();
+        let runtime = self.runtime.clone();
         Box::pin(async move {
             let payload = req.into_inner();
             if payload.input.is_empty() {
@@ -304,16 +451,19 @@ impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
             let router = router_handle
                 .current()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            let decisions = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
-                match payload.top_k {
-                    Some(k) => router.route_batch_with_top_k(&refs, k),
-                    None => router.route_batch(&refs),
-                }
+            let decisions = run_grpc_guarded(&runtime, async move {
+                tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
+                    match payload.top_k {
+                        Some(k) => router.route_batch_with_top_k(&refs, k),
+                        None => router.route_batch(&refs),
+                    }
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| Status::internal(e.to_string()))
             })
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .await?;
 
             tracing::info!(
                 rpc = "EmbedRouteService/RouteBatch",

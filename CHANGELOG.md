@@ -1,0 +1,30 @@
+# Changelog
+
+All notable releases of **EmbedRoute** are documented here.
+
+## [1.0.0] - 2026-12-12
+- **OpenAI `/v1/embeddings` Encoding Parity:** Added `encoding_format: "float" | "base64"` with pure-Rust IEEE-754 little-endian Base64 serialization alongside Matryoshka `dimensions`.
+- **Production HTTP & gRPC Hardening:** Added `GET /readyz`, `/grpc.health.v1.Health/Check`, `x-request-id` assignment/echo middleware, optional `EMBEDROUTE_API_KEY` bearer authentication on `/v1/*` and gRPC `EmbedRouteService/*`, bounded concurrency (`EMBEDROUTE_MAX_INFLIGHT` -> `429` / `RESOURCE_EXHAUSTED`), and configurable inference timeouts (`EMBEDROUTE_REQUEST_TIMEOUT_MS` -> `504` / `DEADLINE_EXCEEDED`).
+- **Built-In CLI Diagnostics:** Added `embedroute-server verify`, `eval-routes`, `bench [iters]`, and `serve` modes.
+- **Documentation & Governance:** Added [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and `1.0.0` workspace semver.
+
+## [0.5.0] - 2026-12-12
+- Added symmetric per-column Int8 linear quantization (`WeightPrecision::I8Packed`, `matmul_bias_i8.wgsl`, `EMBEDROUTE_PRECISION=i8`) cutting linear VRAM `4x` vs `f32` (`17.53 ms` vs `556.57 ms` CPU, `31.8x` speedup).
+- Added persistent binary route index (`EMRTIDX1` / `EMBEDROUTE_ROUTE_INDEX`) with FNV-1a manifest/prefix/model fingerprinting.
+- Added graceful Unix `SIGTERM` + `ctrl_c` shutdown draining.
+
+## [0.4.0] - 2026-12-12
+- Upgraded `attention.wgsl` to cooperative shared-memory KV-tiled FlashAttention (`36.86 ms` vs `159.12 ms` CPU on `seq512`, `4.32x` speedup).
+- Added `RoBERTa` and `XLM-RoBERTa` (`pad_token_id + 1` position offset, `roberta.` prefix loading, optional `token_type_embeddings`).
+- Added OpenAI-compatible Matryoshka `dimensions`, `EMBEDROUTE_QUERY_PREFIX`/`DOC_PREFIX`, cache env overrides, and Prometheus hit-ratio/utterance gauges.
+
+## [0.3.0] - 2026-12-11
+- Added pure-Rust SentencePiece `Unigram` Viterbi tokenizer and IEEE-754 `Dtype::F16` safetensors decoding.
+- Aligned `nomic-embed-text-v1.5` fused `attn.Wqkv.weight` + SwiGLU (`fc11`/`fc12`) E2E inference.
+- Added gRPC `top_k` parity, `RouteBatch`, `HotRouter` zero-downtime `POST /v1/routes/reload`, and `768`-dim benchmarks (`31.0x` speedup).
+
+## [0.2.0] - 2026-12-11
+- Added pure-Rust HuggingFace `tokenizer.json` (`WordPiece` + byte-level `BPE`), GPU `cosine_scores` matrix lookup, `top_k` candidates, and `SHADER_F16` (`f16_hw`) fast path.
+
+## [0.1.0] - 2026-12-11
+- Initial release: `wgpu` BERT/Nomic compute pipelines, CPU golden reference, `naga` SPIR-V/MSL/HLSL CI validation, L1/L1.5/L2 semantic router, dual Axum/Tonic server, micro-batcher, and `F16Packed` weights.
