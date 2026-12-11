@@ -1,11 +1,14 @@
+pub mod bert;
 pub mod buffer;
 pub mod context;
 pub mod dispatch;
 pub mod error;
 pub mod kernels;
 
+pub use bert::GpuBertModel;
 pub use context::GpuContext;
 pub use error::GpuError;
+pub use kernels::attention::attention_gpu;
 pub use kernels::gelu::gelu_gpu;
 pub use kernels::layer_norm::layer_norm_gpu;
 pub use kernels::matmul::matmul_gpu;

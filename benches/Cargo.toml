@@ -11,6 +11,7 @@ publish = false
 embedroute-core.workspace = true
 embedroute-gpu.workspace = true
 criterion.workspace = true
+safetensors.workspace = true
 
 [[bench]]
 name = "kernels"

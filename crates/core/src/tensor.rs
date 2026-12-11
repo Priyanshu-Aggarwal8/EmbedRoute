@@ -103,7 +103,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_zero_shapes() {
-        assert_eq!(TensorShape::new(vec![]), Err(CoreError::EmptyShape));
+        assert!(matches!(
+            TensorShape::new(vec![]),
+            Err(CoreError::EmptyShape)
+        ));
         assert!(matches!(
             TensorShape::new(vec![2, 0]),
             Err(CoreError::ZeroDimension { axis: 1, .. })

@@ -1,7 +1,14 @@
+use std::collections::HashMap;
+
 use embedroute_core::{
-    Tensor, gelu_cpu, layer_norm_cpu, matmul_cpu, max_abs_diff, softmax_cpu, vec_add_cpu,
+    BertConfig, BertWeights, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_cpu,
+    max_abs_diff, multi_head_attention_cpu, softmax_cpu, vec_add_cpu,
 };
-use embedroute_gpu::{GpuContext, gelu_gpu, layer_norm_gpu, matmul_gpu, softmax_gpu, vec_add_gpu};
+use embedroute_gpu::{
+    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_gpu, softmax_gpu,
+    vec_add_gpu,
+};
+use safetensors::tensor::{Dtype, TensorView, serialize};
 
 const TOLERANCE: f32 = 1e-4;
 
@@ -128,6 +135,208 @@ fn layer_norm_matches_cpu_golden_across_widths() {
         assert!(
             diff <= TOLERANCE,
             "layer_norm shape=({rows}, {cols}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn attention_matches_cpu_golden_with_mask() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for (seq_len, hidden, heads, active) in
+        [(5_usize, 16_usize, 4_usize, 3_usize), (70, 384, 12, 65)]
+    {
+        let q_data: Vec<f32> = (0..seq_len * hidden)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let k_data: Vec<f32> = (0..seq_len * hidden)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let v_data: Vec<f32> = (0..seq_len * hidden)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let mask: Vec<u32> = (0..seq_len).map(|i| u32::from(i < active)).collect();
+
+        let q = Tensor::from_slice(&q_data, vec![seq_len, hidden]).unwrap();
+        let k = Tensor::from_slice(&k_data, vec![seq_len, hidden]).unwrap();
+        let v = Tensor::from_slice(&v_data, vec![seq_len, hidden]).unwrap();
+
+        let expected = multi_head_attention_cpu(&q, &k, &v, &mask, heads).unwrap();
+        let actual = attention_gpu(&ctx, &q, &k, &v, &mask, heads).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "attention ({seq_len}, {hidden}, {heads}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+}
+
+fn synthetic_safetensors(config: &BertConfig) -> Vec<u8> {
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let make_tensor = |name: String, shape: Vec<usize>, seed: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.03 + seed)
+            .collect();
+        (name, shape, vals)
+    };
+    let h = config.hidden_size;
+    let inter = config.intermediate_size;
+    raw.push(make_tensor(
+        "embeddings.word_embeddings.weight".to_string(),
+        vec![config.vocab_size, h],
+        0.01,
+    ));
+    raw.push(make_tensor(
+        "embeddings.position_embeddings.weight".to_string(),
+        vec![config.max_position_embeddings, h],
+        -0.01,
+    ));
+    raw.push(make_tensor(
+        "embeddings.token_type_embeddings.weight".to_string(),
+        vec![config.type_vocab_size, h],
+        0.0,
+    ));
+    raw.push((
+        "embeddings.LayerNorm.weight".to_string(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "embeddings.LayerNorm.bias".to_string(),
+        vec![h],
+        vec![0.0; h],
+    ));
+
+    for i in 0..config.num_hidden_layers {
+        let s = (i as f32) * 0.005;
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.attention.self.query.weight"),
+            vec![h, h],
+            s,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.self.query.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.attention.self.key.weight"),
+            vec![h, h],
+            -s,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.self.key.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.attention.self.value.weight"),
+            vec![h, h],
+            s * 0.5,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.self.value.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.attention.output.dense.weight"),
+            vec![h, h],
+            0.01,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.output.dense.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.output.LayerNorm.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.attention.output.LayerNorm.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.intermediate.dense.weight"),
+            vec![inter, h],
+            0.02,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.intermediate.dense.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(make_tensor(
+            format!("encoder.layer.{i}.output.dense.weight"),
+            vec![h, inter],
+            -0.02,
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.output.dense.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.output.LayerNorm.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.output.LayerNorm.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+    }
+
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &bytes {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
+
+#[test]
+fn bert_forward_matches_cpu_golden_from_safetensors() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for pooling in [PoolingStrategy::Cls, PoolingStrategy::Mean] {
+        let cfg = BertConfig {
+            vocab_size: 64,
+            hidden_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 64,
+            max_position_embeddings: 32,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling,
+        };
+        let bytes = synthetic_safetensors(&cfg);
+        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+        let gpu_model = GpuBertModel::from_weights(&ctx, &weights).unwrap();
+
+        let ids = [2_u32, 9, 14, 21, 3, 0];
+        let mask = [1_u32, 1, 1, 1, 1, 0];
+        let expected = weights.forward_cpu(&ids, &mask).unwrap();
+        let actual = gpu_model.forward(&ctx, &ids, &mask).unwrap();
+
+        let diff = max_abs_diff(&expected, &actual).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "bert forward pooling={pooling:?}: max_abs_diff={diff} exceeded {TOLERANCE}"
         );
     }
 }

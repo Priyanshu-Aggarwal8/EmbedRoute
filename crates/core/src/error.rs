@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum CoreError {
     #[error("shape mismatch: expected {expected} elements for shape {shape:?}, got {actual}")]
     ShapeDataMismatch {
@@ -20,4 +20,12 @@ pub enum CoreError {
     MatmulDimMismatch { left_k: usize, right_k: usize },
     #[error("parameter length mismatch: expected {expected}, got {actual}")]
     ParamLengthMismatch { expected: usize, actual: usize },
+    #[error("invalid bert config: {0}")]
+    InvalidConfig(String),
+    #[error("missing or invalid tensor '{name}': {reason}")]
+    WeightLoad { name: String, reason: String },
+    #[error("safetensors parse error: {0}")]
+    Safetensors(#[from] safetensors::SafeTensorError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }

@@ -25,6 +25,7 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "1.0.3"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+safetensors = "0.8.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 criterion = "0.8.2"

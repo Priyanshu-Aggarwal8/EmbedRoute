@@ -1,8 +1,94 @@
+use std::collections::HashMap;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use embedroute_core::{Tensor, matmul_cpu, vec_add_cpu};
-use embedroute_gpu::{GpuContext, matmul_gpu};
+use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, vec_add_cpu};
+use embedroute_gpu::{GpuBertModel, GpuContext, matmul_gpu};
+use safetensors::tensor::{Dtype, TensorView, serialize};
+
+fn bench_safetensors(config: &BertConfig) -> Vec<u8> {
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let make = |name: String, shape: Vec<usize>| {
+        let len: usize = shape.iter().product();
+        (name, shape, vec![0.01_f32; len])
+    };
+    let h = config.hidden_size;
+    let inter = config.intermediate_size;
+    raw.push(make(
+        "embeddings.word_embeddings.weight".to_string(),
+        vec![config.vocab_size, h],
+    ));
+    raw.push(make(
+        "embeddings.position_embeddings.weight".to_string(),
+        vec![config.max_position_embeddings, h],
+    ));
+    raw.push(make(
+        "embeddings.token_type_embeddings.weight".to_string(),
+        vec![config.type_vocab_size, h],
+    ));
+    raw.push((
+        "embeddings.LayerNorm.weight".to_string(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "embeddings.LayerNorm.bias".to_string(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    for i in 0..config.num_hidden_layers {
+        for suffix in [
+            "attention.self.query.weight",
+            "attention.self.key.weight",
+            "attention.self.value.weight",
+            "attention.output.dense.weight",
+        ] {
+            raw.push(make(format!("encoder.layer.{i}.{suffix}"), vec![h, h]));
+        }
+        for suffix in [
+            "attention.self.query.bias",
+            "attention.self.key.bias",
+            "attention.self.value.bias",
+            "attention.output.dense.bias",
+            "attention.output.LayerNorm.bias",
+            "output.dense.bias",
+            "output.LayerNorm.bias",
+        ] {
+            raw.push((format!("encoder.layer.{i}.{suffix}"), vec![h], vec![0.0; h]));
+        }
+        for suffix in [
+            "attention.output.LayerNorm.weight",
+            "output.LayerNorm.weight",
+        ] {
+            raw.push((format!("encoder.layer.{i}.{suffix}"), vec![h], vec![1.0; h]));
+        }
+        raw.push(make(
+            format!("encoder.layer.{i}.intermediate.dense.weight"),
+            vec![inter, h],
+        ));
+        raw.push((
+            format!("encoder.layer.{i}.intermediate.dense.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(make(
+            format!("encoder.layer.{i}.output.dense.weight"),
+            vec![h, inter],
+        ));
+    }
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &bytes {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
 
 fn bench_kernels(c: &mut Criterion) {
     let a_vec = vec![1.0_f32; 4096];
@@ -22,6 +108,38 @@ fn bench_kernels(c: &mut Criterion) {
     if let Ok(ctx) = GpuContext::new() {
         c.bench_function("matmul_gpu_256x256", |bencher| {
             bencher.iter(|| matmul_gpu(black_box(&ctx), black_box(&a), black_box(&b)).unwrap());
+        });
+
+        let cfg = BertConfig {
+            vocab_size: 256,
+            hidden_size: 384,
+            num_hidden_layers: 6,
+            num_attention_heads: 12,
+            intermediate_size: 1536,
+            max_position_embeddings: 128,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling: PoolingStrategy::Cls,
+        };
+        let bytes = bench_safetensors(&cfg);
+        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+        let gpu_model = GpuBertModel::from_weights(&ctx, &weights).unwrap();
+        let ids = vec![2_u32; 64];
+        let mask = vec![1_u32; 64];
+
+        c.bench_function("bert_6L_384d_seq64_cpu", |bencher| {
+            bencher.iter(|| {
+                weights
+                    .forward_cpu(black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        c.bench_function("bert_6L_384d_seq64_gpu", |bencher| {
+            bencher.iter(|| {
+                gpu_model
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
         });
     }
 }

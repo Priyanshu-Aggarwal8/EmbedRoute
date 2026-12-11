@@ -14,6 +14,15 @@ pub fn storage_read_f32(ctx: &GpuContext, label: &str, data: &[f32]) -> wgpu::Bu
         })
 }
 
+pub fn storage_read_u32(ctx: &GpuContext, label: &str, data: &[u32]) -> wgpu::Buffer {
+    ctx.device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+}
+
 pub fn storage_rw_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu::Buffer {
     ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),

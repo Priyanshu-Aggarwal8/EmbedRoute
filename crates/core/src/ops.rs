@@ -13,6 +13,40 @@ pub fn vec_add_cpu(a: &[f32], b: &[f32]) -> Result<Vec<f32>, CoreError> {
     Ok(a.iter().zip(b.iter()).map(|(x, y)| x + y).collect())
 }
 
+pub fn add_bias_cpu(x: &Tensor, bias: &Tensor) -> Result<Tensor, CoreError> {
+    let (rows, cols) = x.dims_2d()?;
+    let b_len = bias.dims_1d()?;
+    if b_len != cols {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols,
+            actual: b_len,
+        });
+    }
+    let data = x.as_slice();
+    let b = bias.as_slice();
+    let mut out = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        let src = &data[r * cols..(r + 1) * cols];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            dst[c] = src[c] + b[c];
+        }
+    }
+    Tensor::new(out, x.shape().clone())
+}
+
+pub fn transpose_2d_cpu(x: &Tensor) -> Result<Tensor, CoreError> {
+    let (rows, cols) = x.dims_2d()?;
+    let src = x.as_slice();
+    let mut out = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = src[r * cols + c];
+        }
+    }
+    Tensor::new(out, TensorShape::new(vec![cols, rows])?)
+}
+
 pub fn matmul_cpu(a: &Tensor, b: &Tensor) -> Result<Tensor, CoreError> {
     let (m, k_left) = a.dims_2d()?;
     let (k_right, n) = b.dims_2d()?;
@@ -129,6 +163,92 @@ pub fn layer_norm_cpu(
     Tensor::new(out, x.shape().clone())
 }
 
+pub fn multi_head_attention_cpu(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attention_mask: &[u32],
+    num_heads: usize,
+) -> Result<Tensor, CoreError> {
+    let (seq_len, hidden) = q.dims_2d()?;
+    if k.dims_2d()? != (seq_len, hidden) || v.dims_2d()? != (seq_len, hidden) {
+        return Err(CoreError::InvalidConfig(
+            "q, k, v must share [seq_len, hidden_size] shape".to_string(),
+        ));
+    }
+    if attention_mask.len() != seq_len {
+        return Err(CoreError::LengthMismatch {
+            left: attention_mask.len(),
+            right: seq_len,
+        });
+    }
+    if num_heads == 0 || !hidden.is_multiple_of(num_heads) {
+        return Err(CoreError::InvalidConfig(format!(
+            "hidden_size {hidden} is not divisible by num_heads {num_heads}"
+        )));
+    }
+
+    let head_dim = hidden / num_heads;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let q_data = q.as_slice();
+    let k_data = k.as_slice();
+    let v_data = v.as_slice();
+    let mut out = vec![0.0_f32; seq_len * hidden];
+
+    for h in 0..num_heads {
+        let head_offset = h * head_dim;
+        for qi in 0..seq_len {
+            let mut scores = vec![f32::NEG_INFINITY; seq_len];
+            let q_row = &q_data[qi * hidden + head_offset..qi * hidden + head_offset + head_dim];
+            for ki in 0..seq_len {
+                if attention_mask[ki] == 0 {
+                    continue;
+                }
+                let k_row =
+                    &k_data[ki * hidden + head_offset..ki * hidden + head_offset + head_dim];
+                let dot: f32 = q_row.iter().zip(k_row.iter()).map(|(a, b)| a * b).sum();
+                scores[ki] = dot * scale;
+            }
+
+            let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if max_score == f32::NEG_INFINITY {
+                continue;
+            }
+            let mut sum = 0.0_f32;
+            for s in &mut scores {
+                if *s == f32::NEG_INFINITY {
+                    *s = 0.0;
+                } else {
+                    let e = (*s - max_score).exp();
+                    *s = e;
+                    sum += e;
+                }
+            }
+            let inv_sum = 1.0 / sum.max(1e-12);
+            let out_slice =
+                &mut out[qi * hidden + head_offset..qi * hidden + head_offset + head_dim];
+            for (ki, &prob) in scores.iter().enumerate() {
+                if prob == 0.0 {
+                    continue;
+                }
+                let p = prob * inv_sum;
+                let v_row =
+                    &v_data[ki * hidden + head_offset..ki * hidden + head_offset + head_dim];
+                for (dst, &val) in out_slice.iter_mut().zip(v_row.iter()) {
+                    *dst += p * val;
+                }
+            }
+        }
+    }
+
+    Tensor::new(out, TensorShape::new(vec![seq_len, hidden])?)
+}
+
+pub fn l2_normalize_cpu(vec: &[f32]) -> Vec<f32> {
+    let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    vec.iter().map(|x| x / norm).collect()
+}
+
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
     if a.len() != b.len() {
         return Err(CoreError::LengthMismatch {
@@ -165,13 +285,13 @@ mod tests {
     fn matmul_cpu_rejects_inner_dim_mismatch() {
         let a = Tensor::from_slice(&[1.0; 6], vec![2, 3]).unwrap();
         let b = Tensor::from_slice(&[1.0; 4], vec![2, 2]).unwrap();
-        assert_eq!(
+        assert!(matches!(
             matmul_cpu(&a, &b),
             Err(CoreError::MatmulDimMismatch {
                 left_k: 3,
                 right_k: 2,
             })
-        );
+        ));
     }
 
     #[test]
@@ -206,6 +326,15 @@ mod tests {
         let y = layer_norm_cpu(&x, &gamma, &beta, 1e-5).unwrap();
         let mean = y.as_slice().iter().sum::<f32>() / 4.0;
         assert!((mean - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn attention_cpu_ignores_masked_padding_positions() {
+        let q = Tensor::from_slice(&[1.0, 0.0, 0.0, 1.0], vec![2, 2]).unwrap();
+        let k = Tensor::from_slice(&[1.0, 0.0, 100.0, 100.0], vec![2, 2]).unwrap();
+        let v = Tensor::from_slice(&[3.0, 4.0, 999.0, 999.0], vec![2, 2]).unwrap();
+        let out = multi_head_attention_cpu(&q, &k, &v, &[1, 0], 1).unwrap();
+        assert!(max_abs_diff(out.as_slice(), &[3.0, 4.0, 3.0, 4.0]).unwrap() < 1e-5);
     }
 
     #[test]

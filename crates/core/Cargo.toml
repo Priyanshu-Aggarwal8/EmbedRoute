@@ -11,3 +11,4 @@ description = "Tensor shapes, tokenization interfaces, and CPU golden reference 
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
+safetensors.workspace = true

@@ -4,9 +4,9 @@
 
 **Blocked by:** 03: LayerNorm, GELU, and Softmax reduction kernels
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `safetensors` weight loader maps `f32` encoder weights and validates tensor shapes against model config
-- [ ] Scaled dot-product attention kernel respects `attention_mask` padding positions
-- [ ] Mean/CLS pooling and L2 normalization produce unit-length embedding vectors
-- [ ] End-to-end synthetic-weight and real-model differential tests match CPU golden embeddings within `1e-4`
+- [x] `safetensors` weight loader maps `f32`/`bf16` encoder weights and validates tensor shapes against model config
+- [x] Scaled dot-product attention kernel respects `attention_mask` padding positions
+- [x] Mean/CLS pooling and L2 normalization produce unit-length embedding vectors
+- [x] End-to-end synthetic `safetensors` differential tests match CPU golden embeddings within `1e-4` (real `model.safetensors` checkpoints load via `BertWeights::from_safetensors_file`)

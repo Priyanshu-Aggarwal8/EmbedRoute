@@ -1,0 +1,543 @@
+use std::path::Path;
+
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CoreError, Tensor, TensorShape, add_bias_cpu, gelu_cpu, l2_normalize_cpu, layer_norm_cpu,
+    matmul_cpu, multi_head_attention_cpu, transpose_2d_cpu, vec_add_cpu,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PoolingStrategy {
+    Cls,
+    Mean,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BertConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub intermediate_size: usize,
+    pub max_position_embeddings: usize,
+    pub type_vocab_size: usize,
+    pub layer_norm_eps: f32,
+    pub pooling: PoolingStrategy,
+}
+
+impl BertConfig {
+    pub fn bge_small_en_v1_5() -> Self {
+        Self {
+            vocab_size: 30_522,
+            hidden_size: 384,
+            num_hidden_layers: 12,
+            num_attention_heads: 12,
+            intermediate_size: 1536,
+            max_position_embeddings: 512,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling: PoolingStrategy::Cls,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.hidden_size == 0 || self.num_attention_heads == 0 {
+            return Err(CoreError::InvalidConfig(
+                "hidden_size and num_attention_heads must be non-zero".to_string(),
+            ));
+        }
+        if !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            return Err(CoreError::InvalidConfig(format!(
+                "hidden_size {} not divisible by num_attention_heads {}",
+                self.hidden_size, self.num_attention_heads
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BertLayerWeights {
+    pub w_q: Tensor,
+    pub b_q: Tensor,
+    pub w_k: Tensor,
+    pub b_k: Tensor,
+    pub w_v: Tensor,
+    pub b_v: Tensor,
+    pub w_o: Tensor,
+    pub b_o: Tensor,
+    pub attn_ln_gamma: Tensor,
+    pub attn_ln_beta: Tensor,
+    pub w_1: Tensor,
+    pub b_1: Tensor,
+    pub w_2: Tensor,
+    pub b_2: Tensor,
+    pub ffn_ln_gamma: Tensor,
+    pub ffn_ln_beta: Tensor,
+}
+
+#[derive(Debug, Clone)]
+pub struct BertWeights {
+    pub config: BertConfig,
+    pub word_embeddings: Tensor,
+    pub position_embeddings: Tensor,
+    pub token_type_embeddings: Tensor,
+    pub emb_ln_gamma: Tensor,
+    pub emb_ln_beta: Tensor,
+    pub layers: Vec<BertLayerWeights>,
+}
+
+impl BertWeights {
+    pub fn from_safetensors_file(
+        path: impl AsRef<Path>,
+        config: BertConfig,
+    ) -> Result<Self, CoreError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_safetensors_bytes(&bytes, config)
+    }
+
+    pub fn from_safetensors_bytes(bytes: &[u8], config: BertConfig) -> Result<Self, CoreError> {
+        config.validate()?;
+        let st = SafeTensors::deserialize(bytes)?;
+
+        let h = config.hidden_size;
+        let inter = config.intermediate_size;
+
+        let word_embeddings = load_tensor(
+            &st,
+            &[
+                "embeddings.word_embeddings.weight",
+                "bert.embeddings.word_embeddings.weight",
+            ],
+            &[config.vocab_size, h],
+        )?;
+        let position_embeddings = load_tensor(
+            &st,
+            &[
+                "embeddings.position_embeddings.weight",
+                "bert.embeddings.position_embeddings.weight",
+            ],
+            &[config.max_position_embeddings, h],
+        )?;
+        let token_type_embeddings = load_tensor(
+            &st,
+            &[
+                "embeddings.token_type_embeddings.weight",
+                "bert.embeddings.token_type_embeddings.weight",
+            ],
+            &[config.type_vocab_size, h],
+        )?;
+        let emb_ln_gamma = load_tensor(
+            &st,
+            &[
+                "embeddings.LayerNorm.weight",
+                "bert.embeddings.LayerNorm.weight",
+                "embeddings.LayerNorm.gamma",
+                "bert.embeddings.LayerNorm.gamma",
+            ],
+            &[h],
+        )?;
+        let emb_ln_beta = load_tensor(
+            &st,
+            &[
+                "embeddings.LayerNorm.bias",
+                "bert.embeddings.LayerNorm.bias",
+                "embeddings.LayerNorm.beta",
+                "bert.embeddings.LayerNorm.beta",
+            ],
+            &[h],
+        )?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for idx in 0..config.num_hidden_layers {
+            let load_linear = |suffix: &str, out_dim: usize, in_dim: usize| {
+                let c1 = format!("encoder.layer.{idx}.{suffix}");
+                let c2 = format!("bert.encoder.layer.{idx}.{suffix}");
+                let raw = load_tensor(&st, &[&c1, &c2], &[out_dim, in_dim])?;
+                transpose_2d_cpu(&raw)
+            };
+            let load_vec = |suffix: &str, len: usize| {
+                let c1 = format!("encoder.layer.{idx}.{suffix}");
+                let c2 = format!("bert.encoder.layer.{idx}.{suffix}");
+                load_tensor(&st, &[&c1, &c2], &[len])
+            };
+
+            layers.push(BertLayerWeights {
+                w_q: load_linear("attention.self.query.weight", h, h)?,
+                b_q: load_vec("attention.self.query.bias", h)?,
+                w_k: load_linear("attention.self.key.weight", h, h)?,
+                b_k: load_vec("attention.self.key.bias", h)?,
+                w_v: load_linear("attention.self.value.weight", h, h)?,
+                b_v: load_vec("attention.self.value.bias", h)?,
+                w_o: load_linear("attention.output.dense.weight", h, h)?,
+                b_o: load_vec("attention.output.dense.bias", h)?,
+                attn_ln_gamma: load_vec("attention.output.LayerNorm.weight", h)?,
+                attn_ln_beta: load_vec("attention.output.LayerNorm.bias", h)?,
+                w_1: load_linear("intermediate.dense.weight", inter, h)?,
+                b_1: load_vec("intermediate.dense.bias", inter)?,
+                w_2: load_linear("output.dense.weight", h, inter)?,
+                b_2: load_vec("output.dense.bias", h)?,
+                ffn_ln_gamma: load_vec("output.LayerNorm.weight", h)?,
+                ffn_ln_beta: load_vec("output.LayerNorm.bias", h)?,
+            });
+        }
+
+        Ok(Self {
+            config,
+            word_embeddings,
+            position_embeddings,
+            token_type_embeddings,
+            emb_ln_gamma,
+            emb_ln_beta,
+            layers,
+        })
+    }
+
+    pub fn forward_cpu(
+        &self,
+        input_ids: &[u32],
+        attention_mask: &[u32],
+    ) -> Result<Vec<f32>, CoreError> {
+        let seq_len = input_ids.len();
+        if seq_len == 0 || attention_mask.len() != seq_len {
+            return Err(CoreError::LengthMismatch {
+                left: seq_len,
+                right: attention_mask.len(),
+            });
+        }
+        if seq_len > self.config.max_position_embeddings {
+            return Err(CoreError::InvalidConfig(format!(
+                "seq_len {seq_len} exceeds max_position_embeddings {}",
+                self.config.max_position_embeddings
+            )));
+        }
+
+        let h = self.config.hidden_size;
+        let word_data = self.word_embeddings.as_slice();
+        let pos_data = self.position_embeddings.as_slice();
+        let type_row = &self.token_type_embeddings.as_slice()[0..h];
+
+        let mut emb = vec![0.0_f32; seq_len * h];
+        for (t, &tok) in input_ids.iter().enumerate() {
+            let tok_idx = tok as usize;
+            if tok_idx >= self.config.vocab_size {
+                return Err(CoreError::InvalidConfig(format!(
+                    "token id {tok_idx} exceeds vocab_size {}",
+                    self.config.vocab_size
+                )));
+            }
+            let w_row = &word_data[tok_idx * h..(tok_idx + 1) * h];
+            let p_row = &pos_data[t * h..(t + 1) * h];
+            let dst = &mut emb[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] = w_row[d] + p_row[d] + type_row[d];
+            }
+        }
+
+        let mut hidden = layer_norm_cpu(
+            &Tensor::new(emb, TensorShape::new(vec![seq_len, h])?)?,
+            &self.emb_ln_gamma,
+            &self.emb_ln_beta,
+            self.config.layer_norm_eps,
+        )?;
+
+        for layer in &self.layers {
+            let q = add_bias_cpu(&matmul_cpu(&hidden, &layer.w_q)?, &layer.b_q)?;
+            let k = add_bias_cpu(&matmul_cpu(&hidden, &layer.w_k)?, &layer.b_k)?;
+            let v = add_bias_cpu(&matmul_cpu(&hidden, &layer.w_v)?, &layer.b_v)?;
+            let attn = multi_head_attention_cpu(
+                &q,
+                &k,
+                &v,
+                attention_mask,
+                self.config.num_attention_heads,
+            )?;
+            let proj = add_bias_cpu(&matmul_cpu(&attn, &layer.w_o)?, &layer.b_o)?;
+            let attn_res = Tensor::new(
+                vec_add_cpu(hidden.as_slice(), proj.as_slice())?,
+                hidden.shape().clone(),
+            )?;
+            hidden = layer_norm_cpu(
+                &attn_res,
+                &layer.attn_ln_gamma,
+                &layer.attn_ln_beta,
+                self.config.layer_norm_eps,
+            )?;
+
+            let ffn_mid = gelu_cpu(&add_bias_cpu(
+                &matmul_cpu(&hidden, &layer.w_1)?,
+                &layer.b_1,
+            )?)?;
+            let ffn_out = add_bias_cpu(&matmul_cpu(&ffn_mid, &layer.w_2)?, &layer.b_2)?;
+            let ffn_res = Tensor::new(
+                vec_add_cpu(hidden.as_slice(), ffn_out.as_slice())?,
+                hidden.shape().clone(),
+            )?;
+            hidden = layer_norm_cpu(
+                &ffn_res,
+                &layer.ffn_ln_gamma,
+                &layer.ffn_ln_beta,
+                self.config.layer_norm_eps,
+            )?;
+        }
+
+        let pooled = pool_cpu(&hidden, attention_mask, self.config.pooling)?;
+        Ok(l2_normalize_cpu(&pooled))
+    }
+}
+
+pub fn pool_cpu(
+    hidden: &Tensor,
+    attention_mask: &[u32],
+    pooling: PoolingStrategy,
+) -> Result<Vec<f32>, CoreError> {
+    let (seq_len, h) = hidden.dims_2d()?;
+    if attention_mask.len() != seq_len {
+        return Err(CoreError::LengthMismatch {
+            left: attention_mask.len(),
+            right: seq_len,
+        });
+    }
+    let data = hidden.as_slice();
+    match pooling {
+        PoolingStrategy::Cls => Ok(data[0..h].to_vec()),
+        PoolingStrategy::Mean => {
+            let mut sum = vec![0.0_f32; h];
+            let mut count = 0_u32;
+            for (t, &m) in attention_mask.iter().enumerate() {
+                if m == 0 {
+                    continue;
+                }
+                count += 1;
+                let row = &data[t * h..(t + 1) * h];
+                for (dst, &val) in sum.iter_mut().zip(row.iter()) {
+                    *dst += val;
+                }
+            }
+            let inv = 1.0 / (count.max(1) as f32);
+            for v in &mut sum {
+                *v *= inv;
+            }
+            Ok(sum)
+        }
+    }
+}
+
+fn load_tensor(
+    st: &SafeTensors<'_>,
+    candidates: &[&str],
+    expected_shape: &[usize],
+) -> Result<Tensor, CoreError> {
+    for &name in candidates {
+        if let Ok(view) = st.tensor(name) {
+            if view.shape() != expected_shape {
+                return Err(CoreError::WeightLoad {
+                    name: name.to_string(),
+                    reason: format!("expected shape {expected_shape:?}, got {:?}", view.shape()),
+                });
+            }
+            let data = decode_view_f32(name, &view)?;
+            return Tensor::new(data, TensorShape::new(expected_shape.to_vec())?);
+        }
+    }
+    Err(CoreError::WeightLoad {
+        name: candidates.join(" | "),
+        reason: "tensor not found in safetensors archive".to_string(),
+    })
+}
+
+fn decode_view_f32(name: &str, view: &TensorView<'_>) -> Result<Vec<f32>, CoreError> {
+    let bytes = view.data();
+    match view.dtype() {
+        Dtype::F32 => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()),
+        Dtype::BF16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16))
+            .collect()),
+        other => Err(CoreError::WeightLoad {
+            name: name.to_string(),
+            reason: format!("unsupported dtype {other:?}; expected F32 or BF16"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use safetensors::tensor::serialize;
+
+    use super::*;
+
+    pub fn build_synthetic_bert_safetensors(config: &BertConfig) -> Vec<u8> {
+        let mut raw_data: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let make_weights = |name: String, shape: Vec<usize>, seed: f32| {
+            let len: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..len)
+                .map(|i| (((i % 13) as f32) - 6.0) * 0.03 + seed)
+                .collect();
+            (name, shape, vals)
+        };
+
+        let h = config.hidden_size;
+        let inter = config.intermediate_size;
+        raw_data.push(make_weights(
+            "embeddings.word_embeddings.weight".to_string(),
+            vec![config.vocab_size, h],
+            0.01,
+        ));
+        raw_data.push(make_weights(
+            "embeddings.position_embeddings.weight".to_string(),
+            vec![config.max_position_embeddings, h],
+            -0.01,
+        ));
+        raw_data.push(make_weights(
+            "embeddings.token_type_embeddings.weight".to_string(),
+            vec![config.type_vocab_size, h],
+            0.0,
+        ));
+        raw_data.push((
+            "embeddings.LayerNorm.weight".to_string(),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw_data.push((
+            "embeddings.LayerNorm.bias".to_string(),
+            vec![h],
+            vec![0.0; h],
+        ));
+
+        for i in 0..config.num_hidden_layers {
+            let s = (i as f32) * 0.005;
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.attention.self.query.weight"),
+                vec![h, h],
+                s,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.self.query.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.attention.self.key.weight"),
+                vec![h, h],
+                -s,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.self.key.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.attention.self.value.weight"),
+                vec![h, h],
+                s * 0.5,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.self.value.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.attention.output.dense.weight"),
+                vec![h, h],
+                0.01,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.output.dense.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.output.LayerNorm.weight"),
+                vec![h],
+                vec![1.0; h],
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.attention.output.LayerNorm.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.intermediate.dense.weight"),
+                vec![inter, h],
+                0.02,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.intermediate.dense.bias"),
+                vec![inter],
+                vec![0.0; inter],
+            ));
+            raw_data.push(make_weights(
+                format!("encoder.layer.{i}.output.dense.weight"),
+                vec![h, inter],
+                -0.02,
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.output.dense.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.output.LayerNorm.weight"),
+                vec![h],
+                vec![1.0; h],
+            ));
+            raw_data.push((
+                format!("encoder.layer.{i}.output.LayerNorm.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+        }
+
+        let byte_vecs: Vec<(String, Vec<usize>, Vec<u8>)> = raw_data
+            .into_iter()
+            .map(|(name, shape, vals)| {
+                let bytes: Vec<u8> = vals.into_iter().flat_map(|f| f.to_le_bytes()).collect();
+                (name, shape, bytes)
+            })
+            .collect();
+
+        let mut map = HashMap::new();
+        for (name, shape, bytes) in &byte_vecs {
+            map.insert(
+                name.clone(),
+                TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap(),
+            );
+        }
+        serialize(&map, None).unwrap()
+    }
+
+    #[test]
+    fn loads_synthetic_safetensors_and_outputs_unit_embedding() {
+        let cfg = BertConfig {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            max_position_embeddings: 16,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling: PoolingStrategy::Mean,
+        };
+        let bytes = build_synthetic_bert_safetensors(&cfg);
+        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+        let emb = weights
+            .forward_cpu(&[2, 5, 7, 3, 0], &[1, 1, 1, 1, 0])
+            .unwrap();
+        assert_eq!(emb.len(), 16);
+        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+    }
+}
