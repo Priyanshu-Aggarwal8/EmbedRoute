@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use embedroute_core::PoolingStrategy;
-use embedroute_server::{ServerConfig, load_server_components_auto, serve_dual};
+use embedroute_server::{ServerConfig, load_server_components_auto, serve_dual_with_routes_path};
 
 #[tokio::main]
 async fn main() {
@@ -105,7 +105,15 @@ async fn main() {
         "starting embedroute dual HTTP/gRPC server"
     );
 
-    if let Err(err) = serve_dual(http_addr, grpc_addr, router, embedder).await {
+    if let Err(err) = serve_dual_with_routes_path(
+        http_addr,
+        grpc_addr,
+        router,
+        embedder,
+        Some(cfg.routes_path),
+    )
+    .await
+    {
         tracing::error!(error = %err, "server exited with error");
         std::process::exit(1);
     }

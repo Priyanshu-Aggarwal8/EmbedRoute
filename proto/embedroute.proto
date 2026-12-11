@@ -5,6 +5,7 @@ package embedroute.v1;
 service EmbedRouteService {
   rpc Embed (EmbedRequest) returns (EmbedResponse);
   rpc Route (RouteRequest) returns (RouteResponse);
+  rpc RouteBatch (RouteBatchRequest) returns (RouteBatchResponse);
 }
 
 message EmbedRequest {
@@ -23,6 +24,12 @@ message EmbedResponse {
 
 message RouteRequest {
   string input = 1;
+  uint32 top_k = 2;
+}
+
+message RouteCandidate {
+  string route = 1;
+  float score = 2;
 }
 
 message RouteResponse {
@@ -31,4 +38,14 @@ message RouteResponse {
   float score = 3;
   bool cache_hit = 4;
   double latency_ms = 5;
+  repeated RouteCandidate top_k = 6;
+}
+
+message RouteBatchRequest {
+  repeated string input = 1;
+  uint32 top_k = 2;
+}
+
+message RouteBatchResponse {
+  repeated RouteResponse decisions = 1;
 }

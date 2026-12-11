@@ -6,13 +6,13 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 - Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
 - Keep every tensor operation explicit and readable: flat row-major `f32` storage (plus optional packed `f16` linear weights), CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
-- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/models`, `/metrics`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, and an automatic micro-batcher.
+- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/routes/reload`, `/v1/models`, `/metrics`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`: `Embed`, `Route`, `RouteBatch`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, and an automatic micro-batcher.
 
 ## Workspace structure
 
 | Crate | Purpose |
 | --- | --- |
-| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece & BPE (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` loaders (`BERT` and `NomicBert`), and CPU golden math ops |
+| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece, BPE & Unigram (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders (`BERT` and fused `Wqkv` `NomicBert`), and CPU golden math ops |
 | `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 16 WGSL compute shaders, batched `GpuBertModel`, `GpuNomicModel` (`F32` / `F16Packed` / `F16Auto`), `GpuCosineScorer`, and `naga` validation |
 | `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, optional L1.5 semantic query cache, and CPU/GPU L2 cosine + Top-K lookup |
 | `embedroute-server` (`crates/server`) | `axum` HTTP, `tonic` gRPC, coalescing micro-batcher, Prometheus metrics, and `tracing` |
@@ -68,6 +68,9 @@ Measured via `cargo bench -p embedroute-benches --bench kernels` on an `NVIDIA G
 | Single sequence (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
 | Single sequence (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
 | Batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
+| `768`-dim `6L` encoder (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
+| `768`-dim `6L` encoder (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
+| `768`-dim `6L` encoder (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
 | Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |

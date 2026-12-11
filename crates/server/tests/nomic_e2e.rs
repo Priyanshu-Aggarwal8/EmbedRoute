@@ -89,8 +89,9 @@ fn real_nomic_embed_text_v1_5_matches_cpu_golden_and_routes_accurately() {
     .expect("build router");
 
     let gpu = router
-        .route("Compile WGSL compute shaders for Vulkan")
+        .route_with_top_k("Compile WGSL compute shaders for Vulkan", 3)
         .unwrap();
     assert!(gpu.matched);
     assert_eq!(gpu.route, "gpu_compute");
+    assert_eq!(gpu.top_k.len(), 3);
 }

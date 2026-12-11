@@ -192,6 +192,62 @@ fn bench_kernels(c: &mut Criterion) {
             bencher.iter(|| gpu_f16.forward_batch(&ctx, black_box(&batch8)).unwrap());
         });
         group.finish();
+
+        let cfg_768 = BertConfig {
+            vocab_size: 256,
+            hidden_size: 768,
+            num_hidden_layers: 6,
+            num_attention_heads: 12,
+            intermediate_size: 3072,
+            max_position_embeddings: 128,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling: PoolingStrategy::Mean,
+        };
+        let bytes_768 = bench_safetensors(&cfg_768);
+        let weights_768 = BertWeights::from_safetensors_bytes(&bytes_768, cfg_768).unwrap();
+        let gpu_768_f32 = GpuBertModel::from_weights(&ctx, &weights_768).unwrap();
+        let gpu_768_f16 = GpuBertModel::from_weights_with_precision(
+            &ctx,
+            &weights_768,
+            WeightPrecision::F16Packed,
+        )
+        .unwrap();
+        let gpu_768_hw =
+            GpuBertModel::from_weights_with_precision(&ctx, &weights_768, WeightPrecision::F16Auto)
+                .unwrap();
+
+        let mut g768 = c.benchmark_group("bert_6L_768d");
+        g768.sample_size(10);
+        g768.bench_function("seq64_cpu", |bencher| {
+            bencher.iter(|| {
+                weights_768
+                    .forward_cpu(black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        g768.bench_function("seq64_gpu_f32", |bencher| {
+            bencher.iter(|| {
+                gpu_768_f32
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        g768.bench_function("seq64_gpu_f16_packed", |bencher| {
+            bencher.iter(|| {
+                gpu_768_f16
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        g768.bench_function("seq64_gpu_f16_auto", |bencher| {
+            bencher.iter(|| {
+                gpu_768_hw
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        g768.finish();
     }
 
     let routes: Vec<RouteDefinition> = (0..64)

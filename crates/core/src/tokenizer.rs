@@ -260,6 +260,42 @@ impl BpeTokenizer {
     }
 }
 
+fn wrap_with_special_tokens(
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    pad_id: u32,
+    unk_id: u32,
+    content: Vec<u32>,
+    max_len: usize,
+) -> TokenBatch {
+    let reserved = usize::from(bos_id.is_some()) + usize::from(eos_id.is_some());
+    if max_len < reserved.max(1) {
+        return TokenBatch {
+            input_ids: vec![pad_id; max_len],
+            attention_mask: vec![0; max_len],
+        };
+    }
+
+    let limit = max_len - reserved;
+    let mut ids = Vec::with_capacity(content.len().min(limit) + reserved);
+    if let Some(bos) = bos_id {
+        ids.push(bos);
+    }
+    ids.extend(content.into_iter().take(limit));
+    if let Some(eos) = eos_id {
+        ids.push(eos);
+    }
+    if ids.is_empty() {
+        ids.push(unk_id);
+    }
+
+    let real_len = ids.len();
+    TokenBatch {
+        input_ids: ids,
+        attention_mask: vec![1_u32; real_len],
+    }
+}
+
 impl Tokenizer for BpeTokenizer {
     fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
         let reserved = usize::from(self.bos_id.is_some()) + usize::from(self.eos_id.is_some());
@@ -284,23 +320,102 @@ impl Tokenizer for BpeTokenizer {
             }
         }
 
-        let mut ids = Vec::with_capacity(content.len() + reserved);
-        if let Some(bos) = self.bos_id {
-            ids.push(bos);
+        wrap_with_special_tokens(
+            self.bos_id,
+            self.eos_id,
+            self.pad_id,
+            self.unk_id,
+            content,
+            max_len,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnigramTokenizer {
+    pieces: HashMap<String, (u32, f64)>,
+    max_piece_bytes: usize,
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    unk_id: u32,
+    pad_id: u32,
+    lowercase: bool,
+}
+
+impl UnigramTokenizer {
+    fn encode_word(&self, word: &str) -> Vec<u32> {
+        let n = word.len();
+        if n == 0 {
+            return Vec::new();
         }
-        ids.extend(content);
-        if let Some(eos) = self.eos_id {
-            ids.push(eos);
-        }
-        if ids.is_empty() {
-            ids.push(self.unk_id);
+        let mut best_score = vec![f64::NEG_INFINITY; n + 1];
+        let mut backptr = vec![(0_usize, self.unk_id); n + 1];
+        best_score[0] = 0.0;
+
+        for start in 0..n {
+            if !word.is_char_boundary(start) || best_score[start] == f64::NEG_INFINITY {
+                continue;
+            }
+            let max_end = (start + self.max_piece_bytes).min(n);
+            let mut matched = false;
+            for end in (start + 1)..=max_end {
+                if !word.is_char_boundary(end) {
+                    continue;
+                }
+                if let Some(&(id, score)) = self.pieces.get(&word[start..end]) {
+                    let cand = best_score[start] + score;
+                    if cand > best_score[end] {
+                        best_score[end] = cand;
+                        backptr[end] = (start, id);
+                    }
+                    matched = true;
+                }
+            }
+            if !matched && let Some(ch) = word[start..].chars().next() {
+                let end = start + ch.len_utf8();
+                let cand = best_score[start] - 1e9;
+                if cand > best_score[end] {
+                    best_score[end] = cand;
+                    backptr[end] = (start, self.unk_id);
+                }
+            }
         }
 
-        let real_len = ids.len();
-        TokenBatch {
-            input_ids: ids,
-            attention_mask: vec![1_u32; real_len],
+        let mut rev = Vec::new();
+        let mut pos = n;
+        while pos > 0 {
+            let (prev, id) = backptr[pos];
+            rev.push(id);
+            pos = prev;
         }
+        rev.reverse();
+        rev
+    }
+}
+
+impl Tokenizer for UnigramTokenizer {
+    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
+        let normalized = if self.lowercase {
+            text.to_lowercase()
+        } else {
+            text.to_string()
+        };
+        let mut content = Vec::new();
+        for raw_word in normalized.split_whitespace() {
+            let sp_word = format!("\u{2581}{raw_word}");
+            content.extend(self.encode_word(&sp_word));
+            if content.len() >= max_len {
+                break;
+            }
+        }
+        wrap_with_special_tokens(
+            self.bos_id,
+            self.eos_id,
+            self.pad_id,
+            self.unk_id,
+            content,
+            max_len,
+        )
     }
 }
 
@@ -308,6 +423,7 @@ impl Tokenizer for BpeTokenizer {
 pub enum AnyTokenizer {
     WordPiece(WordPieceTokenizer),
     Bpe(BpeTokenizer),
+    Unigram(UnigramTokenizer),
 }
 
 impl Tokenizer for AnyTokenizer {
@@ -315,6 +431,7 @@ impl Tokenizer for AnyTokenizer {
         match self {
             Self::WordPiece(t) => t.encode(text, max_len),
             Self::Bpe(t) => t.encode(text, max_len),
+            Self::Unigram(t) => t.encode(text, max_len),
         }
     }
 }
@@ -339,12 +456,20 @@ enum HfMergeEntry {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HfVocabSection {
+    Map(HashMap<String, u32>),
+    ScoredList(Vec<(String, f64)>),
+}
+
+#[derive(Debug, Deserialize)]
 struct HfModelSection {
     #[serde(rename = "type")]
     model_type: Option<String>,
     unk_token: Option<String>,
+    unk_id: Option<u32>,
     continuing_subword_prefix: Option<String>,
-    vocab: HashMap<String, u32>,
+    vocab: HfVocabSection,
     merges: Option<Vec<HfMergeEntry>>,
 }
 
@@ -389,15 +514,68 @@ impl AnyTokenizer {
     pub fn from_tokenizer_json_str(json: &str) -> Result<Self, CoreError> {
         let parsed: HfTokenizerJson =
             serde_json::from_str(json).map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
-        let mut vocab = parsed.model.vocab;
-        for added in parsed.added_tokens {
-            vocab.insert(added.content, added.id);
-        }
         let lowercase = parsed
             .normalizer
             .as_ref()
             .and_then(|n| n.lowercase)
             .unwrap_or(false);
+
+        let is_unigram = parsed
+            .model
+            .model_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("unigram"))
+            || matches!(parsed.model.vocab, HfVocabSection::ScoredList(_));
+
+        if is_unigram {
+            let HfVocabSection::ScoredList(list) = parsed.model.vocab else {
+                return Err(CoreError::InvalidConfig(
+                    "Unigram tokenizer requires [[piece, score], ...] vocab array".to_string(),
+                ));
+            };
+            let mut pieces = HashMap::with_capacity(list.len());
+            let mut max_piece_bytes = 1_usize;
+            for (idx, (tok, score)) in list.into_iter().enumerate() {
+                max_piece_bytes = max_piece_bytes.max(tok.len());
+                pieces.insert(tok, (idx as u32, score));
+            }
+            let mut special_ids: HashMap<String, u32> = HashMap::new();
+            for (tok, (id, _)) in &pieces {
+                special_ids.insert(tok.clone(), *id);
+            }
+            for added in parsed.added_tokens {
+                special_ids.insert(added.content.clone(), added.id);
+                max_piece_bytes = max_piece_bytes.max(added.content.len());
+                pieces.entry(added.content).or_insert((added.id, 0.0));
+            }
+            let find_id =
+                |candidates: &[&str]| candidates.iter().find_map(|k| special_ids.get(*k).copied());
+            let unk_id = parsed
+                .model
+                .unk_id
+                .or_else(|| find_id(&["<unk>", "[UNK]"]))
+                .unwrap_or(0);
+            let pad_id = find_id(&["<pad>", "[PAD]"]).unwrap_or(unk_id);
+            let bos_id = find_id(&["<s>", "[CLS]"]);
+            let eos_id = find_id(&["</s>", "[SEP]"]);
+            return Ok(Self::Unigram(UnigramTokenizer {
+                pieces,
+                max_piece_bytes,
+                bos_id,
+                eos_id,
+                unk_id,
+                pad_id,
+                lowercase,
+            }));
+        }
+
+        let mut vocab = match parsed.model.vocab {
+            HfVocabSection::Map(m) => m,
+            HfVocabSection::ScoredList(_) => unreachable!(),
+        };
+        for added in parsed.added_tokens {
+            vocab.insert(added.content, added.id);
+        }
 
         let is_bpe = parsed
             .model
@@ -553,5 +731,31 @@ mod tests {
         let batch = bpe.encode("gpu", 16);
         assert_eq!(batch.input_ids, vec![0, 8, 2]);
         assert_eq!(batch.attention_mask, vec![1, 1, 1]);
+
+        let unigram_json = r#"{
+            "added_tokens": [
+                {"id": 0, "content": "<s>"},
+                {"id": 1, "content": "<pad>"},
+                {"id": 2, "content": "</s>"},
+                {"id": 3, "content": "<unk>"}
+            ],
+            "model": {
+                "type": "Unigram",
+                "unk_id": 3,
+                "vocab": [
+                    ["<s>", 0.0],
+                    ["<pad>", 0.0],
+                    ["</s>", 0.0],
+                    ["<unk>", 0.0],
+                    ["▁hello", -1.5],
+                    ["▁", -5.0],
+                    ["he", -3.0],
+                    ["llo", -3.0],
+                    ["▁world", -1.2]
+                ]
+            }
+        }"#;
+        let uni = AnyTokenizer::from_tokenizer_json_str(unigram_json).unwrap();
+        assert_eq!(uni.encode("hello world", 16).input_ids, vec![0, 4, 8, 2]);
     }
 }

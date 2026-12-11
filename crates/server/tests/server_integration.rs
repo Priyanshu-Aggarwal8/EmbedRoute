@@ -10,7 +10,8 @@ use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDecision, RouteDefinition, RouterConfig, SemanticRouter};
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::grpc::{
-    EmbedRouteGrpcService, GrpcEmbedRequest, GrpcEmbedResponse, GrpcRouteRequest, JsonCodec,
+    EmbedRouteGrpcService, GrpcEmbedRequest, GrpcEmbedResponse, GrpcRouteBatchRequest,
+    GrpcRouteBatchResponse, GrpcRouteRequest, JsonCodec,
 };
 use embedroute_server::http::{AppState, EmbeddingsResponse, build_http_router};
 use http::uri::PathAndQuery;
@@ -293,7 +294,7 @@ fn test_components() -> (Arc<SemanticRouter>, Arc<BertEmbedder>) {
 #[tokio::test]
 async fn http_endpoints_serve_health_embeddings_and_routes() {
     let (router, embedder) = test_components();
-    let app = build_http_router(AppState { router, embedder });
+    let app = build_http_router(AppState::new(router, embedder));
 
     let health_res = app
         .clone()
@@ -392,6 +393,7 @@ async fn http_endpoints_serve_health_embeddings_and_routes() {
     assert_eq!(models_json["data"][0]["id"], "synthetic-bert");
 
     let metrics_res = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/metrics")
@@ -410,6 +412,43 @@ async fn http_endpoints_serve_health_embeddings_and_routes() {
     .unwrap();
     assert!(metrics_text.contains("embedroute_router_requests_total"));
     assert!(metrics_text.contains("embedroute_batches_total"));
+
+    let reload_body = r#"{
+        "fallback_route": "general",
+        "routes": [
+            {"name": "renamed_compute", "utterances": ["gpu shader"], "threshold": 0.8}
+        ]
+    }"#;
+    let reload_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/reload")
+                .header("content-type", "application/json")
+                .body(Body::from(reload_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_res.status(), StatusCode::OK);
+
+    let after_reload = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_bytes = axum::body::to_bytes(after_reload.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let after_decision: RouteDecision = serde_json::from_slice(&after_bytes).unwrap();
+    assert_eq!(after_decision.route, "renamed_compute");
 }
 
 #[tokio::test]
@@ -456,6 +495,7 @@ async fn grpc_service_handles_embed_and_route_rpcs() {
         .unary(
             tonic::Request::new(GrpcRouteRequest {
                 input: "gpu shader".to_string(),
+                top_k: Some(2),
             }),
             PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Route"),
             JsonCodec::<GrpcRouteRequest, RouteDecision>::default(),
@@ -465,6 +505,24 @@ async fn grpc_service_handles_embed_and_route_rpcs() {
         .into_inner();
     assert!(route_resp.matched);
     assert_eq!(route_resp.route, "compute");
+    assert_eq!(route_resp.top_k.len(), 2);
+
+    client.ready().await.unwrap();
+    let batch_resp: GrpcRouteBatchResponse = client
+        .unary(
+            tonic::Request::new(GrpcRouteBatchRequest {
+                input: vec!["billing invoice".to_string(), "gpu shader".to_string()],
+                top_k: Some(2),
+            }),
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/RouteBatch"),
+            JsonCodec::<GrpcRouteBatchRequest, GrpcRouteBatchResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch_resp.decisions.len(), 2);
+    assert_eq!(batch_resp.decisions[0].route, "billing");
+    assert_eq!(batch_resp.decisions[1].route, "compute");
 
     server_handle.abort();
 }
@@ -518,7 +576,7 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
         router = router.with_matrix_scorer(scorer);
     }
     let router = Arc::new(router);
-    let app = build_http_router(AppState { router, embedder });
+    let app = build_http_router(AppState::new(router, embedder));
 
     let health_res = app
         .clone()

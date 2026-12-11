@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -6,15 +7,28 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use embedroute_router::{RouteDecision, SemanticRouter, TextEmbedder};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::BertEmbedder;
+use crate::{HotRouter, RoutesManifest, build_router_from_manifest};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub router: Arc<SemanticRouter>,
+    pub router: HotRouter,
     pub embedder: Arc<BertEmbedder>,
+    pub routes_path: Option<PathBuf>,
+}
+
+impl AppState {
+    pub fn new(router: Arc<SemanticRouter>, embedder: Arc<BertEmbedder>) -> Self {
+        Self {
+            router: HotRouter::new(router),
+            embedder,
+            routes_path: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -100,6 +114,13 @@ struct ModelsListResponse<'a> {
 }
 
 #[derive(Serialize)]
+struct ReloadRoutesResponse {
+    status: &'static str,
+    utterances: usize,
+    gpu_scorer: bool,
+}
+
+#[derive(Serialize)]
 struct ErrorBody {
     error: String,
 }
@@ -111,7 +132,88 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/route", post(route))
+        .route("/v1/routes/reload", post(reload_routes))
         .with_state(state)
+}
+
+async fn reload_routes(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<ReloadRoutesResponse>, (StatusCode, Json<ErrorBody>)> {
+    let manifest: RoutesManifest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        let Some(path) = state.routes_path.clone() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "no request body or configured routes_path to reload from".to_string(),
+                }),
+            ));
+        };
+        let bytes = std::fs::read(&path).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    };
+
+    let embedder = state.embedder.clone();
+    let router_handle = state.router.clone();
+    let (utterances, gpu_scorer) = tokio::task::spawn_blocking(move || {
+        let (next, uses_gpu) = build_router_from_manifest(&embedder, manifest)?;
+        let num_utt = next.num_utterances();
+        router_handle.swap(next)?;
+        Ok::<_, crate::ServerError>((num_utt, uses_gpu))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+
+    tracing::info!(
+        endpoint = "/v1/routes/reload",
+        utterances,
+        gpu_scorer,
+        "reloaded semantic routes"
+    );
+
+    Ok(Json(ReloadRoutesResponse {
+        status: "reloaded",
+        utterances,
+        gpu_scorer,
+    }))
 }
 
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -127,7 +229,12 @@ async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let r = state.router.stats().unwrap_or_default();
+    let r = state
+        .router
+        .current()
+        .ok()
+        .and_then(|rt| rt.stats().ok())
+        .unwrap_or_default();
     let e = state.embedder.stats();
     let body = format!(
         "# TYPE embedroute_router_requests_total counter\n\
@@ -255,7 +362,14 @@ async fn route(
     State(state): State<AppState>,
     Json(req): Json<RouteRequest>,
 ) -> Result<Json<RouteResponse>, (StatusCode, Json<ErrorBody>)> {
-    let router = state.router.clone();
+    let router = state.router.current().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
     let top_k = req.top_k;
     match req.input {
         EmbeddingInput::Single(input) => {

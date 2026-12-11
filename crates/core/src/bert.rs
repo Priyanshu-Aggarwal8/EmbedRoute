@@ -4,8 +4,8 @@ use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoreError, Tensor, TensorShape, add_bias_cpu, gelu_cpu, l2_normalize_cpu, layer_norm_cpu,
-    matmul_cpu, multi_head_attention_cpu, transpose_2d_cpu, vec_add_cpu,
+    CoreError, Tensor, TensorShape, add_bias_cpu, f16_bits_to_f32, gelu_cpu, l2_normalize_cpu,
+    layer_norm_cpu, matmul_cpu, multi_head_attention_cpu, transpose_2d_cpu, vec_add_cpu,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,11 +340,11 @@ pub fn pool_cpu(
     }
 }
 
-pub(crate) fn load_tensor(
+pub(crate) fn load_tensor_optional(
     st: &SafeTensors<'_>,
     candidates: &[&str],
     expected_shape: &[usize],
-) -> Result<Tensor, CoreError> {
+) -> Result<Option<Tensor>, CoreError> {
     for &name in candidates {
         if let Ok(view) = st.tensor(name) {
             if view.shape() != expected_shape {
@@ -354,10 +354,21 @@ pub(crate) fn load_tensor(
                 });
             }
             let data = decode_view_f32(name, &view)?;
-            return Tensor::new(data, TensorShape::new(expected_shape.to_vec())?);
+            return Ok(Some(Tensor::new(
+                data,
+                TensorShape::new(expected_shape.to_vec())?,
+            )?));
         }
     }
-    Err(CoreError::WeightLoad {
+    Ok(None)
+}
+
+pub(crate) fn load_tensor(
+    st: &SafeTensors<'_>,
+    candidates: &[&str],
+    expected_shape: &[usize],
+) -> Result<Tensor, CoreError> {
+    load_tensor_optional(st, candidates, expected_shape)?.ok_or_else(|| CoreError::WeightLoad {
         name: candidates.join(" | "),
         reason: "tensor not found in safetensors archive".to_string(),
     })
@@ -378,9 +389,15 @@ fn decode_view_f32(name: &str, view: &TensorView<'_>) -> Result<Vec<f32>, CoreEr
             .iter()
             .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16))
             .collect()),
+        Dtype::F16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c)))
+            .collect()),
         other => Err(CoreError::WeightLoad {
             name: name.to_string(),
-            reason: format!("unsupported dtype {other:?}; expected F32 or BF16"),
+            reason: format!("unsupported dtype {other:?}; expected F32, BF16, or F16"),
         }),
     }
 }
@@ -554,5 +571,23 @@ mod tests {
         assert_eq!(emb.len(), 16);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decodes_f16_safetensors_weights() {
+        let vals = [1.0_f32, -2.5, 0.25, 4.0];
+        let raw: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| crate::f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let mut map = HashMap::new();
+        map.insert(
+            "w".to_string(),
+            TensorView::new(Dtype::F16, vec![2, 2], &raw).unwrap(),
+        );
+        let archive = serialize(&map, None).unwrap();
+        let st = SafeTensors::deserialize(&archive).unwrap();
+        let loaded = load_tensor(&st, &["w"], &[2, 2]).unwrap();
+        assert_eq!(loaded.as_slice(), &vals);
     }
 }

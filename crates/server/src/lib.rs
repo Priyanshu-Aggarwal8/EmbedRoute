@@ -5,7 +5,7 @@ pub mod http;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use embedroute_core::{
     AnyTokenizer, BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy,
@@ -30,6 +30,43 @@ pub enum ServerError {
     Tonic(#[from] tonic::transport::Error),
     #[error("invalid socket address: {0}")]
     Addr(#[from] std::net::AddrParseError),
+    #[error("router lock poisoned")]
+    RouterPoisoned,
+}
+
+#[derive(Clone)]
+pub struct HotRouter {
+    inner: Arc<RwLock<Arc<SemanticRouter>>>,
+}
+
+impl HotRouter {
+    pub fn new(router: Arc<SemanticRouter>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(router)),
+        }
+    }
+
+    pub fn current(&self) -> Result<Arc<SemanticRouter>, ServerError> {
+        self.inner
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| ServerError::RouterPoisoned)
+    }
+
+    pub fn swap(&self, next: Arc<SemanticRouter>) -> Result<(), ServerError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        *guard = next;
+        Ok(())
+    }
+}
+
+impl From<Arc<SemanticRouter>> for HotRouter {
+    fn from(value: Arc<SemanticRouter>) -> Self {
+        Self::new(value)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +157,34 @@ pub fn load_server_components(
     build_components_with_weights(cfg, weights, precision)
 }
 
+pub fn build_router_from_manifest(
+    embedder: &Arc<backend::BertEmbedder>,
+    manifest: RoutesManifest,
+) -> Result<(Arc<SemanticRouter>, bool), ServerError> {
+    let router_cfg = RouterConfig {
+        fallback_route: manifest
+            .fallback_route
+            .unwrap_or_else(|| "fallback".to_string()),
+        exact_cache_capacity: manifest.exact_cache_capacity.unwrap_or(1024),
+        normalize_cache_keys: true,
+    };
+    let mut router = SemanticRouter::new(embedder.clone(), manifest.routes, router_cfg)?;
+    if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
+        let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
+        router = router.with_semantic_cache(sem_cap, threshold)?;
+    }
+    let mut uses_gpu_scorer = false;
+    if router.num_utterances() >= 64
+        && let Some(scorer) =
+            embedder.create_cosine_scorer(router.utterance_matrix(), router.num_utterances())
+    {
+        router = router.with_matrix_scorer(scorer);
+        uses_gpu_scorer = true;
+    }
+
+    Ok((Arc::new(router), uses_gpu_scorer))
+}
+
 fn build_components_with_weights(
     cfg: &ServerConfig,
     weights: ModelWeights,
@@ -140,26 +205,9 @@ fn build_components_with_weights(
 
     let manifest_bytes = std::fs::read(&cfg.routes_path)?;
     let manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
-    let router_cfg = RouterConfig {
-        fallback_route: manifest
-            .fallback_route
-            .unwrap_or_else(|| "fallback".to_string()),
-        exact_cache_capacity: manifest.exact_cache_capacity.unwrap_or(1024),
-        normalize_cache_keys: true,
-    };
-    let mut router = SemanticRouter::new(embedder.clone(), manifest.routes, router_cfg)?;
-    if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
-        let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
-        router = router.with_semantic_cache(sem_cap, threshold)?;
-    }
-    if router.num_utterances() >= 64
-        && let Some(scorer) =
-            embedder.create_cosine_scorer(router.utterance_matrix(), router.num_utterances())
-    {
-        router = router.with_matrix_scorer(scorer);
-    }
+    let (router, _) = build_router_from_manifest(&embedder, manifest)?;
 
-    Ok((Arc::new(router), embedder))
+    Ok((router, embedder))
 }
 
 pub async fn serve_dual(
@@ -168,14 +216,26 @@ pub async fn serve_dual(
     router: Arc<SemanticRouter>,
     embedder: Arc<backend::BertEmbedder>,
 ) -> Result<(), ServerError> {
+    serve_dual_with_routes_path(http_addr, grpc_addr, router, embedder, None).await
+}
+
+pub async fn serve_dual_with_routes_path(
+    http_addr: SocketAddr,
+    grpc_addr: SocketAddr,
+    router: Arc<SemanticRouter>,
+    embedder: Arc<backend::BertEmbedder>,
+    routes_path: Option<PathBuf>,
+) -> Result<(), ServerError> {
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
 
+    let hot_router = HotRouter::new(router);
     let app = http::build_http_router(http::AppState {
-        router: router.clone(),
+        router: hot_router.clone(),
         embedder: embedder.clone(),
+        routes_path,
     });
-    let grpc_svc = grpc::EmbedRouteGrpcService::new(router, embedder);
+    let grpc_svc = grpc::EmbedRouteGrpcService::new(hot_router, embedder);
 
     let http_task = async move {
         axum::serve(http_listener, app)

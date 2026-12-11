@@ -3,7 +3,7 @@ use std::path::Path;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
-use crate::bert::{PoolingStrategy, load_tensor, pool_cpu};
+use crate::bert::{PoolingStrategy, load_tensor, load_tensor_optional, pool_cpu};
 use crate::{
     CoreError, Tensor, TensorShape, l2_normalize_cpu, layer_norm_cpu, matmul_bias_cpu,
     multi_head_attention_cpu, rope_cpu, swiglu_cpu, transpose_2d_cpu, vec_add_cpu,
@@ -141,24 +141,75 @@ impl NomicWeights {
                 let c2 = format!("encoder.layer.{idx}.{suffix}");
                 load_tensor(&st, &[&c1, &c2], &[len])
             };
+            let load_bias = |suffix: &str, len: usize| -> Result<Tensor, CoreError> {
+                let c1 = format!("encoder.layers.{idx}.{suffix}");
+                let c2 = format!("encoder.layer.{idx}.{suffix}");
+                match load_tensor_optional(&st, &[&c1, &c2], &[len])? {
+                    Some(t) => Ok(t),
+                    None => Ok(Tensor::zeros(TensorShape::new(vec![len])?)),
+                }
+            };
+
+            let wqkv_c1 = format!("encoder.layers.{idx}.attn.Wqkv.weight");
+            let wqkv_c2 = format!("encoder.layer.{idx}.attn.Wqkv.weight");
+            let (w_q, w_k, w_v) = if let Some(wqkv) =
+                load_tensor_optional(&st, &[&wqkv_c1, &wqkv_c2], &[3 * h, h])?
+            {
+                let chunk = h * h;
+                let data = wqkv.as_slice();
+                let shape = TensorShape::new(vec![h, h])?;
+                let q = transpose_2d_cpu(&Tensor::new(data[0..chunk].to_vec(), shape.clone())?)?;
+                let k = transpose_2d_cpu(&Tensor::new(
+                    data[chunk..2 * chunk].to_vec(),
+                    shape.clone(),
+                )?)?;
+                let v =
+                    transpose_2d_cpu(&Tensor::new(data[2 * chunk..3 * chunk].to_vec(), shape)?)?;
+                (q, k, v)
+            } else {
+                (
+                    load_linear("attn.q_proj.weight", h, h)?,
+                    load_linear("attn.k_proj.weight", h, h)?,
+                    load_linear("attn.v_proj.weight", h, h)?,
+                )
+            };
+
+            let bqkv_c1 = format!("encoder.layers.{idx}.attn.Wqkv.bias");
+            let bqkv_c2 = format!("encoder.layer.{idx}.attn.Wqkv.bias");
+            let (b_q, b_k, b_v) =
+                if let Some(bqkv) = load_tensor_optional(&st, &[&bqkv_c1, &bqkv_c2], &[3 * h])? {
+                    let data = bqkv.as_slice();
+                    let shape = TensorShape::new(vec![h])?;
+                    (
+                        Tensor::new(data[0..h].to_vec(), shape.clone())?,
+                        Tensor::new(data[h..2 * h].to_vec(), shape.clone())?,
+                        Tensor::new(data[2 * h..3 * h].to_vec(), shape)?,
+                    )
+                } else {
+                    (
+                        load_bias("attn.q_proj.bias", h)?,
+                        load_bias("attn.k_proj.bias", h)?,
+                        load_bias("attn.v_proj.bias", h)?,
+                    )
+                };
 
             layers.push(NomicLayerWeights {
-                w_q: load_linear("attn.q_proj.weight", h, h)?,
-                b_q: load_vec("attn.q_proj.bias", h)?,
-                w_k: load_linear("attn.k_proj.weight", h, h)?,
-                b_k: load_vec("attn.k_proj.bias", h)?,
-                w_v: load_linear("attn.v_proj.weight", h, h)?,
-                b_v: load_vec("attn.v_proj.bias", h)?,
+                w_q,
+                b_q,
+                w_k,
+                b_k,
+                w_v,
+                b_v,
                 w_o: load_linear("attn.out_proj.weight", h, h)?,
-                b_o: load_vec("attn.out_proj.bias", h)?,
+                b_o: load_bias("attn.out_proj.bias", h)?,
                 attn_ln_gamma: load_vec("norm1.weight", h)?,
                 attn_ln_beta: load_vec("norm1.bias", h)?,
-                w_gate: load_linear("mlp.fc11.weight", inter, h)?,
-                b_gate: load_vec("mlp.fc11.bias", inter)?,
-                w_up: load_linear("mlp.fc12.weight", inter, h)?,
-                b_up: load_vec("mlp.fc12.bias", inter)?,
+                w_gate: load_linear("mlp.fc12.weight", inter, h)?,
+                b_gate: load_bias("mlp.fc12.bias", inter)?,
+                w_up: load_linear("mlp.fc11.weight", inter, h)?,
+                b_up: load_bias("mlp.fc11.bias", inter)?,
                 w_down: load_linear("mlp.fc2.weight", h, inter)?,
-                b_down: load_vec("mlp.fc2.bias", h)?,
+                b_down: load_bias("mlp.fc2.bias", h)?,
                 ffn_ln_gamma: load_vec("norm2.weight", h)?,
                 ffn_ln_beta: load_vec("norm2.bias", h)?,
             });
