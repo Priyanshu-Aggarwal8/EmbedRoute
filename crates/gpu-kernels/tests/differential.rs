@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use embedroute_core::{
-    BertConfig, BertWeights, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_cpu,
-    max_abs_diff, multi_head_attention_cpu, softmax_cpu, vec_add_cpu,
+    BertConfig, BertWeights, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_bias_cpu,
+    matmul_cpu, max_abs_diff, multi_head_attention_cpu, softmax_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_gpu, softmax_gpu,
-    vec_add_gpu,
+    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_gpu, matmul_gpu,
+    softmax_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -56,6 +56,35 @@ fn matmul_matches_cpu_golden_across_shapes() {
         assert!(
             diff <= TOLERANCE,
             "shape=({m}, {k}, {n}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn matmul_bias_matches_cpu_golden_across_shapes() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for (m, k, n) in [(1_usize, 1_usize, 1_usize), (16, 16, 16), (65, 129, 33)] {
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+
+        let a = Tensor::from_slice(&a_data, vec![m, k]).unwrap();
+        let b = Tensor::from_slice(&b_data, vec![k, n]).unwrap();
+        let bias = Tensor::from_slice(&bias_data, vec![n]).unwrap();
+
+        let expected = matmul_bias_cpu(&a, &b, &bias).unwrap();
+        let actual = matmul_bias_gpu(&ctx, &a, &b, &bias).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "matmul_bias ({m}, {k}, {n}): max_abs_diff={diff} exceeded {TOLERANCE}"
         );
     }
 }
@@ -328,15 +357,25 @@ fn bert_forward_matches_cpu_golden_from_safetensors() {
         let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
         let gpu_model = GpuBertModel::from_weights(&ctx, &weights).unwrap();
 
-        let ids = [2_u32, 9, 14, 21, 3, 0];
-        let mask = [1_u32, 1, 1, 1, 1, 0];
-        let expected = weights.forward_cpu(&ids, &mask).unwrap();
-        let actual = gpu_model.forward(&ctx, &ids, &mask).unwrap();
+        let cases = [
+            (&[2_u32, 9, 14, 21, 3, 0][..], &[1_u32, 1, 1, 1, 1, 0][..]),
+            (
+                &[2_u32, 4, 5, 6, 7, 8, 9, 10, 3, 0][..],
+                &[1_u32, 1, 1, 1, 1, 1, 1, 1, 1, 0][..],
+            ),
+            (&[2_u32, 5, 3][..], &[1_u32, 1, 1][..]),
+        ];
 
-        let diff = max_abs_diff(&expected, &actual).unwrap();
-        assert!(
-            diff <= TOLERANCE,
-            "bert forward pooling={pooling:?}: max_abs_diff={diff} exceeded {TOLERANCE}"
-        );
+        for (ids, mask) in cases {
+            let expected = weights.forward_cpu(ids, mask).unwrap();
+            let actual = gpu_model.forward(&ctx, ids, mask).unwrap();
+
+            let diff = max_abs_diff(&expected, &actual).unwrap();
+            assert!(
+                diff <= TOLERANCE,
+                "bert forward pooling={pooling:?} len={}: max_abs_diff={diff} exceeded {TOLERANCE}",
+                ids.len()
+            );
+        }
     }
 }

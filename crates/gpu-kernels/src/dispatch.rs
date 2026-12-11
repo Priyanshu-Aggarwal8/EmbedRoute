@@ -22,14 +22,12 @@ impl CompiledKernel {
         Self { pipeline, layout }
     }
 
-    pub fn encode(
+    pub fn bind(
         &self,
         ctx: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
         label: &str,
         bindings: &[&wgpu::Buffer],
-        workgroups: [u32; 3],
-    ) {
+    ) -> wgpu::BindGroup {
         let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
             .iter()
             .enumerate()
@@ -39,19 +37,39 @@ impl CompiledKernel {
             })
             .collect();
 
-        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.layout,
             entries: &entries,
-        });
+        })
+    }
 
+    pub fn encode_bound(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        bind_group: &wgpu::BindGroup,
+        workgroups: [u32; 3],
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(label),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+    }
+
+    pub fn encode(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        bindings: &[&wgpu::Buffer],
+        workgroups: [u32; 3],
+    ) {
+        let bind_group = self.bind(ctx, label, bindings);
+        self.encode_bound(encoder, label, &bind_group, workgroups);
     }
 }
 

@@ -75,6 +75,11 @@ pub fn matmul_cpu(a: &Tensor, b: &Tensor) -> Result<Tensor, CoreError> {
     Tensor::new(out, TensorShape::new(vec![m, n])?)
 }
 
+pub fn matmul_bias_cpu(a: &Tensor, b: &Tensor, bias: &Tensor) -> Result<Tensor, CoreError> {
+    let mm = matmul_cpu(a, b)?;
+    add_bias_cpu(&mm, bias)
+}
+
 pub fn gelu_cpu(x: &Tensor) -> Result<Tensor, CoreError> {
     let out: Vec<f32> = x
         .as_slice()

@@ -23,6 +23,15 @@ pub fn storage_read_u32(ctx: &GpuContext, label: &str, data: &[u32]) -> wgpu::Bu
         })
 }
 
+pub fn storage_dst_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu::Buffer {
+    ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: byte_len,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 pub fn storage_rw_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu::Buffer {
     ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -37,31 +46,20 @@ pub fn uniform_buffer<T: Pod>(ctx: &GpuContext, label: &str, value: &T) -> wgpu:
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::bytes_of(value),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         })
 }
 
-pub fn readback_f32(
-    ctx: &GpuContext,
-    src: &wgpu::Buffer,
-    len: usize,
-) -> Result<Vec<f32>, GpuError> {
-    let byte_len = (len * std::mem::size_of::<f32>()) as u64;
-    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging-readback"),
+pub fn staging_read_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu::Buffer {
+    ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
         size: byte_len,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    })
+}
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("readback-copy"),
-        });
-    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
-    ctx.queue.submit(Some(encoder.finish()));
-
+pub fn map_readback_f32(ctx: &GpuContext, staging: &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
     let slice = staging.slice(..);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -80,4 +78,23 @@ pub fn readback_f32(
     drop(mapped);
     staging.unmap();
     Ok(result)
+}
+
+pub fn readback_f32(
+    ctx: &GpuContext,
+    src: &wgpu::Buffer,
+    len: usize,
+) -> Result<Vec<f32>, GpuError> {
+    let byte_len = (len * std::mem::size_of::<f32>()) as u64;
+    let staging = staging_read_buffer(ctx, "staging-readback", byte_len);
+
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback-copy"),
+        });
+    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
+    ctx.queue.submit(Some(encoder.finish()));
+
+    map_readback_f32(ctx, &staging)
 }

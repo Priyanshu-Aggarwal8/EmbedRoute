@@ -11,6 +11,6 @@ pub use error::GpuError;
 pub use kernels::attention::attention_gpu;
 pub use kernels::gelu::gelu_gpu;
 pub use kernels::layer_norm::layer_norm_gpu;
-pub use kernels::matmul::matmul_gpu;
+pub use kernels::matmul::{matmul_bias_gpu, matmul_gpu};
 pub use kernels::softmax::softmax_gpu;
 pub use kernels::vec_add::vec_add_gpu;

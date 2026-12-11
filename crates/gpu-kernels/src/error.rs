@@ -17,6 +17,8 @@ pub enum GpuError {
     MappingChannelClosed,
     #[error("buffer length {0} exceeds u32 GPU dispatch bounds")]
     LengthOverflow(usize),
+    #[error("scratch lock poisoned")]
+    ScratchPoisoned,
     #[error("core tensor error: {0}")]
     Core(#[from] CoreError),
 }
