@@ -346,13 +346,70 @@ async fn http_endpoints_serve_health_embeddings_and_routes() {
     assert_eq!(first_decision.route, "billing");
     assert!(!first_decision.cache_hit);
 
-    let second = app.oneshot(route_req()).await.unwrap();
+    let second = app.clone().oneshot(route_req()).await.unwrap();
     let second_bytes = axum::body::to_bytes(second.into_body(), usize::MAX)
         .await
         .unwrap();
     let second_decision: RouteDecision = serde_json::from_slice(&second_bytes).unwrap();
     assert!(second_decision.cache_hit);
     assert_eq!(second_decision.route, "billing");
+
+    let batch_route_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":["billing invoice","gpu shader"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_route_res.status(), StatusCode::OK);
+    let batch_route_bytes = axum::body::to_bytes(batch_route_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_route_bytes).unwrap();
+    assert_eq!(batch_json["object"], "list");
+    assert_eq!(batch_json["data"].as_array().unwrap().len(), 2);
+
+    let models_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_res.status(), StatusCode::OK);
+    let models_bytes = axum::body::to_bytes(models_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let models_json: serde_json::Value = serde_json::from_slice(&models_bytes).unwrap();
+    assert_eq!(models_json["data"][0]["id"], "synthetic-bert");
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("embedroute_router_requests_total"));
+    assert!(metrics_text.contains("embedroute_batches_total"));
 }
 
 #[tokio::test]
@@ -438,7 +495,8 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
             WeightPrecision::F16Packed,
             false,
         )
-        .unwrap(),
+        .unwrap()
+        .with_micro_batching(16, 1),
     );
     let routes = vec![
         RouteDefinition {

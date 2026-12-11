@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -99,6 +100,66 @@ impl ExactCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RouterStats {
+    pub total_requests: u64,
+    pub l1_hits: u64,
+    pub l1_5_hits: u64,
+    pub misses: u64,
+    pub l1_entries: usize,
+    pub l1_5_entries: usize,
+}
+
+struct SemanticCache {
+    capacity: usize,
+    threshold: f32,
+    entries: VecDeque<(Vec<f32>, RouteDecision)>,
+}
+
+impl SemanticCache {
+    fn disabled() -> Self {
+        Self {
+            capacity: 0,
+            threshold: 1.0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn new(capacity: usize, threshold: f32) -> Self {
+        Self {
+            capacity,
+            threshold,
+            entries: VecDeque::with_capacity(capacity.min(1024)),
+        }
+    }
+
+    fn get(&self, query_vec: &[f32]) -> Option<RouteDecision> {
+        if self.capacity == 0 || self.entries.is_empty() {
+            return None;
+        }
+        let mut best_sim = self.threshold;
+        let mut best_decision: Option<&RouteDecision> = None;
+        for (vec, decision) in &self.entries {
+            let sim: f32 = vec.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
+            if sim >= best_sim {
+                best_sim = sim;
+                best_decision = Some(decision);
+            }
+        }
+        best_decision.cloned()
+    }
+
+    fn insert(&mut self, query_vec: Vec<f32>, decision: RouteDecision) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((query_vec, decision));
+    }
+}
+
 pub struct SemanticRouter {
     embedder: Arc<dyn TextEmbedder>,
     config: RouterConfig,
@@ -107,6 +168,11 @@ pub struct SemanticRouter {
     utterance_route_idx: Vec<usize>,
     dim: usize,
     cache: RwLock<ExactCache>,
+    semantic_cache: RwLock<SemanticCache>,
+    total_requests: AtomicU64,
+    l1_hits: AtomicU64,
+    l1_5_hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl SemanticRouter {
@@ -182,36 +248,64 @@ impl SemanticRouter {
             utterance_route_idx,
             dim,
             cache: RwLock::new(ExactCache::new(config.exact_cache_capacity)),
+            semantic_cache: RwLock::new(SemanticCache::disabled()),
+            total_requests: AtomicU64::new(0),
+            l1_hits: AtomicU64::new(0),
+            l1_5_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             config,
         })
     }
 
-    pub fn route(&self, query: &str) -> Result<RouteDecision, RouterError> {
-        let start = Instant::now();
-        let cache_key = if self.config.normalize_cache_keys {
+    pub fn with_semantic_cache(self, capacity: usize, threshold: f32) -> Result<Self, RouterError> {
+        if !threshold.is_finite() || !(-1.0..=1.0).contains(&threshold) {
+            return Err(RouterError::InvalidThreshold {
+                name: "semantic_cache".to_string(),
+                threshold,
+            });
+        }
+        {
+            let mut guard = self
+                .semantic_cache
+                .write()
+                .map_err(|_| RouterError::CachePoisoned)?;
+            *guard = SemanticCache::new(capacity, threshold);
+        }
+        Ok(self)
+    }
+
+    pub fn stats(&self) -> Result<RouterStats, RouterError> {
+        let l1_entries = self
+            .cache
+            .read()
+            .map_err(|_| RouterError::CachePoisoned)?
+            .entries
+            .len();
+        let l1_5_entries = self
+            .semantic_cache
+            .read()
+            .map_err(|_| RouterError::CachePoisoned)?
+            .entries
+            .len();
+        Ok(RouterStats {
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            l1_hits: self.l1_hits.load(Ordering::Relaxed),
+            l1_5_hits: self.l1_5_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            l1_entries,
+            l1_5_entries,
+        })
+    }
+
+    fn cache_key(&self, query: &str) -> String {
+        if self.config.normalize_cache_keys {
             query.trim().to_ascii_lowercase()
         } else {
             query.to_string()
-        };
-
-        {
-            let guard = self.cache.read().map_err(|_| RouterError::CachePoisoned)?;
-            if let Some(mut cached) = guard.get(&cache_key) {
-                cached.cache_hit = true;
-                cached.latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-                return Ok(cached);
-            }
         }
+    }
 
-        let raw = self.embedder.embed(query)?;
-        if raw.len() != self.dim {
-            return Err(RouterError::EmbeddingDimMismatch {
-                expected: self.dim,
-                actual: raw.len(),
-            });
-        }
-        let query_vec = l2_normalize_cpu(&raw);
-
+    fn score_l2(&self, query_vec: &[f32]) -> (bool, String, f32) {
         let mut best_score = f32::NEG_INFINITY;
         let mut best_route_idx = 0_usize;
 
@@ -231,21 +325,117 @@ impl SemanticRouter {
         } else {
             self.config.fallback_route.clone()
         };
+        (matched, route_name, best_score)
+    }
 
-        let decision = RouteDecision {
-            matched,
-            route: route_name,
-            score: best_score,
-            cache_hit: false,
-            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-        };
+    pub fn route(&self, query: &str) -> Result<RouteDecision, RouterError> {
+        self.route_batch(&[query])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| RouterError::EmbedFailed("empty route batch result".to_string()))
+    }
+
+    pub fn route_batch(&self, queries: &[&str]) -> Result<Vec<RouteDecision>, RouterError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = Instant::now();
+        self.total_requests
+            .fetch_add(queries.len() as u64, Ordering::Relaxed);
+
+        let keys: Vec<String> = queries.iter().map(|q| self.cache_key(q)).collect();
+        let mut out: Vec<Option<RouteDecision>> = vec![None; queries.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_queries = Vec::new();
 
         {
-            let mut guard = self.cache.write().map_err(|_| RouterError::CachePoisoned)?;
-            guard.insert(cache_key, decision.clone());
+            let guard = self.cache.read().map_err(|_| RouterError::CachePoisoned)?;
+            for (idx, key) in keys.iter().enumerate() {
+                if let Some(mut cached) = guard.get(key) {
+                    cached.cache_hit = true;
+                    cached.latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    out[idx] = Some(cached);
+                    self.l1_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    miss_indices.push(idx);
+                    miss_queries.push(queries[idx]);
+                }
+            }
         }
 
-        Ok(decision)
+        if miss_queries.is_empty() {
+            return Ok(out.into_iter().flatten().collect());
+        }
+
+        let embedded = self.embedder.embed_batch(&miss_queries)?;
+        if embedded.len() != miss_queries.len() {
+            return Err(RouterError::EmbedFailed(format!(
+                "batch embed returned {} vectors for {} queries",
+                embedded.len(),
+                miss_queries.len()
+            )));
+        }
+
+        let mut new_exact = Vec::new();
+        let mut new_semantic = Vec::new();
+
+        {
+            let sem_guard = self
+                .semantic_cache
+                .read()
+                .map_err(|_| RouterError::CachePoisoned)?;
+
+            for (orig_idx, raw) in miss_indices.into_iter().zip(embedded) {
+                if raw.len() != self.dim {
+                    return Err(RouterError::EmbeddingDimMismatch {
+                        expected: self.dim,
+                        actual: raw.len(),
+                    });
+                }
+                let query_vec = l2_normalize_cpu(&raw);
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+
+                let decision = if let Some(mut cached) = sem_guard.get(&query_vec) {
+                    self.l1_5_hits.fetch_add(1, Ordering::Relaxed);
+                    cached.cache_hit = true;
+                    cached.latency_ms = elapsed;
+                    cached
+                } else {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    let (matched, route, score) = self.score_l2(&query_vec);
+                    let fresh = RouteDecision {
+                        matched,
+                        route,
+                        score,
+                        cache_hit: false,
+                        latency_ms: elapsed,
+                    };
+                    new_semantic.push((query_vec, fresh.clone()));
+                    fresh
+                };
+
+                new_exact.push((keys[orig_idx].clone(), decision.clone()));
+                out[orig_idx] = Some(decision);
+            }
+        }
+
+        if !new_exact.is_empty() {
+            let mut guard = self.cache.write().map_err(|_| RouterError::CachePoisoned)?;
+            for (k, d) in new_exact {
+                guard.insert(k, d);
+            }
+        }
+        if !new_semantic.is_empty() {
+            let mut sem_guard = self
+                .semantic_cache
+                .write()
+                .map_err(|_| RouterError::CachePoisoned)?;
+            for (v, d) in new_semantic {
+                sem_guard.insert(v, d);
+            }
+        }
+
+        Ok(out.into_iter().flatten().collect())
     }
 
     pub fn embedder(&self) -> &Arc<dyn TextEmbedder> {
@@ -400,5 +590,114 @@ mod tests {
         ];
         let _ = SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap();
         assert_eq!(embedder.batches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn route_batch_partitions_l1_hits_from_single_embed_batch() {
+        struct CountingBatchEmbedder {
+            batches: AtomicUsize,
+            items: AtomicUsize,
+        }
+
+        impl TextEmbedder for CountingBatchEmbedder {
+            fn dim(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                if text.contains("invoice") {
+                    Ok(vec![1.0, 0.0])
+                } else if text.contains("shader") {
+                    Ok(vec![0.0, 1.0])
+                } else {
+                    Ok(vec![0.7, 0.7])
+                }
+            }
+
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+                self.batches.fetch_add(1, Ordering::SeqCst);
+                self.items.fetch_add(texts.len(), Ordering::SeqCst);
+                texts.iter().map(|t| self.embed(t)).collect()
+            }
+        }
+
+        let embedder = Arc::new(CountingBatchEmbedder {
+            batches: AtomicUsize::new(0),
+            items: AtomicUsize::new(0),
+        });
+        let routes = vec![
+            RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["invoice".to_string()],
+                threshold: 0.9,
+            },
+            RouteDefinition {
+                name: "compute".to_string(),
+                utterances: vec!["shader".to_string()],
+                threshold: 0.9,
+            },
+        ];
+        let router =
+            SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap();
+        let _ = router.route("invoice").unwrap();
+        let init_and_warm_batches = embedder.batches.load(Ordering::SeqCst);
+        let init_and_warm_items = embedder.items.load(Ordering::SeqCst);
+
+        let batch = router
+            .route_batch(&["invoice", "compile shader", "invoice"])
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(batch[0].cache_hit);
+        assert_eq!(batch[0].route, "billing");
+        assert!(!batch[1].cache_hit);
+        assert_eq!(batch[1].route, "compute");
+        assert!(batch[2].cache_hit);
+        assert_eq!(batch[2].route, "billing");
+
+        assert_eq!(
+            embedder.batches.load(Ordering::SeqCst),
+            init_and_warm_batches + 1
+        );
+        assert_eq!(
+            embedder.items.load(Ordering::SeqCst),
+            init_and_warm_items + 1
+        );
+
+        let stats = router.stats().unwrap();
+        assert_eq!(stats.total_requests, 4);
+        assert_eq!(stats.l1_hits, 2);
+        assert_eq!(stats.misses, 2);
+    }
+
+    #[test]
+    fn semantic_l1_5_cache_hits_near_duplicate_embeddings() {
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let routes = vec![
+            RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["invoice".to_string()],
+                threshold: 0.8,
+            },
+            RouteDefinition {
+                name: "compute".to_string(),
+                utterances: vec!["shader".to_string()],
+                threshold: 0.8,
+            },
+        ];
+        let router = SemanticRouter::new(embedder, routes, RouterConfig::default())
+            .unwrap()
+            .with_semantic_cache(16, 0.99)
+            .unwrap();
+
+        let first = router.route("invoice payment").unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(first.route, "billing");
+
+        let second = router.route("another billing statement").unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.route, "billing");
+
+        let stats = router.stats().unwrap();
+        assert_eq!(stats.l1_5_hits, 1);
     }
 }

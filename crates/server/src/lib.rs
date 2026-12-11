@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod batcher;
 pub mod grpc;
 pub mod http;
 
@@ -45,12 +46,16 @@ pub struct ServerConfig {
     pub max_seq_len: usize,
     pub force_cpu: bool,
     pub model_name: String,
+    pub batch_max_size: usize,
+    pub batch_window_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RoutesManifest {
     pub fallback_route: Option<String>,
     pub exact_cache_capacity: Option<usize>,
+    pub semantic_cache_capacity: Option<usize>,
+    pub semantic_cache_threshold: Option<f32>,
     pub routes: Vec<RouteDefinition>,
 }
 
@@ -119,14 +124,17 @@ fn build_components_with_weights(
     precision: WeightPrecision,
 ) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
     let tokenizer = Arc::new(WordPieceTokenizer::from_vocab_file(&cfg.vocab_path)?);
-    let embedder = Arc::new(backend::BertEmbedder::from_model_weights(
-        weights,
-        tokenizer,
-        cfg.max_seq_len,
-        &cfg.model_name,
-        precision,
-        cfg.force_cpu,
-    )?);
+    let embedder = Arc::new(
+        backend::BertEmbedder::from_model_weights(
+            weights,
+            tokenizer,
+            cfg.max_seq_len,
+            &cfg.model_name,
+            precision,
+            cfg.force_cpu,
+        )?
+        .with_micro_batching(cfg.batch_max_size, cfg.batch_window_ms),
+    );
 
     let manifest_bytes = std::fs::read(&cfg.routes_path)?;
     let manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -137,13 +145,13 @@ fn build_components_with_weights(
         exact_cache_capacity: manifest.exact_cache_capacity.unwrap_or(1024),
         normalize_cache_keys: true,
     };
-    let router = Arc::new(SemanticRouter::new(
-        embedder.clone(),
-        manifest.routes,
-        router_cfg,
-    )?);
+    let mut router = SemanticRouter::new(embedder.clone(), manifest.routes, router_cfg)?;
+    if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
+        let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
+        router = router.with_semantic_cache(sem_cap, threshold)?;
+    }
 
-    Ok((router, embedder))
+    Ok((Arc::new(router), embedder))
 }
 
 pub async fn serve_dual(

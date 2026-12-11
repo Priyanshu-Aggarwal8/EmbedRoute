@@ -1,14 +1,38 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use embedroute_core::{BertWeights, ModelWeights, NomicWeights, Tokenizer, WordPieceTokenizer};
 use embedroute_gpu::{GpuBertModel, GpuContext, GpuNomicModel, WeightPrecision};
 use embedroute_router::{RouterError, TextEmbedder};
+
+use crate::batcher::{AtomicEmbedStats, BatcherStats, TokenBatcher};
 
 enum ComputeEngine {
     BertGpu(Box<(GpuContext, GpuBertModel)>),
     BertCpu(Box<BertWeights>),
     NomicGpu(Box<(GpuContext, GpuNomicModel)>),
     NomicCpu(Box<NomicWeights>),
+}
+
+impl ComputeEngine {
+    fn run_batch(&self, slices: &[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            ComputeEngine::BertGpu(inner) => {
+                let (ctx, model) = &**inner;
+                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+            }
+            ComputeEngine::BertCpu(weights) => {
+                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
+            }
+            ComputeEngine::NomicGpu(inner) => {
+                let (ctx, model) = &**inner;
+                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+            }
+            ComputeEngine::NomicCpu(weights) => {
+                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 pub struct BertEmbedder {
@@ -19,7 +43,10 @@ pub struct BertEmbedder {
     precision: &'static str,
     model_name: String,
     adapter_name: String,
-    engine: ComputeEngine,
+    backend_kind: &'static str,
+    engine: Arc<ComputeEngine>,
+    stats: Arc<AtomicEmbedStats>,
+    batcher: Option<TokenBatcher>,
 }
 
 impl BertEmbedder {
@@ -89,6 +116,7 @@ impl BertEmbedder {
             WeightPrecision::F32 => "f32",
             WeightPrecision::F16Packed => "f16_packed",
         };
+        let stats = Arc::new(AtomicEmbedStats::default());
 
         match weights {
             ModelWeights::Bert(bert) => {
@@ -108,7 +136,10 @@ impl BertEmbedder {
                         precision: precision_str,
                         model_name,
                         adapter_name,
-                        engine: ComputeEngine::BertGpu(Box::new((ctx, model))),
+                        backend_kind: "gpu",
+                        engine: Arc::new(ComputeEngine::BertGpu(Box::new((ctx, model)))),
+                        stats,
+                        batcher: None,
                     });
                 }
                 Ok(Self {
@@ -119,7 +150,10 @@ impl BertEmbedder {
                     precision: "f32",
                     model_name,
                     adapter_name: "cpu-golden".to_string(),
-                    engine: ComputeEngine::BertCpu(bert),
+                    backend_kind: "cpu",
+                    engine: Arc::new(ComputeEngine::BertCpu(bert)),
+                    stats,
+                    batcher: None,
                 })
             }
             ModelWeights::Nomic(nomic) => {
@@ -139,7 +173,10 @@ impl BertEmbedder {
                         precision: precision_str,
                         model_name,
                         adapter_name,
-                        engine: ComputeEngine::NomicGpu(Box::new((ctx, model))),
+                        backend_kind: "gpu",
+                        engine: Arc::new(ComputeEngine::NomicGpu(Box::new((ctx, model)))),
+                        stats,
+                        batcher: None,
                     });
                 }
                 Ok(Self {
@@ -150,17 +187,33 @@ impl BertEmbedder {
                     precision: "f32",
                     model_name,
                     adapter_name: "cpu-golden".to_string(),
-                    engine: ComputeEngine::NomicCpu(nomic),
+                    backend_kind: "cpu",
+                    engine: Arc::new(ComputeEngine::NomicCpu(nomic)),
+                    stats,
+                    batcher: None,
                 })
             }
         }
     }
 
-    pub fn backend_kind(&self) -> &'static str {
-        match &self.engine {
-            ComputeEngine::BertGpu(_) | ComputeEngine::NomicGpu(_) => "gpu",
-            ComputeEngine::BertCpu(_) | ComputeEngine::NomicCpu(_) => "cpu",
+    pub fn with_micro_batching(mut self, max_batch_items: usize, window_ms: u64) -> Self {
+        if max_batch_items <= 1 {
+            self.batcher = None;
+            return self;
         }
+        let engine = self.engine.clone();
+        let stats = self.stats.clone();
+        self.batcher = Some(TokenBatcher::new(
+            max_batch_items,
+            Duration::from_millis(window_ms),
+            stats,
+            move |slices| engine.run_batch(slices),
+        ));
+        self
+    }
+
+    pub fn backend_kind(&self) -> &'static str {
+        self.backend_kind
     }
 
     pub fn arch_kind(&self) -> &'static str {
@@ -177,6 +230,10 @@ impl BertEmbedder {
 
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    pub fn stats(&self) -> BatcherStats {
+        self.stats.snapshot()
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
@@ -207,30 +264,21 @@ impl TextEmbedder for BertEmbedder {
             .iter()
             .map(|text| self.tokenizer.encode(text, self.max_seq_len))
             .collect();
+
+        if let Some(batcher) = &self.batcher {
+            return batcher.submit(tokenized).map_err(RouterError::EmbedFailed);
+        }
+
         let slices: Vec<(&[u32], &[u32])> = tokenized
             .iter()
             .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
             .collect();
-
-        match &self.engine {
-            ComputeEngine::BertGpu(inner) => {
-                let (ctx, model) = &**inner;
-                model
-                    .forward_batch(ctx, &slices)
-                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))
-            }
-            ComputeEngine::BertCpu(weights) => weights
-                .forward_batch_cpu(&slices)
-                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
-            ComputeEngine::NomicGpu(inner) => {
-                let (ctx, model) = &**inner;
-                model
-                    .forward_batch(ctx, &slices)
-                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))
-            }
-            ComputeEngine::NomicCpu(weights) => weights
-                .forward_batch_cpu(&slices)
-                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
-        }
+        let start = Instant::now();
+        let out = self
+            .engine
+            .run_batch(&slices)
+            .map_err(RouterError::EmbedFailed)?;
+        self.stats.record(out.len(), start.elapsed());
+        Ok(out)
     }
 }

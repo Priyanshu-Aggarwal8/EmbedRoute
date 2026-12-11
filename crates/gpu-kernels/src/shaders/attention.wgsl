@@ -44,7 +44,15 @@ fn main(
         if (ki < params.seq_len && mask[token_base + ki] != 0u) {
             let k_base = (token_base + ki) * params.hidden_size + head_offset;
             var dot: f32 = 0.0;
-            for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+            var d: u32 = 0u;
+            for (; d + 4u <= params.head_dim; d = d + 4u) {
+                dot = dot
+                    + q[q_base + d] * k[k_base + d]
+                    + q[q_base + d + 1u] * k[k_base + d + 1u]
+                    + q[q_base + d + 2u] * k[k_base + d + 2u]
+                    + q[q_base + d + 3u] * k[k_base + d + 3u];
+            }
+            for (; d < params.head_dim; d = d + 1u) {
                 dot = dot + q[q_base + d] * k[k_base + d];
             }
             score = dot * scale;

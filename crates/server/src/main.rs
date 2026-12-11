@@ -53,6 +53,14 @@ async fn main() {
         .unwrap_or(128);
     let model_name =
         std::env::var("EMBEDROUTE_MODEL_NAME").unwrap_or_else(|_| "bge-small-en-v1.5".to_string());
+    let batch_max_size = std::env::var("EMBEDROUTE_BATCH_MAX_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(32);
+    let batch_window_ms = std::env::var("EMBEDROUTE_BATCH_WINDOW_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2);
 
     let cfg = ServerConfig {
         http_addr: http_addr_str.clone(),
@@ -67,6 +75,8 @@ async fn main() {
         max_seq_len,
         force_cpu,
         model_name,
+        batch_max_size,
+        batch_window_ms,
     };
 
     let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {

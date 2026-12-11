@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use embedroute_router::{RouteDecision, SemanticRouter, TextEmbedder};
@@ -71,7 +72,30 @@ pub struct EmbeddingsResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct RouteRequest {
-    pub input: String,
+    pub input: EmbeddingInput,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RouteResponse {
+    Single(RouteDecision),
+    Batch {
+        object: String,
+        data: Vec<RouteDecision>,
+    },
+}
+
+#[derive(Serialize)]
+struct ModelCard<'a> {
+    id: &'a str,
+    object: &'static str,
+    owned_by: &'static str,
+}
+
+#[derive(Serialize)]
+struct ModelsListResponse<'a> {
+    object: &'static str,
+    data: Vec<ModelCard<'a>>,
 }
 
 #[derive(Serialize)]
@@ -82,9 +106,64 @@ struct ErrorBody {
 pub fn build_http_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/route", post(route))
         .with_state(state)
+}
+
+async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let body = ModelsListResponse {
+        object: "list",
+        data: vec![ModelCard {
+            id: state.embedder.model_name(),
+            object: "model",
+            owned_by: "embedroute",
+        }],
+    };
+    Json(serde_json::to_value(body).unwrap_or_default())
+}
+
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    let r = state.router.stats().unwrap_or_default();
+    let e = state.embedder.stats();
+    let body = format!(
+        "# TYPE embedroute_router_requests_total counter\n\
+         embedroute_router_requests_total {}\n\
+         # TYPE embedroute_router_l1_hits_total counter\n\
+         embedroute_router_l1_hits_total {}\n\
+         # TYPE embedroute_router_l1_5_hits_total counter\n\
+         embedroute_router_l1_5_hits_total {}\n\
+         # TYPE embedroute_router_misses_total counter\n\
+         embedroute_router_misses_total {}\n\
+         # TYPE embedroute_router_l1_entries gauge\n\
+         embedroute_router_l1_entries {}\n\
+         # TYPE embedroute_router_l1_5_entries gauge\n\
+         embedroute_router_l1_5_entries {}\n\
+         # TYPE embedroute_batches_total counter\n\
+         embedroute_batches_total {}\n\
+         # TYPE embedroute_vectors_total counter\n\
+         embedroute_vectors_total {}\n\
+         # TYPE embedroute_embed_duration_seconds_sum counter\n\
+         embedroute_embed_duration_seconds_sum {:.6}\n",
+        r.total_requests,
+        r.l1_hits,
+        r.l1_5_hits,
+        r.misses,
+        r.l1_entries,
+        r.l1_5_entries,
+        e.batches_total,
+        e.vectors_total,
+        e.embed_duration_seconds,
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -174,37 +253,82 @@ async fn embeddings(
 async fn route(
     State(state): State<AppState>,
     Json(req): Json<RouteRequest>,
-) -> Result<Json<RouteDecision>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<RouteResponse>, (StatusCode, Json<ErrorBody>)> {
     let router = state.router.clone();
-    let input = req.input;
-    let decision = tokio::task::spawn_blocking(move || router.route(&input))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+    match req.input {
+        EmbeddingInput::Single(input) => {
+            let decision = tokio::task::spawn_blocking(move || router.route(&input))
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })?;
 
-    tracing::info!(
-        endpoint = "/v1/route",
-        route = %decision.route,
-        matched = decision.matched,
-        score = decision.score,
-        cache_hit = decision.cache_hit,
-        latency_ms = decision.latency_ms,
-        "routed query"
-    );
+            tracing::info!(
+                endpoint = "/v1/route",
+                route = %decision.route,
+                matched = decision.matched,
+                score = decision.score,
+                cache_hit = decision.cache_hit,
+                latency_ms = decision.latency_ms,
+                "routed query"
+            );
 
-    Ok(Json(decision))
+            Ok(Json(RouteResponse::Single(decision)))
+        }
+        EmbeddingInput::Batch(inputs) => {
+            if inputs.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "input must contain at least one string".to_string(),
+                    }),
+                ));
+            }
+            let decisions = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+                router.route_batch(&refs)
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })?;
+
+            tracing::info!(
+                endpoint = "/v1/route",
+                count = decisions.len(),
+                "routed batch"
+            );
+
+            Ok(Json(RouteResponse::Batch {
+                object: "list".to_string(),
+                data: decisions,
+            }))
+        }
+    }
 }
