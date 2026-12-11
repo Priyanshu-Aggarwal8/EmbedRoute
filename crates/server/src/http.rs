@@ -73,6 +73,7 @@ pub struct EmbeddingsResponse {
 #[derive(Debug, Deserialize)]
 pub struct RouteRequest {
     pub input: EmbeddingInput,
+    pub top_k: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,26 +256,30 @@ async fn route(
     Json(req): Json<RouteRequest>,
 ) -> Result<Json<RouteResponse>, (StatusCode, Json<ErrorBody>)> {
     let router = state.router.clone();
+    let top_k = req.top_k;
     match req.input {
         EmbeddingInput::Single(input) => {
-            let decision = tokio::task::spawn_blocking(move || router.route(&input))
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorBody {
-                            error: e.to_string(),
-                        }),
-                    )
-                })?
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorBody {
-                            error: e.to_string(),
-                        }),
-                    )
-                })?;
+            let decision = tokio::task::spawn_blocking(move || match top_k {
+                Some(k) => router.route_with_top_k(&input, k),
+                None => router.route(&input),
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })?;
 
             tracing::info!(
                 endpoint = "/v1/route",
@@ -299,7 +304,10 @@ async fn route(
             }
             let decisions = tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-                router.route_batch(&refs)
+                match top_k {
+                    Some(k) => router.route_batch_with_top_k(&refs, k),
+                    None => router.route_batch(&refs),
+                }
             })
             .await
             .map_err(|e| {

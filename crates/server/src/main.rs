@@ -19,8 +19,16 @@ async fn main() {
         );
         return;
     };
-    let Some(vocab_path) = std::env::var_os("EMBEDROUTE_VOCAB").map(PathBuf::from) else {
-        tracing::error!("EMBEDROUTE_VOCAB is required");
+    let vocab_path = if let Some(p) = std::env::var_os("EMBEDROUTE_VOCAB").map(PathBuf::from) {
+        p
+    } else if model_path.with_file_name("tokenizer.json").is_file() {
+        model_path.with_file_name("tokenizer.json")
+    } else if model_path.with_file_name("vocab.txt").is_file() {
+        model_path.with_file_name("vocab.txt")
+    } else {
+        tracing::error!(
+            "EMBEDROUTE_VOCAB is required (no tokenizer.json or vocab.txt beside model)"
+        );
         std::process::exit(1);
     };
     let Some(routes_path) = std::env::var_os("EMBEDROUTE_ROUTES").map(PathBuf::from) else {

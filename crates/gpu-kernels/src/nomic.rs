@@ -5,7 +5,7 @@ use embedroute_core::{CoreError, NomicConfig, NomicWeights, PoolingStrategy};
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, PoolParams, U32PairParams, WeightPrecision,
-    pack_padded_batch, run_chunked_batch, upload_linear_weight,
+    pack_padded_batch, run_chunked_batch, select_matmul_shader, upload_linear_weight,
 };
 use crate::{
     GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
@@ -36,10 +36,7 @@ struct NomicKernelCache {
 
 impl NomicKernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
-        let matmul_shader = match precision {
-            WeightPrecision::F32 => wgpu::include_wgsl!("shaders/matmul_bias.wgsl"),
-            WeightPrecision::F16Packed => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
-        };
+        let matmul_shader = select_matmul_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,

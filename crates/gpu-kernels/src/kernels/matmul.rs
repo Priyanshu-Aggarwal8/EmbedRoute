@@ -131,6 +131,42 @@ pub fn matmul_bias_f16_gpu(
     n_usize: usize,
     bias: &Tensor,
 ) -> Result<Tensor, GpuError> {
+    matmul_bias_packed_impl(
+        ctx,
+        a,
+        b_packed,
+        k_usize,
+        n_usize,
+        bias,
+        wgpu::include_wgsl!("../shaders/matmul_bias_f16.wgsl"),
+    )
+}
+
+pub fn matmul_bias_hw_f16_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b_packed: &[u32],
+    k_usize: usize,
+    n_usize: usize,
+    bias: &Tensor,
+) -> Result<Tensor, GpuError> {
+    let shader = if ctx.supports_shader_f16 {
+        wgpu::include_wgsl!("../shaders/matmul_bias_hw_f16.wgsl")
+    } else {
+        wgpu::include_wgsl!("../shaders/matmul_bias_f16.wgsl")
+    };
+    matmul_bias_packed_impl(ctx, a, b_packed, k_usize, n_usize, bias, shader)
+}
+
+fn matmul_bias_packed_impl(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b_packed: &[u32],
+    k_usize: usize,
+    n_usize: usize,
+    bias: &Tensor,
+    shader: wgpu::ShaderModuleDescriptor<'_>,
+) -> Result<Tensor, GpuError> {
     let (m_usize, k_left) = a.dims_2d()?;
     if k_left != k_usize {
         return Err(CoreError::MatmulDimMismatch {
@@ -181,7 +217,7 @@ pub fn matmul_bias_f16_gpu(
     dispatch::dispatch_compute(
         ctx,
         "matmul-bias-f16",
-        wgpu::include_wgsl!("../shaders/matmul_bias_f16.wgsl"),
+        shader,
         &[&params_buf, &a_buf, &b_buf, &bias_buf, &c_buf],
         [n.div_ceil(REG_TILE_SIZE), m.div_ceil(REG_TILE_SIZE), 1],
     );

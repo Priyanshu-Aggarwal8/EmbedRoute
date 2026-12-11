@@ -15,12 +15,14 @@ fn all_wgsl_shaders_compile_to_spirv_msl_and_hlsl() {
         let source = fs::read_to_string(&path).expect("readable wgsl");
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("wgsl parse failed for {}: {e:?}", path.display()));
-        let info = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("naga validation failed for {}: {e:?}", path.display()));
+        let caps = if source.contains("enable f16;") {
+            naga::valid::Capabilities::SHADER_FLOAT16
+        } else {
+            naga::valid::Capabilities::empty()
+        };
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("naga validation failed for {}: {e:?}", path.display()));
 
         let spv =
             naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)

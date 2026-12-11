@@ -16,6 +16,7 @@ const WG_64: u32 = 64;
 pub enum WeightPrecision {
     F32,
     F16Packed,
+    F16Auto,
 }
 
 #[repr(C)]
@@ -155,11 +156,25 @@ pub(crate) fn upload_linear_weight(
             let bytes = std::mem::size_of_val(slice);
             Ok((buffer::storage_read_f32(ctx, label, slice), bytes))
         }
-        WeightPrecision::F16Packed => {
+        WeightPrecision::F16Packed | WeightPrecision::F16Auto => {
             let (packed, _) = pack_f16_matrix_row_major(tensor)?;
             let bytes = std::mem::size_of_val(packed.as_slice());
             Ok((buffer::storage_read_u32(ctx, label, &packed), bytes))
         }
+    }
+}
+
+pub(crate) fn select_matmul_shader(
+    ctx: &GpuContext,
+    precision: WeightPrecision,
+) -> wgpu::ShaderModuleDescriptor<'static> {
+    match precision {
+        WeightPrecision::F32 => wgpu::include_wgsl!("shaders/matmul_bias.wgsl"),
+        WeightPrecision::F16Packed => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
+        WeightPrecision::F16Auto if ctx.supports_shader_f16 => {
+            wgpu::include_wgsl!("shaders/matmul_bias_hw_f16.wgsl")
+        }
+        WeightPrecision::F16Auto => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
     }
 }
 
@@ -175,10 +190,7 @@ struct KernelCache {
 
 impl KernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
-        let matmul_shader = match precision {
-            WeightPrecision::F32 => wgpu::include_wgsl!("shaders/matmul_bias.wgsl"),
-            WeightPrecision::F16Packed => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
-        };
+        let matmul_shader = select_matmul_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,

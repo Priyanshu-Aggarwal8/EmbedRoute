@@ -16,4 +16,4 @@ pub use ops::{
     pack_f16_matrix_row_major, rope_cpu, softmax_cpu, swiglu_cpu, transpose_2d_cpu, vec_add_cpu,
 };
 pub use tensor::{Tensor, TensorShape};
-pub use tokenizer::{TokenBatch, Tokenizer, WordPieceTokenizer};
+pub use tokenizer::{AnyTokenizer, BpeTokenizer, TokenBatch, Tokenizer, WordPieceTokenizer};

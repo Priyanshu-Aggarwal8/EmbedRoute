@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use embedroute_core::{
     BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, Tensor, gelu_cpu,
@@ -7,9 +8,9 @@ use embedroute_core::{
     vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, GpuNomicModel, WeightPrecision, attention_gpu, gelu_gpu,
-    layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_gpu, rope_gpu, softmax_gpu,
-    swiglu_gpu, vec_add_gpu,
+    GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision, attention_gpu,
+    gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
+    matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -751,4 +752,89 @@ fn nomic_batch_matches_cpu_golden_across_f32_and_f16() {
             "nomic F16Packed batch item {idx}: expected cos_sim > 0.999, got {cos_sim}"
         );
     }
+}
+
+#[test]
+fn cosine_scores_matches_cpu_golden() {
+    let ctx = Arc::new(GpuContext::new().expect("wgpu adapter should initialize"));
+    let dim = 384_usize;
+    let num_utterances = 130_usize;
+    let num_queries = 4_usize;
+
+    let utterances: Vec<f32> = (0..num_utterances * dim)
+        .map(|i| (((i % 19) as f32) - 9.0) * 0.02)
+        .collect();
+    let queries: Vec<f32> = (0..num_queries * dim)
+        .map(|i| (((i % 11) as f32) - 5.0) * 0.03)
+        .collect();
+
+    let mut expected = Vec::with_capacity(num_queries * num_utterances);
+    for q in 0..num_queries {
+        let qr = &queries[q * dim..(q + 1) * dim];
+        for u in 0..num_utterances {
+            let ur = &utterances[u * dim..(u + 1) * dim];
+            expected.push(qr.iter().zip(ur.iter()).map(|(a, b)| a * b).sum());
+        }
+    }
+
+    let scorer = GpuCosineScorer::new(ctx, &utterances, num_utterances, dim).unwrap();
+    let actual = scorer.score_queries(&queries, num_queries).unwrap();
+    let diff = max_abs_diff(&expected, &actual).unwrap();
+    assert!(diff <= TOLERANCE, "cosine_scores max_abs_diff={diff}");
+}
+
+#[test]
+fn matmul_bias_f16_auto_matches_cpu_golden() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let a_vals: Vec<f32> = (0..(16 * 32))
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let b_vals: Vec<f32> = (0..(32 * 48))
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+        .collect();
+    let bias_vals: Vec<f32> = (0..48).map(|i| (i as f32) * 0.02 - 0.3).collect();
+
+    let a = Tensor::from_slice(&a_vals, vec![16, 32]).unwrap();
+    let b = Tensor::from_slice(&b_vals, vec![32, 48]).unwrap();
+    let bias = Tensor::from_slice(&bias_vals, vec![48]).unwrap();
+    let (packed, _) = pack_f16_matrix_row_major(&b).unwrap();
+
+    let cpu = matmul_bias_f16_cpu(&a, &packed, 32, 48, &bias).unwrap();
+    let gpu = matmul_bias_hw_f16_gpu(&ctx, &a, &packed, 32, 48, &bias).unwrap();
+    let diff = max_abs_diff(cpu.as_slice(), gpu.as_slice()).unwrap();
+    assert!(
+        diff <= 5e-3,
+        "matmul_bias_hw_f16 max_abs_diff={diff} (supports_shader_f16={})",
+        ctx.supports_shader_f16
+    );
+}
+
+#[test]
+fn bert_f16_auto_preserves_cosine_similarity() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let cfg = BertConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+    };
+    let bytes = synthetic_safetensors(&cfg);
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let model = GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Auto)
+        .unwrap();
+
+    let ids = [2_u32, 9, 14, 21, 3];
+    let mask = [1_u32, 1, 1, 1, 1];
+    let expected = weights.forward_cpu(&ids, &mask).unwrap();
+    let actual = model.forward(&ctx, &ids, &mask).unwrap();
+    let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+    assert!(
+        cos_sim > 0.999,
+        "expected F16Auto cos_sim > 0.999, got {cos_sim}"
+    );
 }

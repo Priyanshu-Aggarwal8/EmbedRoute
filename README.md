@@ -12,9 +12,9 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 | Crate | Purpose |
 | --- | --- |
-| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece tokenizer, HuggingFace `config.json` + `safetensors` loaders (`BERT` and `NomicBert`), and CPU golden math ops |
-| `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 14 WGSL compute shaders, batched `GpuBertModel` and `GpuNomicModel` (`F32` / `F16Packed`), and `naga` validation |
-| `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, optional L1.5 semantic query cache, and L2 cosine-similarity lookup |
+| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece & BPE (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` loaders (`BERT` and `NomicBert`), and CPU golden math ops |
+| `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 16 WGSL compute shaders, batched `GpuBertModel`, `GpuNomicModel` (`F32` / `F16Packed` / `F16Auto`), `GpuCosineScorer`, and `naga` validation |
+| `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, optional L1.5 semantic query cache, and CPU/GPU L2 cosine + Top-K lookup |
 | `embedroute-server` (`crates/server`) | `axum` HTTP, `tonic` gRPC, coalescing micro-batcher, Prometheus metrics, and `tracing` |
 | `embedroute-benches` (`benches`) | `criterion` benchmarks comparing CPU golden ops against `wgpu` and router lookups |
 
@@ -30,10 +30,10 @@ Configure model weights, WordPiece vocabulary, and route manifest via environmen
 
 ```bash
 export EMBEDROUTE_MODEL=models/bge-small-en-v1.5/model.safetensors
-export EMBEDROUTE_VOCAB=models/bge-small-en-v1.5/vocab.txt
+export EMBEDROUTE_VOCAB=models/bge-small-en-v1.5/vocab.txt  # optional if tokenizer.json/vocab.txt is beside model
 export EMBEDROUTE_ROUTES=examples/routes.json
 export EMBEDROUTE_CONFIG=/path/to/config.json   # optional, auto-detects sibling config.json
-export EMBEDROUTE_PRECISION=f16                # f32 (default) or f16 (packed linear weights)
+export EMBEDROUTE_PRECISION=f16                # f32 (default), f16 (packed weights), or f16_hw (SHADER_F16 auto)
 export EMBEDROUTE_POOLING=cls                  # cls or mean (overrides config default)
 export EMBEDROUTE_MAX_SEQ_LEN=128              # default: 128
 export EMBEDROUTE_BATCH_MAX_SIZE=32            # coalescing micro-batch limit (<= 1 disables)
@@ -65,10 +65,12 @@ Measured via `cargo bench -p embedroute-benches --bench kernels` on an `NVIDIA G
 | Workload | CPU golden | `wgpu` GPU | Speedup |
 | --- | --- | --- | --- |
 | Single sequence (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
-| Single sequence (`seq64`, `F16Packed`) | `89.52 ms` | `8.62 ms` | `10.4x` |
-| Batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.71 ms` (`4.21 ms/item`) | `21.2x` |
+| Single sequence (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
+| Single sequence (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
+| Batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
+| Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
 
 ## Quick check
 

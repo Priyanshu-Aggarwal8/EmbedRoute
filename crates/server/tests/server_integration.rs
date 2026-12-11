@@ -510,8 +510,14 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
             threshold: 0.9,
         },
     ];
-    let router =
-        Arc::new(SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap());
+    let mut router =
+        SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap();
+    if let Some(scorer) =
+        embedder.create_cosine_scorer(router.utterance_matrix(), router.num_utterances())
+    {
+        router = router.with_matrix_scorer(scorer);
+    }
+    let router = Arc::new(router);
     let app = build_http_router(AppState { router, embedder });
 
     let health_res = app
@@ -558,7 +564,7 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
                 .method("POST")
                 .uri("/v1/route")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"input":"billing invoice"}"#))
+                .body(Body::from(r#"{"input":"billing invoice","top_k":2}"#))
                 .unwrap(),
         )
         .await
@@ -570,4 +576,5 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
     let decision: RouteDecision = serde_json::from_slice(&route_bytes).unwrap();
     assert!(decision.matched);
     assert_eq!(decision.route, "billing");
+    assert_eq!(decision.top_k.len(), 2);
 }

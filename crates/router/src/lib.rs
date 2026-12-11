@@ -56,6 +56,16 @@ impl Default for RouterConfig {
     }
 }
 
+pub trait MatrixScorer: Send + Sync {
+    fn score_queries(&self, queries: &[f32], num_queries: usize) -> Result<Vec<f32>, RouterError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RouteCandidate {
+    pub route: String,
+    pub score: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteDecision {
     pub matched: bool,
@@ -63,6 +73,8 @@ pub struct RouteDecision {
     pub score: f32,
     pub cache_hit: bool,
     pub latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_k: Vec<RouteCandidate>,
 }
 
 struct ExactCache {
@@ -173,6 +185,8 @@ pub struct SemanticRouter {
     l1_hits: AtomicU64,
     l1_5_hits: AtomicU64,
     misses: AtomicU64,
+    matrix_scorer: Option<Arc<dyn MatrixScorer>>,
+    default_top_k: usize,
 }
 
 impl SemanticRouter {
@@ -253,8 +267,32 @@ impl SemanticRouter {
             l1_hits: AtomicU64::new(0),
             l1_5_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            matrix_scorer: None,
+            default_top_k: 0,
             config,
         })
+    }
+
+    pub fn with_matrix_scorer(mut self, scorer: Arc<dyn MatrixScorer>) -> Self {
+        self.matrix_scorer = Some(scorer);
+        self
+    }
+
+    pub fn with_default_top_k(mut self, top_k: usize) -> Self {
+        self.default_top_k = top_k;
+        self
+    }
+
+    pub fn utterance_matrix(&self) -> &[f32] {
+        &self.utterance_matrix
+    }
+
+    pub fn num_utterances(&self) -> usize {
+        self.utterance_route_idx.len()
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
     }
 
     pub fn with_semantic_cache(self, capacity: usize, threshold: f32) -> Result<Self, RouterError> {
@@ -305,16 +343,25 @@ impl SemanticRouter {
         }
     }
 
-    fn score_l2(&self, query_vec: &[f32]) -> (bool, String, f32) {
-        let mut best_score = f32::NEG_INFINITY;
-        let mut best_route_idx = 0_usize;
+    fn decision_from_utterance_scores(
+        &self,
+        utterance_scores: &[f32],
+        top_k: usize,
+        elapsed_ms: f64,
+    ) -> RouteDecision {
+        let mut route_max = vec![f32::NEG_INFINITY; self.routes.len()];
+        for (&route_idx, &score) in self.utterance_route_idx.iter().zip(utterance_scores.iter()) {
+            if score > route_max[route_idx] {
+                route_max[route_idx] = score;
+            }
+        }
 
-        for (u_idx, &route_idx) in self.utterance_route_idx.iter().enumerate() {
-            let row = &self.utterance_matrix[u_idx * self.dim..(u_idx + 1) * self.dim];
-            let score: f32 = row.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
+        let mut best_route_idx = 0_usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for (idx, &score) in route_max.iter().enumerate() {
             if score > best_score {
                 best_score = score;
-                best_route_idx = route_idx;
+                best_route_idx = idx;
             }
         }
 
@@ -325,17 +372,66 @@ impl SemanticRouter {
         } else {
             self.config.fallback_route.clone()
         };
-        (matched, route_name, best_score)
+
+        let top_candidates = if top_k > 0 {
+            let mut ranked: Vec<(usize, f32)> = route_max.into_iter().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ranked
+                .into_iter()
+                .take(top_k)
+                .map(|(idx, score)| RouteCandidate {
+                    route: self.routes[idx].name.clone(),
+                    score,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        RouteDecision {
+            matched,
+            route: route_name,
+            score: best_score,
+            cache_hit: false,
+            latency_ms: elapsed_ms,
+            top_k: top_candidates,
+        }
+    }
+
+    fn cpu_utterance_scores(&self, query_vec: &[f32]) -> Vec<f32> {
+        let mut scores = Vec::with_capacity(self.utterance_route_idx.len());
+        for u_idx in 0..self.utterance_route_idx.len() {
+            let row = &self.utterance_matrix[u_idx * self.dim..(u_idx + 1) * self.dim];
+            let dot: f32 = row.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
+            scores.push(dot);
+        }
+        scores
     }
 
     pub fn route(&self, query: &str) -> Result<RouteDecision, RouterError> {
-        self.route_batch(&[query])?
+        self.route_with_top_k(query, self.default_top_k)
+    }
+
+    pub fn route_with_top_k(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<RouteDecision, RouterError> {
+        self.route_batch_with_top_k(&[query], top_k)?
             .into_iter()
             .next()
             .ok_or_else(|| RouterError::EmbedFailed("empty route batch result".to_string()))
     }
 
     pub fn route_batch(&self, queries: &[&str]) -> Result<Vec<RouteDecision>, RouterError> {
+        self.route_batch_with_top_k(queries, self.default_top_k)
+    }
+
+    pub fn route_batch_with_top_k(
+        &self,
+        queries: &[&str],
+        top_k: usize,
+    ) -> Result<Vec<RouteDecision>, RouterError> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
@@ -351,7 +447,12 @@ impl SemanticRouter {
         {
             let guard = self.cache.read().map_err(|_| RouterError::CachePoisoned)?;
             for (idx, key) in keys.iter().enumerate() {
-                if let Some(mut cached) = guard.get(key) {
+                if let Some(mut cached) = guard.get(key)
+                    && cached.top_k.len() >= top_k
+                {
+                    if top_k < cached.top_k.len() {
+                        cached.top_k.truncate(top_k);
+                    }
                     cached.cache_hit = true;
                     cached.latency_ms = start.elapsed().as_secs_f64() * 1000.0;
                     out[idx] = Some(cached);
@@ -378,6 +479,8 @@ impl SemanticRouter {
 
         let mut new_exact = Vec::new();
         let mut new_semantic = Vec::new();
+        let mut l2_indices = Vec::new();
+        let mut l2_vecs = Vec::new();
 
         {
             let sem_guard = self
@@ -395,27 +498,48 @@ impl SemanticRouter {
                 let query_vec = l2_normalize_cpu(&raw);
                 let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
-                let decision = if let Some(mut cached) = sem_guard.get(&query_vec) {
+                if let Some(mut cached) = sem_guard.get(&query_vec)
+                    && cached.top_k.len() >= top_k
+                {
+                    if top_k < cached.top_k.len() {
+                        cached.top_k.truncate(top_k);
+                    }
                     self.l1_5_hits.fetch_add(1, Ordering::Relaxed);
                     cached.cache_hit = true;
                     cached.latency_ms = elapsed;
-                    cached
+                    new_exact.push((keys[orig_idx].clone(), cached.clone()));
+                    out[orig_idx] = Some(cached);
                 } else {
                     self.misses.fetch_add(1, Ordering::Relaxed);
-                    let (matched, route, score) = self.score_l2(&query_vec);
-                    let fresh = RouteDecision {
-                        matched,
-                        route,
-                        score,
-                        cache_hit: false,
-                        latency_ms: elapsed,
-                    };
-                    new_semantic.push((query_vec, fresh.clone()));
-                    fresh
-                };
+                    l2_indices.push(orig_idx);
+                    l2_vecs.push(query_vec);
+                }
+            }
+        }
 
-                new_exact.push((keys[orig_idx].clone(), decision.clone()));
-                out[orig_idx] = Some(decision);
+        if !l2_indices.is_empty() {
+            let num_utt = self.utterance_route_idx.len();
+            let batch_scores = if let Some(scorer) = &self.matrix_scorer {
+                let mut flat = Vec::with_capacity(l2_vecs.len() * self.dim);
+                for v in &l2_vecs {
+                    flat.extend_from_slice(v);
+                }
+                scorer.score_queries(&flat, l2_vecs.len())?
+            } else {
+                let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
+                for v in &l2_vecs {
+                    flat.extend(self.cpu_utterance_scores(v));
+                }
+                flat
+            };
+
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            for (pos, (orig_idx, query_vec)) in l2_indices.into_iter().zip(l2_vecs).enumerate() {
+                let row = &batch_scores[pos * num_utt..(pos + 1) * num_utt];
+                let fresh = self.decision_from_utterance_scores(row, top_k, elapsed);
+                new_exact.push((keys[orig_idx].clone(), fresh.clone()));
+                new_semantic.push((query_vec, fresh.clone()));
+                out[orig_idx] = Some(fresh);
             }
         }
 
@@ -699,5 +823,63 @@ mod tests {
 
         let stats = router.stats().unwrap();
         assert_eq!(stats.l1_5_hits, 1);
+    }
+
+    #[test]
+    fn router_computes_top_k_candidates_via_custom_matrix_scorer() {
+        struct MockScorer {
+            calls: AtomicUsize,
+            dim: usize,
+            utterances: Vec<f32>,
+            num_utterances: usize,
+        }
+
+        impl MatrixScorer for MockScorer {
+            fn score_queries(
+                &self,
+                queries: &[f32],
+                num_queries: usize,
+            ) -> Result<Vec<f32>, RouterError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut scores = Vec::with_capacity(num_queries * self.num_utterances);
+                for q in 0..num_queries {
+                    let qr = &queries[q * self.dim..(q + 1) * self.dim];
+                    for u in 0..self.num_utterances {
+                        let ur = &self.utterances[u * self.dim..(u + 1) * self.dim];
+                        scores.push(qr.iter().zip(ur.iter()).map(|(a, b)| a * b).sum());
+                    }
+                }
+                Ok(scores)
+            }
+        }
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let routes = vec![
+            RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["invoice".to_string()],
+                threshold: 0.7,
+            },
+            RouteDefinition {
+                name: "compute".to_string(),
+                utterances: vec!["shader".to_string()],
+                threshold: 0.7,
+            },
+        ];
+        let base = SemanticRouter::new(embedder, routes, RouterConfig::default()).unwrap();
+        let scorer = Arc::new(MockScorer {
+            calls: AtomicUsize::new(0),
+            dim: base.dim(),
+            utterances: base.utterance_matrix().to_vec(),
+            num_utterances: base.num_utterances(),
+        });
+        let router = base.with_matrix_scorer(scorer.clone());
+
+        let decision = router.route_with_top_k("invoice statement", 2).unwrap();
+        assert_eq!(decision.route, "billing");
+        assert_eq!(decision.top_k.len(), 2);
+        assert_eq!(decision.top_k[0].route, "billing");
+        assert!(decision.top_k[0].score >= decision.top_k[1].score);
+        assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
     }
 }

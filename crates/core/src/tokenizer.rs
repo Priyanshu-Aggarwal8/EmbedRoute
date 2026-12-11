@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde::Deserialize;
+
 use crate::CoreError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub struct WordPieceTokenizer {
     sep_id: u32,
     unk_id: u32,
     pad_id: u32,
+    lowercase: bool,
+    subword_prefix: String,
 }
 
 impl WordPieceTokenizer {
@@ -36,6 +40,18 @@ impl WordPieceTokenizer {
                 vocab.insert(token.to_string(), idx as u32);
             }
         }
+        Self::from_vocab_map(vocab, "[CLS]", "[SEP]", "[UNK]", "[PAD]", true, "##")
+    }
+
+    pub fn from_vocab_map(
+        vocab: HashMap<String, u32>,
+        cls_tok: &str,
+        sep_tok: &str,
+        unk_tok: &str,
+        pad_tok: &str,
+        lowercase: bool,
+        subword_prefix: impl Into<String>,
+    ) -> Result<Self, CoreError> {
         let lookup = |tok: &str| {
             vocab
                 .get(tok)
@@ -43,18 +59,25 @@ impl WordPieceTokenizer {
                 .ok_or_else(|| CoreError::InvalidConfig(format!("missing token {tok} in vocab")))
         };
         Ok(Self {
-            cls_id: lookup("[CLS]")?,
-            sep_id: lookup("[SEP]")?,
-            unk_id: lookup("[UNK]")?,
-            pad_id: lookup("[PAD]")?,
+            cls_id: lookup(cls_tok)?,
+            sep_id: lookup(sep_tok)?,
+            unk_id: lookup(unk_tok)?,
+            pad_id: lookup(pad_tok)?,
             vocab,
+            lowercase,
+            subword_prefix: subword_prefix.into(),
         })
     }
 
-    fn split_basic_tokens(text: &str) -> Vec<String> {
+    fn split_basic_tokens(&self, text: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
-        for ch in text.chars().flat_map(|c| c.to_lowercase()) {
+        let chars: Box<dyn Iterator<Item = char>> = if self.lowercase {
+            Box::new(text.chars().flat_map(|c| c.to_lowercase()))
+        } else {
+            Box::new(text.chars())
+        };
+        for ch in chars {
             if ch.is_whitespace() {
                 if !current.is_empty() {
                     tokens.push(std::mem::take(&mut current));
@@ -85,7 +108,7 @@ impl WordPieceTokenizer {
             while start < end {
                 let slice: String = chars[start..end].iter().collect();
                 let candidate = if start > 0 {
-                    format!("##{slice}")
+                    format!("{}{slice}", self.subword_prefix)
                 } else {
                     slice
                 };
@@ -118,7 +141,7 @@ impl Tokenizer for WordPieceTokenizer {
 
         let mut ids = Vec::with_capacity(max_len);
         ids.push(self.cls_id);
-        for word in Self::split_basic_tokens(text) {
+        for word in self.split_basic_tokens(text) {
             for sub_id in self.tokenize_word(&word) {
                 if ids.len() + 1 >= max_len {
                     break;
@@ -132,11 +155,343 @@ impl Tokenizer for WordPieceTokenizer {
         ids.push(self.sep_id);
 
         let real_len = ids.len();
-        let mask = vec![1_u32; real_len];
         TokenBatch {
             input_ids: ids,
-            attention_mask: mask,
+            attention_mask: vec![1_u32; real_len],
         }
+    }
+}
+
+fn gpt2_byte_to_char(byte: u8) -> char {
+    let direct = (0x21..=0x7E).contains(&byte)
+        || (0xA1..=0xAC).contains(&byte)
+        || (0xAE..=0xFF).contains(&byte);
+    if direct {
+        return char::from(byte);
+    }
+    let mut extra_idx = 0_u32;
+    for b in 0..byte {
+        let is_direct =
+            (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
+        if !is_direct {
+            extra_idx += 1;
+        }
+    }
+    char::from_u32(256 + extra_idx).unwrap_or('?')
+}
+
+#[derive(Debug, Clone)]
+pub struct BpeTokenizer {
+    vocab: HashMap<String, u32>,
+    merge_ranks: HashMap<(String, String), usize>,
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    unk_id: u32,
+    pad_id: u32,
+    lowercase: bool,
+    byte_level: bool,
+}
+
+impl BpeTokenizer {
+    fn encode_piece(&self, piece: &str) -> Vec<u32> {
+        let mut syms: Vec<String> = if self.byte_level {
+            piece
+                .as_bytes()
+                .iter()
+                .map(|&b| gpt2_byte_to_char(b).to_string())
+                .collect()
+        } else {
+            piece.chars().map(|c| c.to_string()).collect()
+        };
+
+        while syms.len() >= 2 {
+            let mut best_idx = None;
+            let mut best_rank = usize::MAX;
+            for i in 0..syms.len() - 1 {
+                let pair = (syms[i].clone(), syms[i + 1].clone());
+                if let Some(&rank) = self.merge_ranks.get(&pair)
+                    && rank < best_rank
+                {
+                    best_rank = rank;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(i) = best_idx else {
+                break;
+            };
+            let merged = format!("{}{}", syms[i], syms[i + 1]);
+            syms[i] = merged;
+            syms.remove(i + 1);
+        }
+
+        syms.into_iter()
+            .map(|tok| self.vocab.get(&tok).copied().unwrap_or(self.unk_id))
+            .collect()
+    }
+
+    fn split_pieces(&self, text: &str) -> Vec<String> {
+        let normalized = if self.lowercase {
+            text.to_lowercase()
+        } else {
+            text.to_string()
+        };
+        if !self.byte_level {
+            return normalized
+                .split_whitespace()
+                .map(ToString::to_string)
+                .collect();
+        }
+        let mut pieces = Vec::new();
+        let mut cur = String::new();
+        for ch in normalized.chars() {
+            if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    pieces.push(std::mem::take(&mut cur));
+                }
+                cur.push(ch);
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            pieces.push(cur);
+        }
+        pieces
+    }
+}
+
+impl Tokenizer for BpeTokenizer {
+    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
+        let reserved = usize::from(self.bos_id.is_some()) + usize::from(self.eos_id.is_some());
+        if max_len < reserved.max(1) {
+            return TokenBatch {
+                input_ids: vec![self.pad_id; max_len],
+                attention_mask: vec![0; max_len],
+            };
+        }
+
+        let content_limit = max_len - reserved;
+        let mut content = Vec::new();
+        for piece in self.split_pieces(text) {
+            for id in self.encode_piece(&piece) {
+                if content.len() >= content_limit {
+                    break;
+                }
+                content.push(id);
+            }
+            if content.len() >= content_limit {
+                break;
+            }
+        }
+
+        let mut ids = Vec::with_capacity(content.len() + reserved);
+        if let Some(bos) = self.bos_id {
+            ids.push(bos);
+        }
+        ids.extend(content);
+        if let Some(eos) = self.eos_id {
+            ids.push(eos);
+        }
+        if ids.is_empty() {
+            ids.push(self.unk_id);
+        }
+
+        let real_len = ids.len();
+        TokenBatch {
+            input_ids: ids,
+            attention_mask: vec![1_u32; real_len],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AnyTokenizer {
+    WordPiece(WordPieceTokenizer),
+    Bpe(BpeTokenizer),
+}
+
+impl Tokenizer for AnyTokenizer {
+    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
+        match self {
+            Self::WordPiece(t) => t.encode(text, max_len),
+            Self::Bpe(t) => t.encode(text, max_len),
+        }
+    }
+}
+
+impl From<WordPieceTokenizer> for AnyTokenizer {
+    fn from(value: WordPieceTokenizer) -> Self {
+        Self::WordPiece(value)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HfAddedToken {
+    id: u32,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HfMergeEntry {
+    Joined(String),
+    Pair(String, String),
+}
+
+#[derive(Debug, Deserialize)]
+struct HfModelSection {
+    #[serde(rename = "type")]
+    model_type: Option<String>,
+    unk_token: Option<String>,
+    continuing_subword_prefix: Option<String>,
+    vocab: HashMap<String, u32>,
+    merges: Option<Vec<HfMergeEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfNormalizerSection {
+    lowercase: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfPreTokenizerSection {
+    #[serde(rename = "type")]
+    pre_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfTokenizerJson {
+    #[serde(default)]
+    added_tokens: Vec<HfAddedToken>,
+    normalizer: Option<HfNormalizerSection>,
+    pre_tokenizer: Option<HfPreTokenizerSection>,
+    model: HfModelSection,
+}
+
+impl AnyTokenizer {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path_ref = path.as_ref();
+        let content = std::fs::read_to_string(path_ref)?;
+        let looks_json = path_ref
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || content.trim_start().starts_with('{');
+        if looks_json {
+            Self::from_tokenizer_json_str(&content)
+        } else {
+            Ok(Self::WordPiece(WordPieceTokenizer::from_vocab_str(
+                &content,
+            )?))
+        }
+    }
+
+    pub fn from_tokenizer_json_str(json: &str) -> Result<Self, CoreError> {
+        let parsed: HfTokenizerJson =
+            serde_json::from_str(json).map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        let mut vocab = parsed.model.vocab;
+        for added in parsed.added_tokens {
+            vocab.insert(added.content, added.id);
+        }
+        let lowercase = parsed
+            .normalizer
+            .as_ref()
+            .and_then(|n| n.lowercase)
+            .unwrap_or(false);
+
+        let is_bpe = parsed
+            .model
+            .model_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("bpe"))
+            || parsed.model.merges.is_some();
+
+        if !is_bpe {
+            let unk = parsed.model.unk_token.as_deref().unwrap_or("[UNK]");
+            let cls = if vocab.contains_key("[CLS]") {
+                "[CLS]"
+            } else if vocab.contains_key("<s>") {
+                "<s>"
+            } else {
+                unk
+            };
+            let sep = if vocab.contains_key("[SEP]") {
+                "[SEP]"
+            } else if vocab.contains_key("</s>") {
+                "</s>"
+            } else {
+                unk
+            };
+            let pad = if vocab.contains_key("[PAD]") {
+                "[PAD]"
+            } else if vocab.contains_key("<pad>") {
+                "<pad>"
+            } else {
+                unk
+            };
+            let prefix = parsed
+                .model
+                .continuing_subword_prefix
+                .unwrap_or_else(|| "##".to_string());
+            let lowercase = parsed
+                .normalizer
+                .as_ref()
+                .and_then(|n| n.lowercase)
+                .unwrap_or(true);
+            return Ok(Self::WordPiece(WordPieceTokenizer::from_vocab_map(
+                vocab, cls, sep, unk, pad, lowercase, prefix,
+            )?));
+        }
+
+        let mut merge_ranks = HashMap::new();
+        for (rank, entry) in parsed
+            .model
+            .merges
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            match entry {
+                HfMergeEntry::Pair(a, b) => {
+                    merge_ranks.insert((a, b), rank);
+                }
+                HfMergeEntry::Joined(line) => {
+                    if let Some((a, b)) = line.split_once(' ') {
+                        merge_ranks.insert((a.to_string(), b.to_string()), rank);
+                    }
+                }
+            }
+        }
+
+        let byte_level = parsed
+            .pre_tokenizer
+            .as_ref()
+            .and_then(|p| p.pre_type.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("bytelevel"))
+            || vocab.keys().any(|k| k.contains('\u{0120}'));
+
+        let find_any = |candidates: &[&str]| candidates.iter().find_map(|k| vocab.get(*k).copied());
+        let unk_id = parsed
+            .model
+            .unk_token
+            .as_deref()
+            .and_then(|t| vocab.get(t).copied())
+            .or_else(|| find_any(&["<unk>", "[UNK]"]))
+            .unwrap_or(0);
+        let pad_id = find_any(&["<pad>", "[PAD]"]).unwrap_or(unk_id);
+        let bos_id = find_any(&["<s>", "[CLS]", "<|endoftext|>"]);
+        let eos_id = find_any(&["</s>", "[SEP]", "<|endoftext|>"]);
+
+        Ok(Self::Bpe(BpeTokenizer {
+            vocab,
+            merge_ranks,
+            bos_id,
+            eos_id,
+            unk_id,
+            pad_id,
+            lowercase,
+            byte_level,
+        }))
     }
 }
 
@@ -151,5 +506,52 @@ mod tests {
         let batch = tok.encode("Playing!", 16);
         assert_eq!(batch.input_ids, vec![2, 4, 5, 6, 3]);
         assert_eq!(batch.attention_mask, vec![1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn hf_tokenizer_json_supports_wordpiece_and_bpe_merges() {
+        let wp_json = r###"{
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]"},
+                {"id": 1, "content": "[UNK]"},
+                {"id": 2, "content": "[CLS]"},
+                {"id": 3, "content": "[SEP]"}
+            ],
+            "normalizer": {"lowercase": true},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "vocab": {"play": 4, "##ing": 5}
+            }
+        }"###;
+        let wp = AnyTokenizer::from_tokenizer_json_str(wp_json).unwrap();
+        assert_eq!(wp.encode("Playing", 16).input_ids, vec![2, 4, 5, 3]);
+
+        let bpe_json = r#"{
+            "added_tokens": [
+                {"id": 0, "content": "<s>"},
+                {"id": 1, "content": "<pad>"},
+                {"id": 2, "content": "</s>"},
+                {"id": 3, "content": "<unk>"}
+            ],
+            "pre_tokenizer": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "unk_token": "<unk>",
+                "vocab": {
+                    "g": 4,
+                    "p": 5,
+                    "u": 6,
+                    "gp": 7,
+                    "gpu": 8
+                },
+                "merges": ["g p", ["gp", "u"]]
+            }
+        }"#;
+        let bpe = AnyTokenizer::from_tokenizer_json_str(bpe_json).unwrap();
+        let batch = bpe.encode("gpu", 16);
+        assert_eq!(batch.input_ids, vec![0, 8, 2]);
+        assert_eq!(batch.attention_mask, vec![1, 1, 1]);
     }
 }

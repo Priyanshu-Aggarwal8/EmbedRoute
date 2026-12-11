@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use embedroute_core::{
-    BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy, WordPieceTokenizer,
+    AnyTokenizer, BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter};
@@ -60,13 +60,15 @@ pub struct RoutesManifest {
 }
 
 pub fn parse_weight_precision(raw: &str) -> Result<WeightPrecision, ServerError> {
-    if raw.eq_ignore_ascii_case("f16") || raw.eq_ignore_ascii_case("f16_packed") {
+    if raw.eq_ignore_ascii_case("f16_hw") || raw.eq_ignore_ascii_case("f16_auto") {
+        Ok(WeightPrecision::F16Auto)
+    } else if raw.eq_ignore_ascii_case("f16") || raw.eq_ignore_ascii_case("f16_packed") {
         Ok(WeightPrecision::F16Packed)
     } else if raw.eq_ignore_ascii_case("f32") || raw.is_empty() {
         Ok(WeightPrecision::F32)
     } else {
         Err(embedroute_core::CoreError::InvalidConfig(format!(
-            "unsupported precision '{raw}', expected 'f32' or 'f16'"
+            "unsupported precision '{raw}', expected 'f32', 'f16', or 'f16_hw'"
         ))
         .into())
     }
@@ -123,7 +125,7 @@ fn build_components_with_weights(
     weights: ModelWeights,
     precision: WeightPrecision,
 ) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
-    let tokenizer = Arc::new(WordPieceTokenizer::from_vocab_file(&cfg.vocab_path)?);
+    let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path)?);
     let embedder = Arc::new(
         backend::BertEmbedder::from_model_weights(
             weights,
@@ -149,6 +151,12 @@ fn build_components_with_weights(
     if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
         let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
         router = router.with_semantic_cache(sem_cap, threshold)?;
+    }
+    if router.num_utterances() >= 64
+        && let Some(scorer) =
+            embedder.create_cosine_scorer(router.utterance_matrix(), router.num_utterances())
+    {
+        router = router.with_matrix_scorer(scorer);
     }
 
     Ok((Arc::new(router), embedder))

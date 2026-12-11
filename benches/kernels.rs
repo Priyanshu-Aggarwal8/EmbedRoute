@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, vec_add_cpu};
-use embedroute_gpu::{GpuBertModel, GpuContext, WeightPrecision, matmul_gpu};
+use embedroute_gpu::{GpuBertModel, GpuContext, GpuCosineScorer, WeightPrecision, matmul_gpu};
 use embedroute_router::{RouteDefinition, RouterConfig, RouterError, SemanticRouter, TextEmbedder};
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -147,6 +147,9 @@ fn bench_kernels(c: &mut Criterion) {
         let gpu_f16 =
             GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
                 .unwrap();
+        let gpu_f16_auto =
+            GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Auto)
+                .unwrap();
         let ids = vec![2_u32; 64];
         let mask = vec![1_u32; 64];
         let batch8: Vec<(&[u32], &[u32])> =
@@ -171,6 +174,13 @@ fn bench_kernels(c: &mut Criterion) {
         group.bench_function("seq64_gpu_f16_packed", |bencher| {
             bencher.iter(|| {
                 gpu_f16
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        group.bench_function("seq64_gpu_f16_auto", |bencher| {
+            bencher.iter(|| {
+                gpu_f16_auto
                     .forward(&ctx, black_box(&ids), black_box(&mask))
                     .unwrap()
             });
@@ -219,6 +229,33 @@ fn bench_kernels(c: &mut Criterion) {
     c.bench_function("router_l2_lookup_64routes", |bencher| {
         bencher.iter(|| l2_router.route(black_box("route 42 query")).unwrap());
     });
+
+    if let Ok(ctx) = GpuContext::new() {
+        let dim = 384_usize;
+        let num_utt = 4096_usize;
+        let utterances = vec![0.01_f32; num_utt * dim];
+        let query = vec![0.02_f32; dim];
+
+        c.bench_function("cosine_cpu_4096u_384d", |bencher| {
+            bencher.iter(|| {
+                let best = utterances
+                    .chunks(dim)
+                    .map(|row| {
+                        row.iter()
+                            .zip(query.iter())
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max);
+                black_box(best)
+            });
+        });
+
+        let gpu_scorer = GpuCosineScorer::new(Arc::new(ctx), &utterances, num_utt, dim).unwrap();
+        c.bench_function("cosine_gpu_4096u_384d", |bencher| {
+            bencher.iter(|| gpu_scorer.score_queries(black_box(&query), 1).unwrap());
+        });
+    }
 }
 
 criterion_group!(benches, bench_kernels);

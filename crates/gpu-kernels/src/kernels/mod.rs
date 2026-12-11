@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod cosine;
 pub mod gelu;
 pub mod layer_norm;
 pub mod matmul;

@@ -10,9 +10,12 @@ pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::GpuContext;
 pub use error::GpuError;
 pub use kernels::attention::attention_gpu;
+pub use kernels::cosine::{GpuCosineScorer, cosine_scores_gpu};
 pub use kernels::gelu::gelu_gpu;
 pub use kernels::layer_norm::layer_norm_gpu;
-pub use kernels::matmul::{matmul_bias_f16_gpu, matmul_bias_gpu, matmul_gpu};
+pub use kernels::matmul::{
+    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_gpu,
+};
 pub use kernels::rope::rope_gpu;
 pub use kernels::softmax::softmax_gpu;
 pub use kernels::swiglu::swiglu_gpu;

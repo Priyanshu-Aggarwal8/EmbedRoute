@@ -1,16 +1,26 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use embedroute_core::{BertWeights, ModelWeights, NomicWeights, Tokenizer, WordPieceTokenizer};
-use embedroute_gpu::{GpuBertModel, GpuContext, GpuNomicModel, WeightPrecision};
-use embedroute_router::{RouterError, TextEmbedder};
+use embedroute_core::{BertWeights, ModelWeights, NomicWeights, Tokenizer};
+use embedroute_gpu::{GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision};
+use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
 use crate::batcher::{AtomicEmbedStats, BatcherStats, TokenBatcher};
 
+struct GpuMatrixScorer(GpuCosineScorer);
+
+impl MatrixScorer for GpuMatrixScorer {
+    fn score_queries(&self, queries: &[f32], num_queries: usize) -> Result<Vec<f32>, RouterError> {
+        self.0
+            .score_queries(queries, num_queries)
+            .map_err(|e| RouterError::EmbedFailed(e.to_string()))
+    }
+}
+
 enum ComputeEngine {
-    BertGpu(Box<(GpuContext, GpuBertModel)>),
+    BertGpu(Box<(Arc<GpuContext>, GpuBertModel)>),
     BertCpu(Box<BertWeights>),
-    NomicGpu(Box<(GpuContext, GpuNomicModel)>),
+    NomicGpu(Box<(Arc<GpuContext>, GpuNomicModel)>),
     NomicCpu(Box<NomicWeights>),
 }
 
@@ -36,7 +46,7 @@ impl ComputeEngine {
 }
 
 pub struct BertEmbedder {
-    tokenizer: Arc<WordPieceTokenizer>,
+    tokenizer: Arc<dyn Tokenizer>,
     max_seq_len: usize,
     dim: usize,
     arch: &'static str,
@@ -52,7 +62,7 @@ pub struct BertEmbedder {
 impl BertEmbedder {
     pub fn from_weights(
         weights: BertWeights,
-        tokenizer: Arc<WordPieceTokenizer>,
+        tokenizer: Arc<dyn Tokenizer>,
         max_seq_len: usize,
         model_name: impl Into<String>,
         force_cpu: bool,
@@ -69,7 +79,7 @@ impl BertEmbedder {
 
     pub fn from_weights_with_precision(
         weights: BertWeights,
-        tokenizer: Arc<WordPieceTokenizer>,
+        tokenizer: Arc<dyn Tokenizer>,
         max_seq_len: usize,
         model_name: impl Into<String>,
         precision: WeightPrecision,
@@ -87,7 +97,7 @@ impl BertEmbedder {
 
     pub fn from_nomic_weights(
         weights: NomicWeights,
-        tokenizer: Arc<WordPieceTokenizer>,
+        tokenizer: Arc<dyn Tokenizer>,
         max_seq_len: usize,
         model_name: impl Into<String>,
         precision: WeightPrecision,
@@ -105,18 +115,21 @@ impl BertEmbedder {
 
     pub fn from_model_weights(
         weights: ModelWeights,
-        tokenizer: Arc<WordPieceTokenizer>,
+        tokenizer: Arc<dyn Tokenizer>,
         max_seq_len: usize,
         model_name: impl Into<String>,
         precision: WeightPrecision,
         force_cpu: bool,
     ) -> Result<Self, RouterError> {
         let model_name = model_name.into();
-        let precision_str = match precision {
+        let stats = Arc::new(AtomicEmbedStats::default());
+
+        let resolve_precision = |ctx: &GpuContext| match precision {
             WeightPrecision::F32 => "f32",
             WeightPrecision::F16Packed => "f16_packed",
+            WeightPrecision::F16Auto if ctx.supports_shader_f16 => "f16_hw",
+            WeightPrecision::F16Auto => "f16_packed",
         };
-        let stats = Arc::new(AtomicEmbedStats::default());
 
         match weights {
             ModelWeights::Bert(bert) => {
@@ -128,6 +141,7 @@ impl BertEmbedder {
                 {
                     let adapter_name =
                         format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
+                    let precision_str = resolve_precision(&ctx);
                     return Ok(Self {
                         tokenizer,
                         max_seq_len,
@@ -137,7 +151,7 @@ impl BertEmbedder {
                         model_name,
                         adapter_name,
                         backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::BertGpu(Box::new((ctx, model)))),
+                        engine: Arc::new(ComputeEngine::BertGpu(Box::new((Arc::new(ctx), model)))),
                         stats,
                         batcher: None,
                     });
@@ -165,6 +179,7 @@ impl BertEmbedder {
                 {
                     let adapter_name =
                         format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
+                    let precision_str = resolve_precision(&ctx);
                     return Ok(Self {
                         tokenizer,
                         max_seq_len,
@@ -174,7 +189,7 @@ impl BertEmbedder {
                         model_name,
                         adapter_name,
                         backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::NomicGpu(Box::new((ctx, model)))),
+                        engine: Arc::new(ComputeEngine::NomicGpu(Box::new((Arc::new(ctx), model)))),
                         stats,
                         batcher: None,
                     });
@@ -234,6 +249,25 @@ impl BertEmbedder {
 
     pub fn stats(&self) -> BatcherStats {
         self.stats.snapshot()
+    }
+
+    pub fn gpu_context(&self) -> Option<&Arc<GpuContext>> {
+        match &*self.engine {
+            ComputeEngine::BertGpu(inner) => Some(&inner.0),
+            ComputeEngine::NomicGpu(inner) => Some(&inner.0),
+            ComputeEngine::BertCpu(_) | ComputeEngine::NomicCpu(_) => None,
+        }
+    }
+
+    pub fn create_cosine_scorer(
+        &self,
+        utterances: &[f32],
+        num_utterances: usize,
+    ) -> Option<Arc<dyn MatrixScorer>> {
+        let ctx = self.gpu_context()?.clone();
+        GpuCosineScorer::new(ctx, utterances, num_utterances, self.dim)
+            .ok()
+            .map(|s| Arc::new(GpuMatrixScorer(s)) as Arc<dyn MatrixScorer>)
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
