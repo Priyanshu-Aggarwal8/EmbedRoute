@@ -5,7 +5,7 @@ use embedroute_core::{CoreError, NomicConfig, NomicWeights, PoolingStrategy};
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, PoolParams, U32PairParams, WeightPrecision,
-    pack_padded_batch, run_chunked_batch, select_matmul_shader, upload_linear_weight,
+    pack_padded_batch, run_chunked_batch, select_matmul_shader, upload_linear_and_bias,
 };
 use crate::{
     GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
@@ -388,6 +388,7 @@ impl NomicScratchCache {
 
 pub struct GpuNomicModel {
     config: NomicConfig,
+    precision: WeightPrecision,
     kernels: NomicKernelCache,
     word_embeddings: wgpu::Buffer,
     token_type_embeddings: wgpu::Buffer,
@@ -428,25 +429,72 @@ impl GpuNomicModel {
 
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (i, l) in weights.layers.iter().enumerate() {
-            let (w_q, _) = upload_linear_weight(ctx, &format!("nl{i}-wq"), &l.w_q, precision)?;
-            let (w_k, _) = upload_linear_weight(ctx, &format!("nl{i}-wk"), &l.w_k, precision)?;
-            let (w_v, _) = upload_linear_weight(ctx, &format!("nl{i}-wv"), &l.w_v, precision)?;
-            let (w_o, _) = upload_linear_weight(ctx, &format!("nl{i}-wo"), &l.w_o, precision)?;
-            let (w_gate, _) =
-                upload_linear_weight(ctx, &format!("nl{i}-wg"), &l.w_gate, precision)?;
-            let (w_up, _) = upload_linear_weight(ctx, &format!("nl{i}-wu"), &l.w_up, precision)?;
-            let (w_down, _) =
-                upload_linear_weight(ctx, &format!("nl{i}-wd"), &l.w_down, precision)?;
+            let (w_q, b_q, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wq"),
+                &format!("nl{i}-bq"),
+                &l.w_q,
+                &l.b_q,
+                precision,
+            )?;
+            let (w_k, b_k, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wk"),
+                &format!("nl{i}-bk"),
+                &l.w_k,
+                &l.b_k,
+                precision,
+            )?;
+            let (w_v, b_v, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wv"),
+                &format!("nl{i}-bv"),
+                &l.w_v,
+                &l.b_v,
+                precision,
+            )?;
+            let (w_o, b_o, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wo"),
+                &format!("nl{i}-bo"),
+                &l.w_o,
+                &l.b_o,
+                precision,
+            )?;
+            let (w_gate, b_gate, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wg"),
+                &format!("nl{i}-bg"),
+                &l.w_gate,
+                &l.b_gate,
+                precision,
+            )?;
+            let (w_up, b_up, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wu"),
+                &format!("nl{i}-bu"),
+                &l.w_up,
+                &l.b_up,
+                precision,
+            )?;
+            let (w_down, b_down, _) = upload_linear_and_bias(
+                ctx,
+                &format!("nl{i}-wd"),
+                &format!("nl{i}-bd"),
+                &l.w_down,
+                &l.b_down,
+                precision,
+            )?;
 
             layers.push(GpuNomicLayerWeights {
                 w_q,
-                b_q: buffer::storage_read_f32(ctx, &format!("nl{i}-bq"), l.b_q.as_slice()),
+                b_q,
                 w_k,
-                b_k: buffer::storage_read_f32(ctx, &format!("nl{i}-bk"), l.b_k.as_slice()),
+                b_k,
                 w_v,
-                b_v: buffer::storage_read_f32(ctx, &format!("nl{i}-bv"), l.b_v.as_slice()),
+                b_v,
                 w_o,
-                b_o: buffer::storage_read_f32(ctx, &format!("nl{i}-bo"), l.b_o.as_slice()),
+                b_o,
                 attn_ln_gamma: buffer::storage_read_f32(
                     ctx,
                     &format!("nl{i}-n1g"),
@@ -458,11 +506,11 @@ impl GpuNomicModel {
                     l.attn_ln_beta.as_slice(),
                 ),
                 w_gate,
-                b_gate: buffer::storage_read_f32(ctx, &format!("nl{i}-bg"), l.b_gate.as_slice()),
+                b_gate,
                 w_up,
-                b_up: buffer::storage_read_f32(ctx, &format!("nl{i}-bu"), l.b_up.as_slice()),
+                b_up,
                 w_down,
-                b_down: buffer::storage_read_f32(ctx, &format!("nl{i}-bd"), l.b_down.as_slice()),
+                b_down,
                 ffn_ln_gamma: buffer::storage_read_f32(
                     ctx,
                     &format!("nl{i}-n2g"),
@@ -478,6 +526,7 @@ impl GpuNomicModel {
 
         Ok(Self {
             config: weights.config.clone(),
+            precision,
             kernels,
             word_embeddings,
             token_type_embeddings,
@@ -576,6 +625,11 @@ impl GpuNomicModel {
                 _pad: 0,
             }),
         );
+        let cols_per_word = if self.precision == WeightPrecision::I8Packed {
+            4
+        } else {
+            2
+        };
         ctx.queue.write_buffer(
             &cache.mm_hh_params,
             0,
@@ -583,7 +637,7 @@ impl GpuNomicModel {
                 m: total_tokens,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(2),
+                n_pairs: hidden.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(
@@ -593,7 +647,7 @@ impl GpuNomicModel {
                 m: total_tokens,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(2),
+                n_pairs: inter.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(
@@ -603,7 +657,7 @@ impl GpuNomicModel {
                 m: total_tokens,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(2),
+                n_pairs: hidden.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(

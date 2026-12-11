@@ -45,6 +45,9 @@ fn real_nomic_embed_text_v1_5_matches_cpu_golden_and_routes_accurately() {
     let f16_model =
         GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
             .expect("upload f16 weights");
+    let i8_model =
+        GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I8Packed)
+            .expect("upload i8 weights");
 
     let batch = tokenizer.encode("search_query: optimize Vulkan compute shaders", 128);
     let cpu_emb = weights
@@ -59,8 +62,14 @@ fn real_nomic_embed_text_v1_5_matches_cpu_golden_and_routes_accurately() {
     let f16_emb = f16_model
         .forward(&ctx, &batch.input_ids, &batch.attention_mask)
         .expect("gpu f16 nomic");
-    let cos: f32 = f32_emb.iter().zip(f16_emb.iter()).map(|(a, b)| a * b).sum();
-    assert!(cos > 0.999, "expected f16 cosine > 0.999, got {cos}");
+    let cos: f32 = cpu_emb.iter().zip(f16_emb.iter()).map(|(a, b)| a * b).sum();
+    assert!(cos > 0.999, "nomic f16 cos={cos}");
+
+    let i8_emb = i8_model
+        .forward(&ctx, &batch.input_ids, &batch.attention_mask)
+        .expect("gpu i8 nomic");
+    let i8_cos: f32 = cpu_emb.iter().zip(i8_emb.iter()).map(|(a, b)| a * b).sum();
+    assert!(i8_cos > 0.99, "nomic i8 cos={i8_cos}");
 
     let manifest_bytes = std::fs::read(&routes_path).expect("read routes.json");
     let manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes).expect("parse routes");

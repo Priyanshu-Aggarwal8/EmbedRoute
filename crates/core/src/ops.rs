@@ -365,6 +365,85 @@ pub fn matmul_bias_f16_cpu(
     matmul_bias_cpu(a, &b_tensor, bias)
 }
 
+pub fn pack_i8_matrix_row_major(b: &Tensor) -> Result<(Vec<u32>, Vec<f32>, usize), CoreError> {
+    let (k, n) = b.dims_2d()?;
+    let n_quads = n.div_ceil(4);
+    let data = b.as_slice();
+    let mut scales = vec![0.0_f32; n];
+
+    for r in 0..k {
+        let row = &data[r * n..(r + 1) * n];
+        for (c, &val) in row.iter().enumerate() {
+            let abs_v = val.abs();
+            if abs_v > scales[c] {
+                scales[c] = abs_v;
+            }
+        }
+    }
+    for s in &mut scales {
+        if *s > 0.0 {
+            *s /= 127.0;
+        }
+    }
+
+    let mut packed = Vec::with_capacity(k * n_quads);
+    for r in 0..k {
+        let row = &data[r * n..(r + 1) * n];
+        for quad in 0..n_quads {
+            let mut word = 0_u32;
+            for lane in 0..4 {
+                let c = quad * 4 + lane;
+                if c < n && scales[c] > 0.0 {
+                    let q = (row[c] / scales[c]).round().clamp(-127.0, 127.0) as i8;
+                    word |= u32::from(q as u8) << (lane * 8);
+                }
+            }
+            packed.push(word);
+        }
+    }
+    Ok((packed, scales, n_quads))
+}
+
+pub fn matmul_bias_i8_cpu(
+    a: &Tensor,
+    b_packed: &[u32],
+    scales: &[f32],
+    k: usize,
+    n: usize,
+    bias: &Tensor,
+) -> Result<Tensor, CoreError> {
+    if scales.len() != n {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n,
+            actual: scales.len(),
+        });
+    }
+    let n_quads = n.div_ceil(4);
+    let expected = k * n_quads;
+    if b_packed.len() != expected {
+        return Err(CoreError::ParamLengthMismatch {
+            expected,
+            actual: b_packed.len(),
+        });
+    }
+    let mut b_f32 = Vec::with_capacity(k * n);
+    for r in 0..k {
+        let row = &b_packed[r * n_quads..(r + 1) * n_quads];
+        for (quad_idx, &word) in row.iter().enumerate() {
+            for lane in 0..4 {
+                let c = quad_idx * 4 + lane;
+                if c < n {
+                    let byte = ((word >> (lane * 8)) & 0xff) as u8;
+                    let q = byte as i8 as f32;
+                    b_f32.push(q * scales[c]);
+                }
+            }
+        }
+    }
+    let b_tensor = Tensor::new(b_f32, TensorShape::new(vec![k, n])?)?;
+    matmul_bias_cpu(a, &b_tensor, bias)
+}
+
 pub fn rope_cpu(x: &Tensor, head_dim: usize, base_theta: f32) -> Result<Tensor, CoreError> {
     let (seq_len, hidden) = x.dims_2d()?;
     if head_dim == 0 || !head_dim.is_multiple_of(2) || !hidden.is_multiple_of(head_dim) {
@@ -530,5 +609,21 @@ mod tests {
         assert!(y.as_slice()[0].abs() < 1e-6);
         assert!((y.as_slice()[1] - (2.0 / (1.0 + (-2.0_f32).exp())) * 3.0).abs() < 1e-5);
         assert!(y.as_slice()[2].is_finite());
+    }
+
+    #[test]
+    fn pack_i8_and_matmul_bias_i8_cpu_approximate_f32() {
+        let a = Tensor::from_slice(&[1.0, -2.0, 0.5, 3.0, -1.0, 4.0], vec![2, 3]).unwrap();
+        let b = Tensor::from_slice(
+            &[0.5, -1.5, 2.0, 0.25, -0.75, 1.0, 3.0, -2.0, 0.5],
+            vec![3, 3],
+        )
+        .unwrap();
+        let bias = Tensor::from_slice(&[0.1, -0.2, 0.3], vec![3]).unwrap();
+        let (packed, scales, n_quads) = pack_i8_matrix_row_major(&b).unwrap();
+        assert_eq!(n_quads, 1);
+        let q_out = matmul_bias_i8_cpu(&a, &packed, &scales, 3, 3, &bias).unwrap();
+        let f_out = matmul_bias_cpu(&a, &b, &bias).unwrap();
+        assert!(max_abs_diff(q_out.as_slice(), f_out.as_slice()).unwrap() < 0.05);
     }
 }

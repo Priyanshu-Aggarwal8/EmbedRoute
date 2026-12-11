@@ -223,6 +223,12 @@ fn bench_kernels(c: &mut Criterion) {
         let gpu_768_hw =
             GpuBertModel::from_weights_with_precision(&ctx, &weights_768, WeightPrecision::F16Auto)
                 .unwrap();
+        let gpu_768_i8 = GpuBertModel::from_weights_with_precision(
+            &ctx,
+            &weights_768,
+            WeightPrecision::I8Packed,
+        )
+        .unwrap();
 
         let mut g768 = c.benchmark_group("bert_6L_768d");
         g768.sample_size(10);
@@ -250,6 +256,13 @@ fn bench_kernels(c: &mut Criterion) {
         g768.bench_function("seq64_gpu_f16_auto", |bencher| {
             bencher.iter(|| {
                 gpu_768_hw
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        g768.bench_function("seq64_gpu_i8_packed", |bencher| {
+            bencher.iter(|| {
+                gpu_768_i8
                     .forward(&ctx, black_box(&ids), black_box(&mask))
                     .unwrap()
             });

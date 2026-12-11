@@ -129,6 +129,7 @@ impl BertEmbedder {
             WeightPrecision::F16Packed => "f16_packed",
             WeightPrecision::F16Auto if ctx.supports_shader_f16 => "f16_hw",
             WeightPrecision::F16Auto => "f16_packed",
+            WeightPrecision::I8Packed => "i8_packed",
         };
 
         match weights {

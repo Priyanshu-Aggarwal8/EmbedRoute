@@ -3,14 +3,14 @@ use std::sync::{Arc, OnceLock};
 
 use embedroute_core::{
     BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, Tensor, gelu_cpu,
-    layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_cpu, max_abs_diff,
-    multi_head_attention_cpu, pack_f16_matrix_row_major, rope_cpu, softmax_cpu, swiglu_cpu,
-    vec_add_cpu,
+    layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i8_cpu, matmul_cpu,
+    max_abs_diff, multi_head_attention_cpu, pack_f16_matrix_row_major, pack_i8_matrix_row_major,
+    rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
     GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision, attention_gpu,
     gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
-    matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
+    matmul_bias_i8_gpu, matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -900,4 +900,106 @@ fn roberta_forward_matches_cpu_golden_with_position_offset() {
         let diff = max_abs_diff(exp, act).unwrap();
         assert!(diff <= TOLERANCE, "roberta diff={diff} > {TOLERANCE}");
     }
+}
+
+#[test]
+fn matmul_bias_i8_packed_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    for (m, k, n) in [(1_usize, 1_usize, 1_usize), (16, 32, 17), (65, 129, 67)] {
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+
+        let a = Tensor::from_slice(&a_data, vec![m, k]).unwrap();
+        let b = Tensor::from_slice(&b_data, vec![k, n]).unwrap();
+        let bias = Tensor::from_slice(&bias_data, vec![n]).unwrap();
+        let (packed, scales, _) = pack_i8_matrix_row_major(&b).unwrap();
+
+        let expected = matmul_bias_i8_cpu(&a, &packed, &scales, k, n, &bias).unwrap();
+        let actual = matmul_bias_i8_gpu(&ctx, &a, &packed, &scales, k, n, &bias).unwrap();
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "matmul_bias_i8 ({m}, {k}, {n}): diff={diff} > {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn bert_and_nomic_i8_packed_compress_weights_and_preserve_cosine_similarity() {
+    let ctx = shared_ctx();
+    let cfg = BertConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let bytes = synthetic_safetensors(&cfg);
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg.clone()).unwrap();
+    let f32_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32).unwrap();
+    let i8_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I8Packed)
+            .unwrap();
+
+    let expected_saved = cfg.num_hidden_layers
+        * (4 * cfg.hidden_size * cfg.hidden_size + 2 * cfg.hidden_size * cfg.intermediate_size)
+        * 3;
+    assert_eq!(
+        f32_model.weight_bytes() - i8_model.weight_bytes(),
+        expected_saved
+    );
+
+    let ids = [2_u32, 9, 14, 21, 3, 0];
+    let mask = [1_u32, 1, 1, 1, 1, 0];
+    let exp_bert = weights.forward_cpu(&ids, &mask).unwrap();
+    let act_bert = i8_model.forward(&ctx, &ids, &mask).unwrap();
+    let cos_bert: f32 = exp_bert
+        .iter()
+        .zip(act_bert.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!(
+        cos_bert > 0.995,
+        "expected bert i8 cosine similarity > 0.995, got {cos_bert}"
+    );
+
+    let nomic_cfg = NomicConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_seq_len: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+    };
+    let nomic_bytes = synthetic_nomic_safetensors(&nomic_cfg);
+    let nomic_weights = NomicWeights::from_safetensors_bytes(&nomic_bytes, nomic_cfg).unwrap();
+    let nomic_i8 =
+        GpuNomicModel::from_weights_with_precision(&ctx, &nomic_weights, WeightPrecision::I8Packed)
+            .unwrap();
+    let exp_nomic = nomic_weights.forward_cpu(&ids, &mask).unwrap();
+    let act_nomic = nomic_i8.forward(&ctx, &ids, &mask).unwrap();
+    let cos_nomic: f32 = exp_nomic
+        .iter()
+        .zip(act_nomic.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!(
+        cos_nomic > 0.995,
+        "expected nomic i8 cosine similarity > 0.995, got {cos_nomic}"
+    );
 }

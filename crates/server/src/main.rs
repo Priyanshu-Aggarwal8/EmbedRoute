@@ -80,6 +80,7 @@ async fn main() {
     let semantic_cache_threshold = std::env::var("EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD")
         .ok()
         .and_then(|v| v.parse::<f32>().ok());
+    let route_index_path = std::env::var_os("EMBEDROUTE_ROUTE_INDEX").map(PathBuf::from);
 
     let cfg = ServerConfig {
         http_addr: http_addr_str.clone(),
@@ -101,6 +102,7 @@ async fn main() {
         exact_cache_capacity,
         semantic_cache_capacity,
         semantic_cache_threshold,
+        route_index_path,
     };
 
     let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {

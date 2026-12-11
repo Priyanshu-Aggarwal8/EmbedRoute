@@ -137,7 +137,9 @@ pub fn matmul_bias_f16_gpu(
         b_packed,
         k_usize,
         n_usize,
-        bias,
+        2,
+        bias.as_slice(),
+        bias.dims_1d()?,
         wgpu::include_wgsl!("../shaders/matmul_bias_f16.wgsl"),
     )
 }
@@ -155,16 +157,71 @@ pub fn matmul_bias_hw_f16_gpu(
     } else {
         wgpu::include_wgsl!("../shaders/matmul_bias_f16.wgsl")
     };
-    matmul_bias_packed_impl(ctx, a, b_packed, k_usize, n_usize, bias, shader)
+    matmul_bias_packed_impl(
+        ctx,
+        a,
+        b_packed,
+        k_usize,
+        n_usize,
+        2,
+        bias.as_slice(),
+        bias.dims_1d()?,
+        shader,
+    )
 }
 
+pub fn matmul_bias_i8_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b_packed: &[u32],
+    scales: &[f32],
+    k_usize: usize,
+    n_usize: usize,
+    bias: &Tensor,
+) -> Result<Tensor, GpuError> {
+    if scales.len() != n_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n_usize,
+            actual: scales.len(),
+        }
+        .into());
+    }
+    let bias_len = bias.dims_1d()?;
+    if bias_len != n_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n_usize,
+            actual: bias_len,
+        }
+        .into());
+    }
+    let mut scale_bias = Vec::with_capacity(n_usize * 2);
+    for (&s, &b) in scales.iter().zip(bias.as_slice().iter()) {
+        scale_bias.push(s);
+        scale_bias.push(b);
+    }
+    matmul_bias_packed_impl(
+        ctx,
+        a,
+        b_packed,
+        k_usize,
+        n_usize,
+        4,
+        &scale_bias,
+        n_usize,
+        wgpu::include_wgsl!("../shaders/matmul_bias_i8.wgsl"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn matmul_bias_packed_impl(
     ctx: &GpuContext,
     a: &Tensor,
     b_packed: &[u32],
     k_usize: usize,
     n_usize: usize,
-    bias: &Tensor,
+    cols_per_word: usize,
+    bias_data: &[f32],
+    bias_len: usize,
     shader: wgpu::ShaderModuleDescriptor<'_>,
 ) -> Result<Tensor, GpuError> {
     let (m_usize, k_left) = a.dims_2d()?;
@@ -175,8 +232,8 @@ fn matmul_bias_packed_impl(
         }
         .into());
     }
-    let n_pairs_usize = n_usize.div_ceil(2);
-    let expected = k_usize * n_pairs_usize;
+    let n_words_usize = n_usize.div_ceil(cols_per_word);
+    let expected = k_usize * n_words_usize;
     if b_packed.len() != expected {
         return Err(CoreError::ParamLengthMismatch {
             expected,
@@ -184,7 +241,6 @@ fn matmul_bias_packed_impl(
         }
         .into());
     }
-    let bias_len = bias.dims_1d()?;
     if bias_len != n_usize {
         return Err(CoreError::ParamLengthMismatch {
             expected: n_usize,
@@ -197,7 +253,7 @@ fn matmul_bias_packed_impl(
     let n = u32::try_from(n_usize).map_err(|_| GpuError::LengthOverflow(n_usize))?;
     let k = u32::try_from(k_usize).map_err(|_| GpuError::LengthOverflow(k_usize))?;
     let n_pairs =
-        u32::try_from(n_pairs_usize).map_err(|_| GpuError::LengthOverflow(n_pairs_usize))?;
+        u32::try_from(n_words_usize).map_err(|_| GpuError::LengthOverflow(n_words_usize))?;
 
     let out_len = m_usize
         .checked_mul(n_usize)
@@ -206,13 +262,13 @@ fn matmul_bias_packed_impl(
 
     let params_buf = buffer::uniform_buffer(
         ctx,
-        "matmul-f16-params",
+        "matmul-packed-params",
         &MatmulF16Params { m, n, k, n_pairs },
     );
-    let a_buf = buffer::storage_read_f32(ctx, "matmul-f16-a", a.as_slice());
-    let b_buf = buffer::storage_read_u32(ctx, "matmul-f16-b", b_packed);
-    let bias_buf = buffer::storage_read_f32(ctx, "matmul-f16-bias", bias.as_slice());
-    let c_buf = buffer::storage_rw_buffer(ctx, "matmul-f16-c", out_bytes);
+    let a_buf = buffer::storage_read_f32(ctx, "matmul-packed-a", a.as_slice());
+    let b_buf = buffer::storage_read_u32(ctx, "matmul-packed-b", b_packed);
+    let bias_buf = buffer::storage_read_f32(ctx, "matmul-packed-bias", bias_data);
+    let c_buf = buffer::storage_rw_buffer(ctx, "matmul-packed-c", out_bytes);
 
     dispatch::dispatch_compute(
         ctx,

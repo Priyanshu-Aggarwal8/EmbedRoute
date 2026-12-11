@@ -95,6 +95,8 @@ pub struct ServerConfig {
     pub semantic_cache_capacity: Option<usize>,
     #[serde(default)]
     pub semantic_cache_threshold: Option<f32>,
+    #[serde(default)]
+    pub route_index_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,11 +142,13 @@ pub fn parse_weight_precision(raw: &str) -> Result<WeightPrecision, ServerError>
         Ok(WeightPrecision::F16Auto)
     } else if raw.eq_ignore_ascii_case("f16") || raw.eq_ignore_ascii_case("f16_packed") {
         Ok(WeightPrecision::F16Packed)
+    } else if raw.eq_ignore_ascii_case("i8") || raw.eq_ignore_ascii_case("i8_packed") {
+        Ok(WeightPrecision::I8Packed)
     } else if raw.eq_ignore_ascii_case("f32") || raw.is_empty() {
         Ok(WeightPrecision::F32)
     } else {
         Err(embedroute_core::CoreError::InvalidConfig(format!(
-            "unsupported precision '{raw}', expected 'f32', 'f16', or 'f16_hw'"
+            "unsupported precision '{raw}', expected 'f32', 'f16', 'f16_hw', or 'i8'"
         ))
         .into())
     }
@@ -211,6 +215,14 @@ pub fn build_router_from_manifest(
     embedder: &Arc<backend::BertEmbedder>,
     manifest: RoutesManifest,
 ) -> Result<(Arc<SemanticRouter>, bool), ServerError> {
+    build_router_from_manifest_with_index(embedder, manifest, None)
+}
+
+pub fn build_router_from_manifest_with_index(
+    embedder: &Arc<backend::BertEmbedder>,
+    manifest: RoutesManifest,
+    index_path: Option<&std::path::Path>,
+) -> Result<(Arc<SemanticRouter>, bool), ServerError> {
     let router_cfg = RouterConfig {
         fallback_route: manifest
             .fallback_route
@@ -220,7 +232,13 @@ pub fn build_router_from_manifest(
         query_prefix: manifest.query_prefix,
         document_prefix: manifest.document_prefix,
     };
-    let mut router = SemanticRouter::new(embedder.clone(), manifest.routes, router_cfg)?;
+    let (mut router, _) = SemanticRouter::from_index_or_build(
+        embedder.clone(),
+        manifest.routes,
+        router_cfg,
+        index_path,
+        embedder.model_name(),
+    )?;
     if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
         let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
         router = router.with_semantic_cache(sem_cap, threshold)?;
@@ -272,7 +290,11 @@ fn build_components_with_weights(
     if cfg.semantic_cache_threshold.is_some() {
         manifest.semantic_cache_threshold = cfg.semantic_cache_threshold;
     }
-    let (router, _) = build_router_from_manifest(&embedder, manifest)?;
+    let (router, _) = build_router_from_manifest_with_index(
+        &embedder,
+        manifest,
+        cfg.route_index_path.as_deref(),
+    )?;
 
     Ok((router, embedder))
 }
@@ -323,5 +345,27 @@ pub async fn serve_dual_with_routes_path(
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

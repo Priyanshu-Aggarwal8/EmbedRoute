@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use bytemuck::{Pod, Zeroable};
 use embedroute_core::{
     BertConfig, BertWeights, CoreError, PoolingStrategy, Tensor, pack_f16_matrix_row_major,
+    pack_i8_matrix_row_major,
 };
 
 use crate::{
@@ -17,6 +18,7 @@ pub enum WeightPrecision {
     F32,
     F16Packed,
     F16Auto,
+    I8Packed,
 }
 
 #[repr(C)]
@@ -144,22 +146,47 @@ where
     Ok(out)
 }
 
-pub(crate) fn upload_linear_weight(
+pub(crate) fn upload_linear_and_bias(
     ctx: &GpuContext,
-    label: &str,
-    tensor: &Tensor,
+    w_label: &str,
+    b_label: &str,
+    weight: &Tensor,
+    bias: &Tensor,
     precision: WeightPrecision,
-) -> Result<(wgpu::Buffer, usize), GpuError> {
+) -> Result<(wgpu::Buffer, wgpu::Buffer, usize), GpuError> {
     match precision {
         WeightPrecision::F32 => {
-            let slice = tensor.as_slice();
+            let slice = weight.as_slice();
             let bytes = std::mem::size_of_val(slice);
-            Ok((buffer::storage_read_f32(ctx, label, slice), bytes))
+            Ok((
+                buffer::storage_read_f32(ctx, w_label, slice),
+                buffer::storage_read_f32(ctx, b_label, bias.as_slice()),
+                bytes,
+            ))
         }
         WeightPrecision::F16Packed | WeightPrecision::F16Auto => {
-            let (packed, _) = pack_f16_matrix_row_major(tensor)?;
+            let (packed, _) = pack_f16_matrix_row_major(weight)?;
             let bytes = std::mem::size_of_val(packed.as_slice());
-            Ok((buffer::storage_read_u32(ctx, label, &packed), bytes))
+            Ok((
+                buffer::storage_read_u32(ctx, w_label, &packed),
+                buffer::storage_read_f32(ctx, b_label, bias.as_slice()),
+                bytes,
+            ))
+        }
+        WeightPrecision::I8Packed => {
+            let (packed, scales, _) = pack_i8_matrix_row_major(weight)?;
+            let bias_slice = bias.as_slice();
+            let mut scale_bias = Vec::with_capacity(bias_slice.len() * 2);
+            for (&s, &b) in scales.iter().zip(bias_slice.iter()) {
+                scale_bias.push(s);
+                scale_bias.push(b);
+            }
+            let bytes = std::mem::size_of_val(packed.as_slice());
+            Ok((
+                buffer::storage_read_u32(ctx, w_label, &packed),
+                buffer::storage_read_f32(ctx, b_label, &scale_bias),
+                bytes,
+            ))
         }
     }
 }
@@ -175,6 +202,7 @@ pub(crate) fn select_matmul_shader(
             wgpu::include_wgsl!("shaders/matmul_bias_hw_f16.wgsl")
         }
         WeightPrecision::F16Auto => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
+        WeightPrecision::I8Packed => wgpu::include_wgsl!("shaders/matmul_bias_i8.wgsl"),
     }
 }
 
@@ -490,6 +518,7 @@ impl ScratchCache {
 
 pub struct GpuBertModel {
     config: BertConfig,
+    precision: WeightPrecision,
     weight_bytes: usize,
     kernels: KernelCache,
     word_embeddings: wgpu::Buffer,
@@ -539,29 +568,65 @@ impl GpuBertModel {
 
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (i, l) in weights.layers.iter().enumerate() {
-            let (w_q, bq_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-wq"), &l.w_q, precision)?;
-            let (w_k, bk_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-wk"), &l.w_k, precision)?;
-            let (w_v, bv_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-wv"), &l.w_v, precision)?;
-            let (w_o, bo_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-wo"), &l.w_o, precision)?;
-            let (w_1, b1_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-w1"), &l.w_1, precision)?;
-            let (w_2, b2_bytes) =
-                upload_linear_weight(ctx, &format!("l{i}-w2"), &l.w_2, precision)?;
+            let (w_q, b_q, bq_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-wq"),
+                &format!("l{i}-bq"),
+                &l.w_q,
+                &l.b_q,
+                precision,
+            )?;
+            let (w_k, b_k, bk_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-wk"),
+                &format!("l{i}-bk"),
+                &l.w_k,
+                &l.b_k,
+                precision,
+            )?;
+            let (w_v, b_v, bv_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-wv"),
+                &format!("l{i}-bv"),
+                &l.w_v,
+                &l.b_v,
+                precision,
+            )?;
+            let (w_o, b_o, bo_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-wo"),
+                &format!("l{i}-bo"),
+                &l.w_o,
+                &l.b_o,
+                precision,
+            )?;
+            let (w_1, b_1, b1_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-w1"),
+                &format!("l{i}-b1"),
+                &l.w_1,
+                &l.b_1,
+                precision,
+            )?;
+            let (w_2, b_2, b2_bytes) = upload_linear_and_bias(
+                ctx,
+                &format!("l{i}-w2"),
+                &format!("l{i}-b2"),
+                &l.w_2,
+                &l.b_2,
+                precision,
+            )?;
             total_bytes += bq_bytes + bk_bytes + bv_bytes + bo_bytes + b1_bytes + b2_bytes;
 
             layers.push(GpuLayerWeights {
                 w_q,
-                b_q: buffer::storage_read_f32(ctx, &format!("l{i}-bq"), l.b_q.as_slice()),
+                b_q,
                 w_k,
-                b_k: buffer::storage_read_f32(ctx, &format!("l{i}-bk"), l.b_k.as_slice()),
+                b_k,
                 w_v,
-                b_v: buffer::storage_read_f32(ctx, &format!("l{i}-bv"), l.b_v.as_slice()),
+                b_v,
                 w_o,
-                b_o: buffer::storage_read_f32(ctx, &format!("l{i}-bo"), l.b_o.as_slice()),
+                b_o,
                 attn_ln_gamma: buffer::storage_read_f32(
                     ctx,
                     &format!("l{i}-aln-g"),
@@ -573,9 +638,9 @@ impl GpuBertModel {
                     l.attn_ln_beta.as_slice(),
                 ),
                 w_1,
-                b_1: buffer::storage_read_f32(ctx, &format!("l{i}-b1"), l.b_1.as_slice()),
+                b_1,
                 w_2,
-                b_2: buffer::storage_read_f32(ctx, &format!("l{i}-b2"), l.b_2.as_slice()),
+                b_2,
                 ffn_ln_gamma: buffer::storage_read_f32(
                     ctx,
                     &format!("l{i}-fln-g"),
@@ -591,6 +656,7 @@ impl GpuBertModel {
 
         Ok(Self {
             config: weights.config.clone(),
+            precision,
             weight_bytes: total_bytes,
             kernels,
             word_embeddings,
@@ -703,6 +769,11 @@ impl GpuBertModel {
                 _pad: 0,
             }),
         );
+        let cols_per_word = if self.precision == WeightPrecision::I8Packed {
+            4
+        } else {
+            2
+        };
         ctx.queue.write_buffer(
             &cache.mm_hh_params,
             0,
@@ -710,7 +781,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(2),
+                n_pairs: hidden.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(
@@ -720,7 +791,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(2),
+                n_pairs: inter.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(
@@ -730,7 +801,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(2),
+                n_pairs: hidden.div_ceil(cols_per_word),
             }),
         );
         ctx.queue.write_buffer(

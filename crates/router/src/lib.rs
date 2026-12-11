@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -7,6 +8,8 @@ use std::time::Instant;
 use embedroute_core::l2_normalize_cpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -22,6 +25,8 @@ pub enum RouterError {
     EmbedFailed(String),
     #[error("router cache lock poisoned")]
     CachePoisoned,
+    #[error("index io failed: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub trait TextEmbedder: Send + Sync {
@@ -68,6 +73,73 @@ fn apply_prefix<'a>(prefix: Option<&str>, text: &'a str) -> Cow<'a, str> {
         Some(p) if !p.is_empty() => Cow::Owned(format!("{p}{text}")),
         _ => Cow::Borrowed(text),
     }
+}
+
+fn prepare_utterances<'a>(
+    routes: &'a [RouteDefinition],
+    document_prefix: Option<&str>,
+) -> Result<(Vec<Cow<'a, str>>, Vec<usize>), RouterError> {
+    if routes.is_empty() {
+        return Err(RouterError::EmptyRoutes);
+    }
+    let mut utterance_texts = Vec::new();
+    let mut utterance_route_idx = Vec::new();
+    for (route_idx, route) in routes.iter().enumerate() {
+        if route.utterances.is_empty() {
+            return Err(RouterError::EmptyUtterances {
+                name: route.name.clone(),
+            });
+        }
+        if !route.threshold.is_finite() || !(-1.0..=1.0).contains(&route.threshold) {
+            return Err(RouterError::InvalidThreshold {
+                name: route.name.clone(),
+                threshold: route.threshold,
+            });
+        }
+        for utterance in &route.utterances {
+            utterance_texts.push(apply_prefix(document_prefix, utterance));
+            utterance_route_idx.push(route_idx);
+        }
+    }
+    Ok((utterance_texts, utterance_route_idx))
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn hash_delimited(hash: u64, bytes: &[u8]) -> u64 {
+    let h = fnv1a_update(hash, &(bytes.len() as u64).to_le_bytes());
+    fnv1a_update(h, bytes)
+}
+
+fn route_manifest_fingerprint(
+    model_tag: &str,
+    dim: usize,
+    routes: &[RouteDefinition],
+    config: &RouterConfig,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    h = hash_delimited(h, model_tag.as_bytes());
+    h = fnv1a_update(h, &(dim as u64).to_le_bytes());
+    h = hash_delimited(
+        h,
+        config.document_prefix.as_deref().unwrap_or("").as_bytes(),
+    );
+    h = fnv1a_update(h, &(routes.len() as u64).to_le_bytes());
+    for route in routes {
+        h = hash_delimited(h, route.name.as_bytes());
+        h = fnv1a_update(h, &route.threshold.to_bits().to_le_bytes());
+        h = fnv1a_update(h, &(route.utterances.len() as u64).to_le_bytes());
+        for utterance in &route.utterances {
+            h = hash_delimited(h, utterance.as_bytes());
+        }
+    }
+    h
 }
 
 pub trait MatrixScorer: Send + Sync {
@@ -209,9 +281,6 @@ impl SemanticRouter {
         routes: Vec<RouteDefinition>,
         config: RouterConfig,
     ) -> Result<Self, RouterError> {
-        if routes.is_empty() {
-            return Err(RouterError::EmptyRoutes);
-        }
         let dim = embedder.dim();
         if dim == 0 {
             return Err(RouterError::EmbeddingDimMismatch {
@@ -220,26 +289,8 @@ impl SemanticRouter {
             });
         }
 
-        let mut utterance_texts: Vec<Cow<'_, str>> = Vec::new();
-        let mut utterance_route_idx = Vec::new();
-
-        for (route_idx, route) in routes.iter().enumerate() {
-            if route.utterances.is_empty() {
-                return Err(RouterError::EmptyUtterances {
-                    name: route.name.clone(),
-                });
-            }
-            if !route.threshold.is_finite() || !(-1.0..=1.0).contains(&route.threshold) {
-                return Err(RouterError::InvalidThreshold {
-                    name: route.name.clone(),
-                    threshold: route.threshold,
-                });
-            }
-            for utterance in &route.utterances {
-                utterance_texts.push(apply_prefix(config.document_prefix.as_deref(), utterance));
-                utterance_route_idx.push(route_idx);
-            }
-        }
+        let (utterance_texts, utterance_route_idx) =
+            prepare_utterances(&routes, config.document_prefix.as_deref())?;
 
         let utterance_refs: Vec<&str> = utterance_texts.iter().map(Cow::as_ref).collect();
         let embedded = embedder.embed_batch(&utterance_refs)?;
@@ -270,7 +321,25 @@ impl SemanticRouter {
             "initialized semantic route matrix"
         );
 
-        Ok(Self {
+        Ok(Self::assemble(
+            embedder,
+            routes,
+            utterance_matrix,
+            utterance_route_idx,
+            dim,
+            config,
+        ))
+    }
+
+    fn assemble(
+        embedder: Arc<dyn TextEmbedder>,
+        routes: Vec<RouteDefinition>,
+        utterance_matrix: Vec<f32>,
+        utterance_route_idx: Vec<usize>,
+        dim: usize,
+        config: RouterConfig,
+    ) -> Self {
+        Self {
             embedder,
             routes,
             utterance_matrix,
@@ -285,7 +354,116 @@ impl SemanticRouter {
             matrix_scorer: None,
             default_top_k: 0,
             config,
-        })
+        }
+    }
+
+    pub fn save_index(&self, path: impl AsRef<Path>, model_tag: &str) -> Result<(), RouterError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let fingerprint =
+            route_manifest_fingerprint(model_tag, self.dim, &self.routes, &self.config);
+        let num_utt = self.utterance_route_idx.len();
+        let mut buf = Vec::with_capacity(32 + num_utt * 4 + self.utterance_matrix.len() * 4);
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&fingerprint.to_le_bytes());
+        buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
+        buf.extend_from_slice(&(num_utt as u64).to_le_bytes());
+        for &idx in &self.utterance_route_idx {
+            buf.extend_from_slice(&(idx as u32).to_le_bytes());
+        }
+        for &val in &self.utterance_matrix {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        std::fs::write(path, &buf)?;
+        Ok(())
+    }
+
+    pub fn try_load_index(
+        embedder: Arc<dyn TextEmbedder>,
+        routes: &[RouteDefinition],
+        config: &RouterConfig,
+        path: impl AsRef<Path>,
+        model_tag: &str,
+    ) -> Option<Self> {
+        let dim = embedder.dim();
+        if dim == 0 {
+            return None;
+        }
+        let (_, expected_route_idx) =
+            prepare_utterances(routes, config.document_prefix.as_deref()).ok()?;
+        let bytes = std::fs::read(path.as_ref()).ok()?;
+        if bytes.len() < 32 || &bytes[0..8] != INDEX_MAGIC {
+            return None;
+        }
+        let saved_fp = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let saved_dim = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+        let saved_utt = u64::from_le_bytes(bytes[24..32].try_into().ok()?) as usize;
+        let expected_fp = route_manifest_fingerprint(model_tag, dim, routes, config);
+        if saved_fp != expected_fp || saved_dim != dim || saved_utt != expected_route_idx.len() {
+            return None;
+        }
+        let expected_len = 32_usize
+            .checked_add(saved_utt.checked_mul(4)?)?
+            .checked_add(saved_utt.checked_mul(dim)?.checked_mul(4)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+
+        let mut offset = 32;
+        for &expected_idx in &expected_route_idx {
+            let idx = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+            if idx != expected_idx {
+                return None;
+            }
+            offset += 4;
+        }
+        let mut matrix = Vec::with_capacity(saved_utt * dim);
+        while offset < bytes.len() {
+            let val = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+            if !val.is_finite() {
+                return None;
+            }
+            matrix.push(val);
+            offset += 4;
+        }
+        tracing::info!(
+            routes = routes.len(),
+            utterances = saved_utt,
+            dim,
+            "loaded persistent semantic route index"
+        );
+        Some(Self::assemble(
+            embedder,
+            routes.to_vec(),
+            matrix,
+            expected_route_idx,
+            dim,
+            config.clone(),
+        ))
+    }
+
+    pub fn from_index_or_build(
+        embedder: Arc<dyn TextEmbedder>,
+        routes: Vec<RouteDefinition>,
+        config: RouterConfig,
+        index_path: Option<&Path>,
+        model_tag: &str,
+    ) -> Result<(Self, bool), RouterError> {
+        if let Some(path) = index_path
+            && let Some(cached) =
+                Self::try_load_index(embedder.clone(), &routes, &config, path, model_tag)
+        {
+            return Ok((cached, true));
+        }
+        let router = Self::new(embedder, routes, config)?;
+        if let Some(path) = index_path {
+            router.save_index(path, model_tag)?;
+        }
+        Ok((router, false))
     }
 
     pub fn with_matrix_scorer(mut self, scorer: Arc<dyn MatrixScorer>) -> Self {
@@ -955,5 +1133,87 @@ mod tests {
                 "search_query: invoice".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn route_index_saves_reloads_without_embedding_and_invalidates_on_change() {
+        struct CountingKeyword {
+            calls: AtomicUsize,
+        }
+
+        impl TextEmbedder for CountingKeyword {
+            fn dim(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if text.contains("invoice") {
+                    Ok(vec![1.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 1.0])
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("embedroute_idx_test_{}", std::process::id()));
+        let idx_path = dir.join("routes.idx");
+        let _ = std::fs::remove_file(&idx_path);
+
+        let routes = vec![RouteDefinition {
+            name: "billing".to_string(),
+            utterances: vec!["invoice".to_string()],
+            threshold: 0.9,
+        }];
+        let first_embedder = Arc::new(CountingKeyword {
+            calls: AtomicUsize::new(0),
+        });
+        let (r1, hit1) = SemanticRouter::from_index_or_build(
+            first_embedder.clone(),
+            routes.clone(),
+            RouterConfig::default(),
+            Some(&idx_path),
+            "bge-small",
+        )
+        .unwrap();
+        assert!(!hit1);
+        assert_eq!(first_embedder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.num_utterances(), 1);
+
+        let warm_embedder = Arc::new(CountingKeyword {
+            calls: AtomicUsize::new(0),
+        });
+        let (r2, hit2) = SemanticRouter::from_index_or_build(
+            warm_embedder.clone(),
+            routes.clone(),
+            RouterConfig::default(),
+            Some(&idx_path),
+            "bge-small",
+        )
+        .unwrap();
+        assert!(hit2);
+        assert_eq!(warm_embedder.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(r2.utterance_matrix(), r1.utterance_matrix());
+
+        let stale_embedder = Arc::new(CountingKeyword {
+            calls: AtomicUsize::new(0),
+        });
+        let (r3, hit3) = SemanticRouter::from_index_or_build(
+            stale_embedder.clone(),
+            vec![RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["invoice".to_string(), "receipt".to_string()],
+                threshold: 0.9,
+            }],
+            RouterConfig::default(),
+            Some(&idx_path),
+            "bge-small",
+        )
+        .unwrap();
+        assert!(!hit3);
+        assert_eq!(stale_embedder.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r3.num_utterances(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
