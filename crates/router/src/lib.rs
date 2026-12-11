@@ -25,6 +25,10 @@ pub enum RouterError {
 pub trait TextEmbedder: Send + Sync {
     fn dim(&self) -> usize;
     fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError>;
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+        texts.iter().map(|text| self.embed(text)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +126,7 @@ impl SemanticRouter {
             });
         }
 
-        let mut utterance_matrix = Vec::new();
+        let mut utterance_texts: Vec<&str> = Vec::new();
         let mut utterance_route_idx = Vec::new();
 
         for (route_idx, route) in routes.iter().enumerate() {
@@ -138,17 +142,30 @@ impl SemanticRouter {
                 });
             }
             for utterance in &route.utterances {
-                let raw = embedder.embed(utterance)?;
-                if raw.len() != dim {
-                    return Err(RouterError::EmbeddingDimMismatch {
-                        expected: dim,
-                        actual: raw.len(),
-                    });
-                }
-                let norm = l2_normalize_cpu(&raw);
-                utterance_matrix.extend_from_slice(&norm);
+                utterance_texts.push(utterance.as_str());
                 utterance_route_idx.push(route_idx);
             }
+        }
+
+        let embedded = embedder.embed_batch(&utterance_texts)?;
+        if embedded.len() != utterance_texts.len() {
+            return Err(RouterError::EmbedFailed(format!(
+                "batch embed returned {} vectors for {} utterances",
+                embedded.len(),
+                utterance_texts.len()
+            )));
+        }
+
+        let mut utterance_matrix = Vec::with_capacity(embedded.len() * dim);
+        for raw in embedded {
+            if raw.len() != dim {
+                return Err(RouterError::EmbeddingDimMismatch {
+                    expected: dim,
+                    actual: raw.len(),
+                });
+            }
+            let norm = l2_normalize_cpu(&raw);
+            utterance_matrix.extend_from_slice(&norm);
         }
 
         tracing::info!(
@@ -343,5 +360,45 @@ mod tests {
         assert!(router.route("invoice one").unwrap().cache_hit);
         assert!(!router.route("invoice two").unwrap().cache_hit);
         assert!(!router.route("invoice one").unwrap().cache_hit);
+    }
+
+    #[test]
+    fn route_initialization_uses_embed_batch() {
+        struct BatchCountingEmbedder {
+            batches: AtomicUsize,
+        }
+
+        impl TextEmbedder for BatchCountingEmbedder {
+            fn dim(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                Ok(vec![if text.contains("a") { 1.0 } else { 0.0 }, 1.0])
+            }
+
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+                self.batches.fetch_add(1, Ordering::SeqCst);
+                texts.iter().map(|t| self.embed(t)).collect()
+            }
+        }
+
+        let embedder = Arc::new(BatchCountingEmbedder {
+            batches: AtomicUsize::new(0),
+        });
+        let routes = vec![
+            RouteDefinition {
+                name: "alpha".to_string(),
+                utterances: vec!["alpha one".to_string(), "alpha two".to_string()],
+                threshold: 0.5,
+            },
+            RouteDefinition {
+                name: "beta".to_string(),
+                utterances: vec!["beta one".to_string()],
+                threshold: 0.5,
+            },
+        ];
+        let _ = SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap();
+        assert_eq!(embedder.batches.load(Ordering::SeqCst), 1);
     }
 }

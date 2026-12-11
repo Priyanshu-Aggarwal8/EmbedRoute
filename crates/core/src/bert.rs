@@ -286,6 +286,21 @@ impl BertWeights {
         let pooled = pool_cpu(&hidden, attention_mask, self.config.pooling)?;
         Ok(l2_normalize_cpu(&pooled))
     }
+
+    pub fn forward_batch_cpu(
+        &self,
+        batch: &[(&[u32], &[u32])],
+    ) -> Result<Vec<Vec<f32>>, CoreError> {
+        if batch.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "batch must contain at least one item".to_string(),
+            ));
+        }
+        batch
+            .iter()
+            .map(|(ids, mask)| self.forward_cpu(ids, mask))
+            .collect()
+    }
 }
 
 pub fn pool_cpu(

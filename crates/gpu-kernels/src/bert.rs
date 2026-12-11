@@ -54,6 +54,95 @@ pub(crate) struct PoolParams {
     pub _pad: u32,
 }
 
+const MAX_CHUNK_TOKENS: usize = 8192;
+pub(crate) const MAX_WG_1D: u32 = 65_535;
+
+pub(crate) struct PaddedBatch {
+    pub padded_ids: Vec<u32>,
+    pub padded_mask: Vec<u32>,
+    pub batch_size: usize,
+    pub max_seq: usize,
+}
+
+pub(crate) fn pack_padded_batch(
+    batch: &[(&[u32], &[u32])],
+    max_seq_limit: usize,
+    vocab_size: usize,
+) -> Result<PaddedBatch, GpuError> {
+    if batch.is_empty() {
+        return Err(
+            CoreError::InvalidConfig("batch must contain at least one item".to_string()).into(),
+        );
+    }
+    let mut max_seq = 0_usize;
+    for &(ids, mask) in batch {
+        if ids.is_empty() || mask.len() != ids.len() {
+            return Err(CoreError::LengthMismatch {
+                left: ids.len(),
+                right: mask.len(),
+            }
+            .into());
+        }
+        if ids.len() > max_seq_limit {
+            return Err(CoreError::InvalidConfig(format!(
+                "seq_len {} exceeds max sequence length {max_seq_limit}",
+                ids.len()
+            ))
+            .into());
+        }
+        for &tok in ids {
+            if (tok as usize) >= vocab_size {
+                return Err(CoreError::InvalidConfig(format!(
+                    "token id {tok} exceeds vocab_size {vocab_size}"
+                ))
+                .into());
+            }
+        }
+        max_seq = max_seq.max(ids.len());
+    }
+    let batch_size = batch.len();
+    let total = batch_size * max_seq;
+    let mut padded_ids = vec![0_u32; total];
+    let mut padded_mask = vec![0_u32; total];
+    for (b, &(ids, mask)) in batch.iter().enumerate() {
+        let base = b * max_seq;
+        padded_ids[base..base + ids.len()].copy_from_slice(ids);
+        padded_mask[base..base + mask.len()].copy_from_slice(mask);
+    }
+    Ok(PaddedBatch {
+        padded_ids,
+        padded_mask,
+        batch_size,
+        max_seq,
+    })
+}
+
+pub(crate) fn run_chunked_batch<F>(
+    batch: &[(&[u32], &[u32])],
+    mut run_chunk: F,
+) -> Result<Vec<Vec<f32>>, GpuError>
+where
+    F: FnMut(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, GpuError>,
+{
+    if batch.is_empty() {
+        return Err(
+            CoreError::InvalidConfig("batch must contain at least one item".to_string()).into(),
+        );
+    }
+    let max_seq = batch
+        .iter()
+        .map(|(ids, _)| ids.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let items_per_chunk = (MAX_CHUNK_TOKENS / max_seq).max(1);
+    let mut out = Vec::with_capacity(batch.len());
+    for chunk in batch.chunks(items_per_chunk) {
+        out.extend(run_chunk(chunk)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn upload_linear_weight(
     ctx: &GpuContext,
     label: &str,
@@ -157,7 +246,8 @@ struct LayerBindGroups {
 }
 
 struct ScratchCache {
-    capacity_seq: usize,
+    capacity_tokens: usize,
+    capacity_batch: usize,
     ids_buf: wgpu::Buffer,
     mask_buf: wgpu::Buffer,
     pooled_buf: wgpu::Buffer,
@@ -178,13 +268,18 @@ struct ScratchCache {
 }
 
 impl ScratchCache {
-    fn new(ctx: &GpuContext, model: &GpuBertModel, capacity_seq: usize) -> Self {
+    fn new(
+        ctx: &GpuContext,
+        model: &GpuBertModel,
+        capacity_tokens: usize,
+        capacity_batch: usize,
+    ) -> Self {
         let hidden = model.config.hidden_size;
         let inter = model.config.intermediate_size;
-        let u32_bytes = (capacity_seq * std::mem::size_of::<u32>()) as u64;
-        let hidden_bytes = (capacity_seq * hidden * std::mem::size_of::<f32>()) as u64;
-        let inter_bytes = (capacity_seq * inter * std::mem::size_of::<f32>()) as u64;
-        let pooled_bytes = (hidden * std::mem::size_of::<f32>()) as u64;
+        let u32_bytes = (capacity_tokens * std::mem::size_of::<u32>()) as u64;
+        let hidden_bytes = (capacity_tokens * hidden * std::mem::size_of::<f32>()) as u64;
+        let inter_bytes = (capacity_tokens * inter * std::mem::size_of::<f32>()) as u64;
+        let pooled_bytes = (capacity_batch * hidden * std::mem::size_of::<f32>()) as u64;
 
         let ids_buf = buffer::storage_dst_buffer(ctx, "input-ids", u32_bytes);
         let mask_buf = buffer::storage_dst_buffer(ctx, "attn-mask", u32_bytes);
@@ -358,7 +453,8 @@ impl ScratchCache {
         );
 
         Self {
-            capacity_seq,
+            capacity_tokens,
+            capacity_batch,
             ids_buf,
             mask_buf,
             pooled_buf,
@@ -505,32 +601,38 @@ impl GpuBertModel {
         input_ids: &[u32],
         attention_mask: &[u32],
     ) -> Result<Vec<f32>, GpuError> {
-        let seq_usize = input_ids.len();
-        if seq_usize == 0 || attention_mask.len() != seq_usize {
-            return Err(CoreError::LengthMismatch {
-                left: seq_usize,
-                right: attention_mask.len(),
-            }
-            .into());
-        }
-        if seq_usize > self.config.max_position_embeddings {
-            return Err(CoreError::InvalidConfig(format!(
-                "seq_len {seq_usize} exceeds max_position_embeddings {}",
-                self.config.max_position_embeddings
-            ))
-            .into());
-        }
-        for &tok in input_ids {
-            if (tok as usize) >= self.config.vocab_size {
-                return Err(CoreError::InvalidConfig(format!(
-                    "token id {tok} exceeds vocab_size {}",
-                    self.config.vocab_size
-                ))
-                .into());
-            }
-        }
+        self.forward_batch(ctx, &[(input_ids, attention_mask)])?
+            .into_iter()
+            .next()
+            .ok_or(GpuError::ScratchPoisoned)
+    }
 
-        let seq_len = u32::try_from(seq_usize).map_err(|_| GpuError::LengthOverflow(seq_usize))?;
+    pub fn forward_batch(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        run_chunked_batch(batch, |chunk| self.forward_batch_chunk(ctx, chunk))
+    }
+
+    fn forward_batch_chunk(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        let padded = pack_padded_batch(
+            batch,
+            self.config.max_position_embeddings,
+            self.config.vocab_size,
+        )?;
+        let total_tokens_usize = padded.batch_size * padded.max_seq;
+
+        let batch_len = u32::try_from(padded.batch_size)
+            .map_err(|_| GpuError::LengthOverflow(padded.batch_size))?;
+        let seq_len =
+            u32::try_from(padded.max_seq).map_err(|_| GpuError::LengthOverflow(padded.max_seq))?;
+        let total_tokens = u32::try_from(total_tokens_usize)
+            .map_err(|_| GpuError::LengthOverflow(total_tokens_usize))?;
         let hidden = u32::try_from(self.config.hidden_size)
             .map_err(|_| GpuError::LengthOverflow(self.config.hidden_size))?;
         let inter = u32::try_from(self.config.intermediate_size)
@@ -538,24 +640,33 @@ impl GpuBertModel {
         let heads = u32::try_from(self.config.num_attention_heads)
             .map_err(|_| GpuError::LengthOverflow(self.config.num_attention_heads))?;
         let head_dim = hidden / heads;
-        let pooled_bytes = (self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
+        let pooled_bytes =
+            (padded.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
 
         let mut guard = self.scratch.lock().map_err(|_| GpuError::ScratchPoisoned)?;
-        let needs_alloc = guard
-            .as_ref()
-            .is_none_or(|cache| cache.capacity_seq < seq_usize);
+        let needs_alloc = guard.as_ref().is_none_or(|cache| {
+            cache.capacity_tokens < total_tokens_usize || cache.capacity_batch < padded.batch_size
+        });
         if needs_alloc {
-            let cap = seq_usize
-                .next_power_of_two()
-                .min(self.config.max_position_embeddings);
-            *guard = Some(ScratchCache::new(ctx, self, cap));
+            let cap_tokens = guard
+                .as_ref()
+                .map_or(0, |c| c.capacity_tokens)
+                .max(total_tokens_usize.next_power_of_two());
+            let cap_batch = guard
+                .as_ref()
+                .map_or(0, |c| c.capacity_batch)
+                .max(padded.batch_size.next_power_of_two());
+            *guard = Some(ScratchCache::new(ctx, self, cap_tokens, cap_batch));
         }
         let cache = guard.as_ref().expect("scratch initialized");
 
         ctx.queue
-            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(input_ids));
-        ctx.queue
-            .write_buffer(&cache.mask_buf, 0, bytemuck::cast_slice(attention_mask));
+            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(&padded.padded_ids));
+        ctx.queue.write_buffer(
+            &cache.mask_buf,
+            0,
+            bytemuck::cast_slice(&padded.padded_mask),
+        );
         ctx.queue.write_buffer(
             &cache.emb_params,
             0,
@@ -570,7 +681,7 @@ impl GpuBertModel {
             &cache.ln_params,
             0,
             bytemuck::bytes_of(&LayerNormParams {
-                rows: seq_len,
+                rows: total_tokens,
                 cols: hidden,
                 eps: self.config.layer_norm_eps,
                 _pad: 0,
@@ -580,7 +691,7 @@ impl GpuBertModel {
             &cache.mm_hh_params,
             0,
             bytemuck::bytes_of(&MatmulParams {
-                m: seq_len,
+                m: total_tokens,
                 n: hidden,
                 k: hidden,
                 n_pairs: hidden.div_ceil(2),
@@ -590,7 +701,7 @@ impl GpuBertModel {
             &cache.mm_hi_params,
             0,
             bytemuck::bytes_of(&MatmulParams {
-                m: seq_len,
+                m: total_tokens,
                 n: inter,
                 k: hidden,
                 n_pairs: inter.div_ceil(2),
@@ -600,7 +711,7 @@ impl GpuBertModel {
             &cache.mm_ih_params,
             0,
             bytemuck::bytes_of(&MatmulParams {
-                m: seq_len,
+                m: total_tokens,
                 n: hidden,
                 k: inter,
                 n_pairs: hidden.div_ceil(2),
@@ -620,7 +731,7 @@ impl GpuBertModel {
             &cache.vec_h_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
-                a: seq_len * hidden,
+                a: total_tokens * hidden,
                 b: 0,
                 _pad0: 0,
                 _pad1: 0,
@@ -630,7 +741,7 @@ impl GpuBertModel {
             &cache.gelu_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
-                a: seq_len * inter,
+                a: total_tokens * inter,
                 b: 0,
                 _pad0: 0,
                 _pad1: 0,
@@ -650,26 +761,42 @@ impl GpuBertModel {
             }),
         );
 
-        let wg_h = [(seq_len * hidden).div_ceil(WG_64), 1, 1];
-        let wg_i = [(seq_len * inter).div_ceil(WG_64), 1, 1];
-        let wg_mm_hh = [hidden.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
-        let wg_mm_hi = [inter.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
-        let wg_mm_ih = [hidden.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
+        let wg_emb = [(seq_len * hidden).div_ceil(WG_64), batch_len, 1];
+        let wg_h = [(total_tokens * hidden).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
+        let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
+        let wg_mm_hh = [
+            hidden.div_ceil(TILE_SIZE),
+            total_tokens.div_ceil(TILE_SIZE),
+            1,
+        ];
+        let wg_mm_hi = [
+            inter.div_ceil(TILE_SIZE),
+            total_tokens.div_ceil(TILE_SIZE),
+            1,
+        ];
+        let wg_mm_ih = [
+            hidden.div_ceil(TILE_SIZE),
+            total_tokens.div_ceil(TILE_SIZE),
+            1,
+        ];
 
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("bert-forward"),
+                label: Some("bert-forward-batch"),
             });
 
-        self.kernels
-            .embed_lookup
-            .encode_bound(&mut encoder, "embed-lookup", &cache.embed_bg, wg_h);
+        self.kernels.embed_lookup.encode_bound(
+            &mut encoder,
+            "embed-lookup",
+            &cache.embed_bg,
+            wg_emb,
+        );
         self.kernels.layer_norm.encode_bound(
             &mut encoder,
             "emb-ln",
             &cache.emb_ln_bg,
-            [seq_len, 1, 1],
+            [total_tokens, 1, 1],
         );
 
         for bgs in &cache.layer_bgs {
@@ -686,7 +813,7 @@ impl GpuBertModel {
                 &mut encoder,
                 "attn",
                 &bgs.attn,
-                [seq_len, heads, 1],
+                [seq_len, heads, batch_len],
             );
             self.kernels
                 .matmul_bias
@@ -698,7 +825,7 @@ impl GpuBertModel {
                 &mut encoder,
                 "attn-ln",
                 &bgs.attn_ln,
-                [seq_len, 1, 1],
+                [total_tokens, 1, 1],
             );
             self.kernels
                 .matmul_bias
@@ -716,17 +843,24 @@ impl GpuBertModel {
                 &mut encoder,
                 "ffn-ln",
                 &bgs.ffn_ln,
-                [seq_len, 1, 1],
+                [total_tokens, 1, 1],
             );
         }
 
-        self.kernels
-            .pool_l2
-            .encode_bound(&mut encoder, "pool-l2", &cache.pool_bg, [1, 1, 1]);
+        self.kernels.pool_l2.encode_bound(
+            &mut encoder,
+            "pool-l2",
+            &cache.pool_bg,
+            [batch_len, 1, 1],
+        );
 
         encoder.copy_buffer_to_buffer(&cache.pooled_buf, 0, &cache.staging_buf, 0, pooled_bytes);
         ctx.queue.submit(Some(encoder.finish()));
 
-        buffer::map_readback_f32(ctx, &cache.staging_buf)
+        let flat = buffer::map_readback_f32_range(ctx, &cache.staging_buf, pooled_bytes)?;
+        Ok(flat
+            .chunks(self.config.hidden_size)
+            .map(|c| c.to_vec())
+            .collect())
     }
 }

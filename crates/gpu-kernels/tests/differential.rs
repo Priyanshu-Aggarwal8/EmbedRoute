@@ -653,3 +653,102 @@ fn bert_f16_packed_reduces_weight_bytes_and_preserves_cosine_similarity() {
         "expected F16Packed cosine similarity > 0.999, got {cos_sim}"
     );
 }
+
+#[test]
+fn bert_batch_matches_cpu_golden_across_f32_and_f16() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let cfg = BertConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+    };
+    let bytes = synthetic_safetensors(&cfg);
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+    let batch = [
+        (&[2_u32, 9, 14][..], &[1_u32, 1, 1][..]),
+        (&[4_u32, 11, 21, 7, 3, 0][..], &[1_u32, 1, 1, 1, 1, 0][..]),
+        (&[1_u32, 8, 12, 5][..], &[1_u32, 1, 1, 1][..]),
+    ];
+    let expected = weights.forward_batch_cpu(&batch).unwrap();
+
+    let f32_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32).unwrap();
+    let f32_actual = f32_model.forward_batch(&ctx, &batch).unwrap();
+    assert_eq!(f32_actual.len(), expected.len());
+    for (idx, (exp, act)) in expected.iter().zip(f32_actual.iter()).enumerate() {
+        let diff = max_abs_diff(exp, act).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "bert F32 batch item {idx}: max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+
+    let f16_model =
+        GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
+            .unwrap();
+    let f16_actual = f16_model.forward_batch(&ctx, &batch).unwrap();
+    for (idx, (exp, act)) in expected.iter().zip(f16_actual.iter()).enumerate() {
+        let cos_sim: f32 = exp.iter().zip(act.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            cos_sim > 0.999,
+            "bert F16Packed batch item {idx}: expected cos_sim > 0.999, got {cos_sim}"
+        );
+    }
+}
+
+#[test]
+fn nomic_batch_matches_cpu_golden_across_f32_and_f16() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let cfg = NomicConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_seq_len: 32,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+    };
+    let bytes = synthetic_nomic_safetensors(&cfg);
+    let weights = NomicWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+    let batch = [
+        (&[2_u32, 9, 14][..], &[1_u32, 1, 1][..]),
+        (&[4_u32, 11, 21, 7, 3, 0][..], &[1_u32, 1, 1, 1, 1, 0][..]),
+        (&[1_u32, 8, 12, 5][..], &[1_u32, 1, 1, 1][..]),
+    ];
+    let expected = weights.forward_batch_cpu(&batch).unwrap();
+
+    let f32_model =
+        GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32).unwrap();
+    let f32_actual = f32_model.forward_batch(&ctx, &batch).unwrap();
+    assert_eq!(f32_actual.len(), expected.len());
+    for (idx, (exp, act)) in expected.iter().zip(f32_actual.iter()).enumerate() {
+        let diff = max_abs_diff(exp, act).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "nomic F32 batch item {idx}: max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+
+    let f16_model =
+        GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
+            .unwrap();
+    let f16_actual = f16_model.forward_batch(&ctx, &batch).unwrap();
+    for (idx, (exp, act)) in expected.iter().zip(f16_actual.iter()).enumerate() {
+        let cos_sim: f32 = exp.iter().zip(act.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            cos_sim > 0.999,
+            "nomic F16Packed batch item {idx}: expected cos_sim > 0.999, got {cos_sim}"
+        );
+    }
+}

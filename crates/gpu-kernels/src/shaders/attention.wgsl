@@ -27,7 +27,8 @@ fn main(
     let h = wid.y;
     let tid = lid.x;
     let head_offset = h * params.head_dim;
-    let q_base = qi * params.hidden_size + head_offset;
+    let token_base = wid.z * params.seq_len;
+    let q_base = (token_base + qi) * params.hidden_size + head_offset;
     let scale = inverseSqrt(f32(params.head_dim));
 
     for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
@@ -40,8 +41,8 @@ fn main(
     for (var tile_start: u32 = 0u; tile_start < params.seq_len; tile_start = tile_start + WG_SIZE) {
         let ki = tile_start + tid;
         var score: f32 = -1e30;
-        if (ki < params.seq_len && mask[ki] != 0u) {
-            let k_base = ki * params.hidden_size + head_offset;
+        if (ki < params.seq_len && mask[token_base + ki] != 0u) {
+            let k_base = (token_base + ki) * params.hidden_size + head_offset;
             var dot: f32 = 0.0;
             for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
                 dot = dot + q[q_base + d] * k[k_base + d];
@@ -63,7 +64,7 @@ fn main(
         workgroupBarrier();
 
         var p: f32 = 0.0;
-        if (ki < params.seq_len && mask[ki] != 0u) {
+        if (ki < params.seq_len && mask[token_base + ki] != 0u) {
             p = exp(score - m_new);
         }
         wg_scores[tid] = p;
@@ -85,7 +86,7 @@ fn main(
             for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
                 let w = wg_scores[j];
                 if (w > 0.0) {
-                    let v_idx = (tile_start + j) * params.hidden_size + head_offset + d;
+                    let v_idx = (token_base + tile_start + j) * params.hidden_size + head_offset + d;
                     acc = acc + w * v[v_idx];
                 }
             }

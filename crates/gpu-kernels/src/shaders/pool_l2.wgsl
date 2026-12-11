@@ -15,12 +15,18 @@ struct Params {
 var<workgroup> wg_buf: array<f32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let tid = lid.x;
+    let hidden_base = wid.x * params.seq_len * params.hidden_size;
+    let mask_base = wid.x * params.seq_len;
+    let out_base = wid.x * params.hidden_size;
 
     var active_count: u32 = 0u;
     for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {
-        if (mask[t] != 0u) {
+        if (mask[mask_base + t] != 0u) {
             active_count = active_count + 1u;
         }
     }
@@ -30,17 +36,17 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     for (var d: u32 = tid; d < params.hidden_size; d = d + WG_SIZE) {
         var val: f32 = 0.0;
         if (params.pooling_mode == 0u) {
-            val = hidden[d];
+            val = hidden[hidden_base + d];
         } else {
             var sum: f32 = 0.0;
             for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {
-                if (mask[t] != 0u) {
-                    sum = sum + hidden[t * params.hidden_size + d];
+                if (mask[mask_base + t] != 0u) {
+                    sum = sum + hidden[hidden_base + t * params.hidden_size + d];
                 }
             }
             val = sum * inv_count;
         }
-        out[d] = val;
+        out[out_base + d] = val;
         local_sq = local_sq + val * val;
     }
 
@@ -58,6 +64,6 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     workgroupBarrier();
 
     for (var d: u32 = tid; d < params.hidden_size; d = d + WG_SIZE) {
-        out[d] = out[d] * inv_norm;
+        out[out_base + d] = out[out_base + d] * inv_norm;
     }
 }

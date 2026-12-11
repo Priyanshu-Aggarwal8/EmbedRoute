@@ -11,10 +11,12 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
 @compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= params.len) {
-        return;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let stride = num_wg.x * 64u;
+    for (var idx: u32 = gid.x; idx < params.len; idx = idx + stride) {
+        out[idx] = a[idx] + b[idx];
     }
-    out[idx] = a[idx] + b[idx];
 }

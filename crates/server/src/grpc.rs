@@ -178,15 +178,10 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
                 .model
                 .unwrap_or_else(|| embedder.model_name().to_string());
             let embeddings = tokio::task::spawn_blocking(move || {
-                payload
-                    .input
-                    .iter()
-                    .map(|text| {
-                        embedder
-                            .embed(text)
-                            .map_err(|e| Status::internal(e.to_string()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
+                embedder
+                    .embed_batch(&refs)
+                    .map_err(|e| Status::internal(e.to_string()))
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))??;

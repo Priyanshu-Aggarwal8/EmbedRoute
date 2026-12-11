@@ -84,16 +84,34 @@ impl TextEmbedder for BertEmbedder {
     }
 
     fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
-        let batch = self.tokenizer.encode(text, self.max_seq_len);
+        self.embed_batch(&[text])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| RouterError::EmbedFailed("empty embedding batch output".to_string()))
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tokenized: Vec<_> = texts
+            .iter()
+            .map(|text| self.tokenizer.encode(text, self.max_seq_len))
+            .collect();
+        let slices: Vec<(&[u32], &[u32])> = tokenized
+            .iter()
+            .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
+            .collect();
+
         match &self.engine {
             ComputeEngine::Gpu(inner) => {
                 let (ctx, model) = &**inner;
                 model
-                    .forward(ctx, &batch.input_ids, &batch.attention_mask)
+                    .forward_batch(ctx, &slices)
                     .map_err(|e| RouterError::EmbedFailed(e.to_string()))
             }
             ComputeEngine::Cpu(weights) => weights
-                .forward_cpu(&batch.input_ids, &batch.attention_mask)
+                .forward_batch_cpu(&slices)
                 .map_err(|e| RouterError::EmbedFailed(e.to_string())),
         }
     }

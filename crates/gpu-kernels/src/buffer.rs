@@ -59,8 +59,12 @@ pub fn staging_read_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu
     })
 }
 
-pub fn map_readback_f32(ctx: &GpuContext, staging: &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
-    let slice = staging.slice(..);
+pub fn map_readback_f32_range(
+    ctx: &GpuContext,
+    staging: &wgpu::Buffer,
+    byte_len: u64,
+) -> Result<Vec<f32>, GpuError> {
+    let slice = staging.slice(..byte_len);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
@@ -78,6 +82,10 @@ pub fn map_readback_f32(ctx: &GpuContext, staging: &wgpu::Buffer) -> Result<Vec<
     drop(mapped);
     staging.unmap();
     Ok(result)
+}
+
+pub fn map_readback_f32(ctx: &GpuContext, staging: &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
+    map_readback_f32_range(ctx, staging, staging.size())
 }
 
 pub fn readback_f32(

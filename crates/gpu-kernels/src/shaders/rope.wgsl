@@ -23,7 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_head = params.head_dim / 2u;
     let h = local_pair / half_head;
     let d = local_pair % half_head;
-    let base = pos * params.hidden_size + h * params.head_dim;
+    let base = (gid.y * params.seq_len + pos) * params.hidden_size + h * params.head_dim;
 
     let exponent = f32(2u * d) / f32(params.head_dim);
     let theta = f32(pos) * pow(params.base_theta, -exponent);

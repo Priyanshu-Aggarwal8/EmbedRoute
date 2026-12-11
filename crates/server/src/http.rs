@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use embedroute_router::{RouteDecision, SemanticRouter};
+use embedroute_router::{RouteDecision, SemanticRouter, TextEmbedder};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::BertEmbedder;
@@ -116,22 +116,25 @@ async fn embeddings(
     let embedder = state.embedder.clone();
 
     let (data, total_tokens) = tokio::task::spawn_blocking(move || {
-        let mut items = Vec::with_capacity(inputs.len());
-        let mut tokens = 0_usize;
-        for (index, text) in inputs.iter().enumerate() {
-            tokens += embedder.count_tokens(text);
-            let vec = embedder.embed_text(text).map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody { error: err }),
-                )
-            })?;
-            items.push(EmbeddingItem {
+        let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
+        let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        let vectors = embedder.embed_batch(&refs).map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: err.to_string(),
+                }),
+            )
+        })?;
+        let items = vectors
+            .into_iter()
+            .enumerate()
+            .map(|(index, embedding)| EmbeddingItem {
                 object: "embedding".to_string(),
                 index,
-                embedding: vec,
-            });
-        }
+                embedding,
+            })
+            .collect::<Vec<_>>();
         Ok::<_, (StatusCode, Json<ErrorBody>)>((items, tokens))
     })
     .await
@@ -200,15 +203,4 @@ async fn route(
     );
 
     Ok(Json(decision))
-}
-
-trait EmbedTextHelper {
-    fn embed_text(&self, text: &str) -> Result<Vec<f32>, String>;
-}
-
-impl EmbedTextHelper for BertEmbedder {
-    fn embed_text(&self, text: &str) -> Result<Vec<f32>, String> {
-        use embedroute_router::TextEmbedder;
-        self.embed(text).map_err(|e| e.to_string())
-    }
 }
