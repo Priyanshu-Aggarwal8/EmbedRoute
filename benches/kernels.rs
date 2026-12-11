@@ -1,10 +1,30 @@
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, vec_add_cpu};
 use embedroute_gpu::{GpuBertModel, GpuContext, matmul_gpu};
+use embedroute_router::{RouteDefinition, RouterConfig, RouterError, SemanticRouter, TextEmbedder};
 use safetensors::tensor::{Dtype, TensorView, serialize};
+
+struct BenchEmbedder {
+    dim: usize,
+}
+
+impl TextEmbedder for BenchEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+        let mut out = vec![0.0_f32; self.dim];
+        for (i, b) in text.bytes().enumerate() {
+            out[i % self.dim] += f32::from(b);
+        }
+        Ok(out)
+    }
+}
 
 fn bench_safetensors(config: &BertConfig) -> Vec<u8> {
     let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -142,6 +162,42 @@ fn bench_kernels(c: &mut Criterion) {
             });
         });
     }
+
+    let routes: Vec<RouteDefinition> = (0..64)
+        .map(|i| RouteDefinition {
+            name: format!("route_{i}"),
+            utterances: vec![format!("sample utterance for route {i}")],
+            threshold: 0.5,
+        })
+        .collect();
+
+    let l1_router = SemanticRouter::new(
+        Arc::new(BenchEmbedder { dim: 384 }),
+        routes.clone(),
+        RouterConfig::default(),
+    )
+    .unwrap();
+    let _ = l1_router.route("sample utterance for route 0").unwrap();
+    c.bench_function("router_l1_exact_cache_hit", |bencher| {
+        bencher.iter(|| {
+            l1_router
+                .route(black_box("sample utterance for route 0"))
+                .unwrap()
+        });
+    });
+
+    let l2_router = SemanticRouter::new(
+        Arc::new(BenchEmbedder { dim: 384 }),
+        routes,
+        RouterConfig {
+            exact_cache_capacity: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    c.bench_function("router_l2_lookup_64routes", |bencher| {
+        bencher.iter(|| l2_router.route(black_box("route 42 query")).unwrap());
+    });
 }
 
 criterion_group!(benches, bench_kernels);

@@ -19,13 +19,21 @@ rust-version = "1.88"
 [workspace.dependencies]
 embedroute-core = { path = "crates/core" }
 embedroute-gpu = { path = "crates/gpu-kernels" }
+embedroute-router = { path = "crates/router" }
 wgpu = "31.0.1"
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1.0.3"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 safetensors = "0.8.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+axum = "0.8.9"
+tonic = "0.14.10"
+bytes = "1"
+http = "1"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 criterion = "0.8.2"

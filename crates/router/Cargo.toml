@@ -9,5 +9,7 @@ rust-version.workspace = true
 description = "Semantic routing engine with L1 exact cache and L2 cosine similarity lookup."
 
 [dependencies]
+embedroute-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+tracing.workspace = true

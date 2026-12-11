@@ -4,9 +4,9 @@
 
 **Blocked by:** 04: Safetensors loader, scaled attention, and BERT encoder forward pass
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] L1 exact cache returns cached `RouteDecision` without invoking GPU inference
-- [ ] L2 semantic route lookup selects highest-scoring route above threshold or returns fallback route
-- [ ] `axum` `/v1/embeddings` and `/v1/route` + `tonic` gRPC endpoints pass integration tests
-- [ ] `criterion` benchmarks report CPU golden vs. `wgpu` throughput and latency numbers
+- [x] L1 exact cache returns cached `RouteDecision` without invoking GPU inference
+- [x] L2 semantic route lookup selects highest-scoring route above threshold or returns fallback route
+- [x] `axum` `/v1/embeddings` and `/v1/route` + `tonic` gRPC endpoints pass integration tests
+- [x] `criterion` benchmarks report CPU golden vs. `wgpu` throughput and latency numbers

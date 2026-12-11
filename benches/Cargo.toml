@@ -10,6 +10,7 @@ publish = false
 [dev-dependencies]
 embedroute-core.workspace = true
 embedroute-gpu.workspace = true
+embedroute-router.workspace = true
 criterion.workspace = true
 safetensors.workspace = true
 
