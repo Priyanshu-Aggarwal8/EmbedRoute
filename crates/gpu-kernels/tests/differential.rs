@@ -2,11 +2,12 @@ use std::collections::HashMap;
 
 use embedroute_core::{
     BertConfig, BertWeights, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_bias_cpu,
-    matmul_cpu, max_abs_diff, multi_head_attention_cpu, softmax_cpu, vec_add_cpu,
+    matmul_bias_f16_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,
+    pack_f16_matrix_row_major, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_gpu, matmul_gpu,
-    softmax_gpu, vec_add_gpu,
+    GpuBertModel, GpuContext, attention_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu,
+    matmul_bias_gpu, matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -377,5 +378,86 @@ fn bert_forward_matches_cpu_golden_from_safetensors() {
                 ids.len()
             );
         }
+    }
+}
+
+#[test]
+fn matmul_bias_f16_packed_matches_cpu_golden() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for (m, k, n) in [(1_usize, 1_usize, 1_usize), (16, 16, 16), (65, 129, 33)] {
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+
+        let a = Tensor::from_slice(&a_data, vec![m, k]).unwrap();
+        let b = Tensor::from_slice(&b_data, vec![k, n]).unwrap();
+        let bias = Tensor::from_slice(&bias_data, vec![n]).unwrap();
+        let (b_packed, _) = pack_f16_matrix_row_major(&b).unwrap();
+
+        let expected = matmul_bias_f16_cpu(&a, &b_packed, k, n, &bias).unwrap();
+        let actual = matmul_bias_f16_gpu(&ctx, &a, &b_packed, k, n, &bias).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "matmul_bias_f16 ({m}, {k}, {n}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn rope_matches_cpu_golden_across_dims() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for (seq_len, hidden, head_dim, theta) in [
+        (4_usize, 16_usize, 8_usize, 10_000.0_f32),
+        (33, 384, 32, 160_000.0),
+    ] {
+        let data: Vec<f32> = (0..seq_len * hidden)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.125)
+            .collect();
+        let x = Tensor::from_slice(&data, vec![seq_len, hidden]).unwrap();
+
+        let expected = rope_cpu(&x, head_dim, theta).unwrap();
+        let actual = rope_gpu(&ctx, &x, head_dim, theta).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "rope ({seq_len}, {hidden}, {head_dim}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn swiglu_matches_cpu_golden_across_shapes() {
+    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+
+    for (rows, cols) in [(1_usize, 7_usize), (8, 513)] {
+        let g_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 41) as f32 - 20.0) * 0.5)
+            .collect();
+        let u_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.25)
+            .collect();
+        let gate = Tensor::from_slice(&g_data, vec![rows, cols]).unwrap();
+        let up = Tensor::from_slice(&u_data, vec![rows, cols]).unwrap();
+
+        let expected = swiglu_cpu(&gate, &up).unwrap();
+        let actual = swiglu_gpu(&ctx, &gate, &up).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "swiglu ({rows}, {cols}): max_abs_diff={diff} exceeded {TOLERANCE}"
+        );
     }
 }

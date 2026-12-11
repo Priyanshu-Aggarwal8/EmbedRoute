@@ -254,6 +254,166 @@ pub fn l2_normalize_cpu(vec: &[f32]) -> Vec<f32> {
     vec.iter().map(|x| x / norm).collect()
 }
 
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 31 {
+        return sign | 0x7c00;
+    }
+    if unbiased <= 0 {
+        if unbiased < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - unbiased);
+        return sign | ((m as u16) & 0x03ff);
+    }
+    let rounded_mant = mant + 0x0000_1000;
+    if (rounded_mant & 0x0080_0000) != 0 {
+        let next_exp = unbiased + 1;
+        if next_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((unbiased as u16) << 10) | ((rounded_mant >> 13) as u16)
+}
+
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127_i32 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03ff;
+        return f32::from_bits(sign | ((e as u32) << 23) | (m << 13));
+    }
+    if exp == 31 {
+        let f_mant = if mant != 0 {
+            (mant << 13) | 0x0040_0000
+        } else {
+            0
+        };
+        return f32::from_bits(sign | 0x7f80_0000 | f_mant);
+    }
+    let f_exp = exp + (127 - 15);
+    f32::from_bits(sign | (f_exp << 23) | (mant << 13))
+}
+
+pub fn pack_f16_matrix_row_major(b: &Tensor) -> Result<(Vec<u32>, usize), CoreError> {
+    let (k, n) = b.dims_2d()?;
+    let n_pairs = n.div_ceil(2);
+    let data = b.as_slice();
+    let mut packed = Vec::with_capacity(k * n_pairs);
+
+    for r in 0..k {
+        let row = &data[r * n..(r + 1) * n];
+        for pair in 0..n_pairs {
+            let lo = f32_to_f16_bits(row[pair * 2]) as u32;
+            let hi = if pair * 2 + 1 < n {
+                f32_to_f16_bits(row[pair * 2 + 1]) as u32
+            } else {
+                0
+            };
+            packed.push(lo | (hi << 16));
+        }
+    }
+    Ok((packed, n_pairs))
+}
+
+pub fn matmul_bias_f16_cpu(
+    a: &Tensor,
+    b_packed: &[u32],
+    k: usize,
+    n: usize,
+    bias: &Tensor,
+) -> Result<Tensor, CoreError> {
+    let n_pairs = n.div_ceil(2);
+    let expected = k * n_pairs;
+    if b_packed.len() != expected {
+        return Err(CoreError::ParamLengthMismatch {
+            expected,
+            actual: b_packed.len(),
+        });
+    }
+    let mut b_f32 = Vec::with_capacity(k * n);
+    for r in 0..k {
+        let row = &b_packed[r * n_pairs..(r + 1) * n_pairs];
+        for (pair_idx, &word) in row.iter().enumerate() {
+            b_f32.push(f16_bits_to_f32((word & 0xffff) as u16));
+            if pair_idx * 2 + 1 < n {
+                b_f32.push(f16_bits_to_f32((word >> 16) as u16));
+            }
+        }
+    }
+    let b_tensor = Tensor::new(b_f32, TensorShape::new(vec![k, n])?)?;
+    matmul_bias_cpu(a, &b_tensor, bias)
+}
+
+pub fn rope_cpu(x: &Tensor, head_dim: usize, base_theta: f32) -> Result<Tensor, CoreError> {
+    let (seq_len, hidden) = x.dims_2d()?;
+    if head_dim == 0 || !head_dim.is_multiple_of(2) || !hidden.is_multiple_of(head_dim) {
+        return Err(CoreError::InvalidConfig(format!(
+            "hidden {hidden} and even head_dim {head_dim} incompatible for RoPE"
+        )));
+    }
+    let num_heads = hidden / head_dim;
+    let half = head_dim / 2;
+    let src = x.as_slice();
+    let mut out = vec![0.0_f32; seq_len * hidden];
+
+    for pos in 0..seq_len {
+        for h in 0..num_heads {
+            let base = pos * hidden + h * head_dim;
+            for d in 0..half {
+                let exponent = (2 * d) as f32 / (head_dim as f32);
+                let theta = (pos as f32) * base_theta.powf(-exponent);
+                let (sin_t, cos_t) = theta.sin_cos();
+                let x0 = src[base + d];
+                let x1 = src[base + d + half];
+                out[base + d] = x0 * cos_t - x1 * sin_t;
+                out[base + d + half] = x1 * cos_t + x0 * sin_t;
+            }
+        }
+    }
+    Tensor::new(out, x.shape().clone())
+}
+
+pub fn swiglu_cpu(gate: &Tensor, up: &Tensor) -> Result<Tensor, CoreError> {
+    if gate.shape() != up.shape() {
+        return Err(CoreError::LengthMismatch {
+            left: gate.as_slice().len(),
+            right: up.as_slice().len(),
+        });
+    }
+    let out: Vec<f32> = gate
+        .as_slice()
+        .iter()
+        .zip(up.as_slice().iter())
+        .map(|(&g, &u)| {
+            let clamped = g.clamp(-20.0, 20.0);
+            let silu = g / (1.0 + (-clamped).exp());
+            silu * u
+        })
+        .collect();
+    Tensor::new(out, gate.shape().clone())
+}
+
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
     if a.len() != b.len() {
         return Err(CoreError::LengthMismatch {
@@ -346,5 +506,29 @@ mod tests {
     fn max_abs_diff_detects_delta() {
         let delta = max_abs_diff(&[1.0, 2.0], &[1.0, 2.25]).unwrap();
         assert!((delta - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f16_roundtrip_and_rope_preserve_norm() {
+        for v in [-3.5_f32, -0.0, 0.0, 0.125, 1.0, 42.5] {
+            let bits = f32_to_f16_bits(v);
+            assert!((f16_bits_to_f32(bits) - v).abs() <= 1e-2);
+        }
+        let x =
+            Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0, 0.5, -1.5, 2.5, 0.25], vec![2, 4]).unwrap();
+        let rotated = rope_cpu(&x, 4, 10_000.0).unwrap();
+        let norm_in: f32 = x.as_slice().iter().map(|v| v * v).sum();
+        let norm_out: f32 = rotated.as_slice().iter().map(|v| v * v).sum();
+        assert!((norm_in - norm_out).abs() < 1e-5);
+    }
+
+    #[test]
+    fn swiglu_cpu_handles_gate_and_up() {
+        let g = Tensor::from_slice(&[0.0, 2.0, -40.0], vec![1, 3]).unwrap();
+        let u = Tensor::from_slice(&[5.0, 3.0, 2.0], vec![1, 3]).unwrap();
+        let y = swiglu_cpu(&g, &u).unwrap();
+        assert!(y.as_slice()[0].abs() < 1e-6);
+        assert!((y.as_slice()[1] - (2.0 / (1.0 + (-2.0_f32).exp())) * 3.0).abs() < 1e-5);
+        assert!(y.as_slice()[2].is_finite());
     }
 }
