@@ -1,0 +1,17 @@
+name: Feature request
+description: Propose a new encoder architecture, WGSL kernel optimization, or routing capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the target model, workload, hardware backend, or API contract needed.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Optional notes on crates affected (`core`, `gpu-kernels`, `router`, `server`), shaders, or CPU golden verification.

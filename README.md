@@ -1,125 +1,249 @@
+<div align="center">
+
 # EmbedRoute
 
-Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`wgpu` over Vulkan, Metal, and DX12).
+**Hardware-Agnostic GPU Embedding Inference & Semantic Routing Server in Pure Rust + WGSL**
 
-## Goals
+Run **BERT**, **RoBERTa / XLM-RoBERTa**, and **Nomic** encoders across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
-- Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`, `roberta` / `xlm-roberta`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
-- Keep every tensor operation explicit and readable: flat row-major `f32` storage (plus optional packed `f16` linear weights), CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
-- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/routes/reload`, `/v1/models`, `/metrics`, `/healthz`, `/readyz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`: `Embed`, `Route`, `RouteBatch`, plus `grpc.health.v1.Health/Check`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, persistent binary route index (`routes.idx`), and an automatic micro-batcher.
+[![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v1.0.0)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
+[![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
 
-## Workspace structure
+[Quickstart](#5-minute-quickstart) · [OpenAI Drop-In](#openai-compatible-api-drop-in) · [Architecture](#architecture) · [Benchmarks](#verified-benchmarks) · [CLI Diagnostics](#built-in-cli-diagnostics) · [AI Agents (`llms.txt`)](llms.txt)
+
+</div>
+
+---
+
+## Why EmbedRoute? (The Problem & Our Approach)
+
+Deploying low-latency text embeddings and LLM semantic routing today usually forces teams into heavy Python/PyTorch containers tied to proprietary NVIDIA CUDA stacks, slow C++ FFI tokenizers, and separate vector lookup services for intent classification.
+
+EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
+
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v1.0.0`) |
+| --- | --- | --- |
+| **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe |
+| **Tokenizer runtime** | C++ `tokenizers` / Oniguruma bindings | Pure-Rust `WordPiece`, `BPE`, and `Unigram` Viterbi |
+| **Weight precision** | FP32 / vendor-specific INT8 | `F32`, `F16Packed` (`2x`), `SHADER_F16`, and **`I8Packed` (`4x` VRAM savings)** |
+| **Semantic routing** | Separate app code + embedding HTTP roundtrip | Built-in **L1 exact (~200 ns) -> L1.5 semantic -> L2 GPU cosine router** |
+| **Deployment footprint** | Multi-GB CUDA base images | Single release binary + slim Vulkan/Metal runtime |
+| **Correctness guarantee** | Implicit framework kernels | Every WGSL shader verified by `naga` (SPIR-V/MSL/HLSL) + CPU differential tests (`1e-4`) |
+
+---
+
+## Key Capabilities
+
+- **Supported Encoder Families:** `BERT` (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`), `NomicBert` (`nomic-embed-text-v1.5` fused `Wqkv` + RoPE + SwiGLU), and `RoBERTa` / `XLM-RoBERTa` (`pad_token_id + 1` position offsets).
+- **Zero-C++ HuggingFace Loaders:** Reads `.safetensors` (`F32`, `BF16`, `F16`), auto-detects `config.json`, and loads `vocab.txt` or HuggingFace `tokenizer.json` without native C++ dependencies.
+- **OpenAI API & gRPC Dual Transport:**
+  - HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions` + `encoding_format: "float" | "base64"`), `POST /v1/route` (`top_k` + batching), `POST /v1/routes/reload` (hot-swap manifests with `HotRouter` without re-uploading GPU weights), `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`.
+  - HTTP/2 gRPC (`tonic`): `/embedroute.v1.EmbedRouteService/Embed`, `/Route`, `/RouteBatch`, and `/grpc.health.v1.Health/Check`.
+- **Enterprise Hardening Built In:** `x-request-id` correlation headers, constant-time `EMBEDROUTE_API_KEY` Bearer authentication, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED` backpressure), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXCEEDED`), persistent `EMRTIDX1` binary route index snapshotting (`EMBEDROUTE_ROUTE_INDEX`), and Unix `SIGTERM` / `Ctrl+C` graceful drain.
+
+---
+
+## Architecture
+
+```text
+HTTP /v1/* (Axum) or gRPC (Tonic)
+  ├──► Request ID + Bearer Auth + Semaphore/Timeout Guard (429 / 504)
+  ├──► /v1/route ──► L1 Exact Cache (~200 ns)
+  │                    │ miss
+  │                    ▼
+  │               TokenBatcher ──► Pure-Rust Tokenizer (WordPiece | BPE | Unigram)
+  │                                  │
+  │                                  ▼
+  │                            wgpu Encoder (F32 | F16Packed | SHADER_F16 | I8Packed)
+  │                                  │
+  │                                  ▼
+  │                            L1.5 Semantic Cache ──► L2 Cosine Matrix (CPU / GPU)
+  │                                                       ▲
+  └──► /v1/embeddings ──► TokenBatcher ──► wgpu Encoder ──┴──► Matryoshka + Float/Base64
+```
+
+### Workspace Crates
 
 | Crate | Purpose |
 | --- | --- |
-| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece, BPE & Unigram (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders (`BERT`, `RoBERTa`/`XLM-RoBERTa`, and fused `Wqkv` `NomicBert`), and CPU golden math ops |
-| `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 17 WGSL compute shaders, batched `GpuBertModel`, `GpuNomicModel` (`F32` / `F16Packed` / `F16Auto` / `I8Packed`), `GpuCosineScorer`, and `naga` validation |
-| `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, optional L1.5 semantic query cache, and CPU/GPU L2 cosine + Top-K lookup |
-| `embedroute-server` (`crates/server`) | `axum` HTTP, `tonic` gRPC, coalescing micro-batcher, Prometheus metrics, and `tracing` |
-| `embedroute-benches` (`benches`) | `criterion` benchmarks comparing CPU golden ops against `wgpu` and router lookups |
+| `embedroute-core` ([crates/core](crates/core)) | Contiguous `Tensor` storage, WordPiece/BPE/Unigram tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders, Q8/F16 packers, and CPU golden ops |
+| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `17` portable WGSL shaders (KV-tiled FlashAttention, `I8Packed`, `F16Auto`, RoPE, SwiGLU, cosine scoring), batched `GpuBertModel`/`GpuNomicModel`, and `naga` validation |
+| `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, query/document prefixes, and `EMRTIDX1` persistent binary route indexes |
+| `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, `TokenBatcher`, `HotRouter`, Prometheus metrics, auth/backpressure guards, and CLI subcommands |
+| `embedroute-benches` ([benches](benches)) | `criterion` benchmarks comparing CPU golden references vs `wgpu` and router lookups |
 
-## Running the server
+---
 
-Fetch a checkpoint (`bge-small`, `minilm`, `nomic`, or any HuggingFace repo id) with [examples/fetch_model.py](examples/fetch_model.py):
+## 5-Minute Quickstart
+
+### 1. Build & Fetch a Model
+
+Requires Rust `1.88+` and a Vulkan, Metal, DX12, or software Mesa Lavapipe adapter.
 
 ```bash
+# Download BGE-small (or pass: minilm, nomic, or any HuggingFace repo id)
 python examples/fetch_model.py bge-small
-```
 
-Configure model weights, WordPiece vocabulary, and route manifest via environment variables:
-
-```bash
+# Start the dual HTTP (8080) + gRPC (50051) server with 4x compressed Int8 weights
 export EMBEDROUTE_MODEL=models/bge-small-en-v1.5/model.safetensors
-export EMBEDROUTE_VOCAB=models/bge-small-en-v1.5/vocab.txt  # optional if tokenizer.json/vocab.txt is beside model
+export EMBEDROUTE_VOCAB=models/bge-small-en-v1.5/vocab.txt
 export EMBEDROUTE_ROUTES=examples/routes.json
-export EMBEDROUTE_CONFIG=/path/to/config.json   # optional, auto-detects sibling config.json
-export EMBEDROUTE_PRECISION=f16                # f32 (default), f16, f16_hw (SHADER_F16 auto), or i8 (4x VRAM compression)
-export EMBEDROUTE_POOLING=cls                  # cls or mean (overrides config default)
-export EMBEDROUTE_MAX_SEQ_LEN=128              # default: 128
-export EMBEDROUTE_BATCH_MAX_SIZE=32            # coalescing micro-batch limit (<= 1 disables)
-export EMBEDROUTE_BATCH_WINDOW_MS=2            # micro-batch coalescing window in ms
-export EMBEDROUTE_QUERY_PREFIX=""              # optional prefix for route queries (e.g. "search_query: ")
-export EMBEDROUTE_DOC_PREFIX=""                # optional prefix for route utterances (e.g. "search_document: ")
-export EMBEDROUTE_EXACT_CACHE_CAP=1024         # optional L1 exact cache capacity override
-export EMBEDROUTE_SEMANTIC_CACHE_CAP=0         # optional L1.5 semantic cache capacity override
-export EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD=0.96
-export EMBEDROUTE_ROUTE_INDEX=""               # optional binary route index cache path (e.g. routes.idx)
-export EMBEDROUTE_MAX_INFLIGHT=64              # optional bounded concurrent requests (429 when full)
-export EMBEDROUTE_REQUEST_TIMEOUT_MS=30000     # optional per-request timeout in ms (504 on expiry)
-export EMBEDROUTE_API_KEY=""                   # optional Bearer token protecting /v1/* and gRPC RPCs
-export EMBEDROUTE_HTTP_ADDR=0.0.0.0:8080
-export EMBEDROUTE_GRPC_ADDR=0.0.0.0:50051
+export EMBEDROUTE_PRECISION=i8
 cargo run -p embedroute-server --release -- serve
 ```
 
-Built-in CLI subcommands (`serve` default, `verify`, `eval-routes`, `bench [iters]`):
-
-```bash
-embedroute-server verify                       # compare CPU golden reference vs active GPU backend
-embedroute-server eval-routes                  # evaluate routes.json utterances against loaded model
-embedroute-server bench 50                     # measure p50/p95 single-request latency & throughput
-```
-
-A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` / `roberta` when loading checkpoints without `config.json`. HTTP `POST /v1/embeddings` supports OpenAI-compatible Matryoshka `dimensions` and `encoding_format` (`float` or `base64`), and every HTTP response carries an `x-request-id` correlation header.
-
-### Docker
-
-Build and run with software Vulkan (`mesa-vulkan-drivers`) fallback or pass host `/dev/dri` / Vulkan ICD mounts:
+### 2. Docker
 
 ```bash
 docker build -t embedroute:latest .
 docker run --rm -p 8080:8080 -p 50051:50051 \
-  -v $(pwd)/models:/app/models:ro \
+  -v "$(pwd)/models:/app/models:ro" \
   -e EMBEDROUTE_MODEL=/app/models/bge-small-en-v1.5/model.safetensors \
   -e EMBEDROUTE_VOCAB=/app/models/bge-small-en-v1.5/vocab.txt \
+  -e EMBEDROUTE_PRECISION=i8 \
   embedroute:latest
 ```
 
-## Benchmarks
+---
 
-Measured via `cargo bench -p embedroute-benches --bench kernels` on an `NVIDIA GeForce MX450` (Vulkan backend, 6-layer `384`-dim encoder at sequence length `64`):
+## OpenAI-Compatible API Drop-In
+
+Point any standard OpenAI client directly at EmbedRoute for Matryoshka (`dimensions`) or compact IEEE-754 `base64` embeddings:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="optional-key")
+
+resp = client.embeddings.create(
+    model="bge-small-en-v1.5",
+    input=["Compile WGSL compute shaders for Vulkan", "Reset user billing password"],
+    dimensions=256,
+    encoding_format="float",
+)
+print(len(resp.data[0].embedding))  # 256 (unit L2-normalized)
+```
+
+Or route incoming prompts deterministically against your semantic policy manifest (`examples/routes.json`):
+
+```bash
+curl -s http://localhost:8080/v1/route \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Compile WGSL compute shaders for Vulkan","top_k":2}'
+```
+
+```json
+{
+  "matched": true,
+  "route": "gpu_compute",
+  "score": 0.9219,
+  "cache_hit": false,
+  "latency_ms": 18.25,
+  "top_k": [
+    { "route": "gpu_compute", "score": 0.9219 },
+    { "route": "auth_security", "score": 0.5255 }
+  ]
+}
+```
+
+---
+
+## Built-In CLI Diagnostics
+
+Validate hardware parity, route accuracy, and raw throughput straight from the binary:
+
+```bash
+embedroute-server verify        # Compare CPU golden vs active GPU backend (cosine_similarity & max_abs_diff)
+embedroute-server eval-routes   # Score routes.json utterances against active model & threshold table
+embedroute-server bench 50      # Measure warmed p50/p95 single-request latency and throughput
+embedroute-server serve         # Run dual HTTP + gRPC server (default)
+```
+
+<details>
+<summary>All Environment Variables</summary>
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `EMBEDROUTE_MODEL` | — | Path to `.safetensors` weights |
+| `EMBEDROUTE_VOCAB` | Auto-detected beside model | Path to `tokenizer.json` or `vocab.txt` |
+| `EMBEDROUTE_ROUTES` | — | Path to JSON route manifest (`examples/routes.json`) |
+| `EMBEDROUTE_CONFIG` | Auto-detected sibling `config.json` | Explicit HuggingFace `config.json` override |
+| `EMBEDROUTE_ARCH` | Auto from `config.json` | Manual override: `bert`, `roberta`, or `nomic` |
+| `EMBEDROUTE_PRECISION` | `f32` | `f32`, `f16` (packed), `f16_hw` (`SHADER_F16` auto), or `i8` (`4x` Q8) |
+| `EMBEDROUTE_POOLING` | Architecture default | Override pooling strategy: `cls` or `mean` |
+| `EMBEDROUTE_BACKEND` | GPU (`wgpu`) | Set `cpu` to force CPU golden fallback |
+| `EMBEDROUTE_MAX_SEQ_LEN` | `128` | Maximum tokenized sequence length |
+| `EMBEDROUTE_BATCH_MAX_SIZE` | `32` | Micro-batch coalescing limit (`<= 1` disables) |
+| `EMBEDROUTE_BATCH_WINDOW_MS` | `2` | Micro-batch collection window in milliseconds |
+| `EMBEDROUTE_QUERY_PREFIX` | — | Optional prefix applied to route query embeddings (`"search_query: "`) |
+| `EMBEDROUTE_DOC_PREFIX` | — | Optional prefix applied to indexed route utterances (`"search_document: "`) |
+| `EMBEDROUTE_EXACT_CACHE_CAP` | `1024` | Override L1 exact cache entry capacity |
+| `EMBEDROUTE_SEMANTIC_CACHE_CAP` | `0` | Override L1.5 semantic vector cache capacity |
+| `EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD` | `0.96` | Cosine similarity cutoff for L1.5 semantic cache hits |
+| `EMBEDROUTE_ROUTE_INDEX` | — | Persistent `EMRTIDX1` binary route index path (`routes.idx`) |
+| `EMBEDROUTE_MAX_INFLIGHT` | Unbounded | Max concurrent requests before `429` / `RESOURCE_EXHAUSTED` |
+| `EMBEDROUTE_REQUEST_TIMEOUT_MS` | Unbounded | Per-request timeout before `504` / `DEADLINE_EXCEEDED` |
+| `EMBEDROUTE_API_KEY` | Open | Optional Bearer secret guarding `/v1/*` and gRPC RPCs |
+| `EMBEDROUTE_HTTP_ADDR` | `0.0.0.0:8080` | Axum HTTP listen address |
+| `EMBEDROUTE_GRPC_ADDR` | `0.0.0.0:50051` | Tonic gRPC listen address |
+| `EMBEDROUTE_MODEL_NAME` | `bge-small-en-v1.5` | Reported model ID in `/v1/models` and responses |
+
+</details>
+
+---
+
+## Verified Benchmarks
+
+Measured via `cargo bench -p embedroute-benches --bench kernels` on an entry-level **`NVIDIA GeForce MX450` (Vulkan)**:
 
 | Workload | CPU golden | `wgpu` GPU | Speedup |
 | --- | --- | --- | --- |
-| Single sequence (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
-| Single sequence (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
-| Single sequence (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
-| Batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
-| `768`-dim `6L` encoder (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
-| `768`-dim `6L` encoder (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
-| `768`-dim `6L` encoder (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
-| `768`-dim `6L` encoder (`seq64`, `I8Packed`) | `556.57 ms` | `17.53 ms` | `31.8x` |
+| `384`-dim `6L` (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
+| `384`-dim `6L` (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
+| `384`-dim `6L` (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
+| `384`-dim `6L` batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
+| `768`-dim `6L` (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
+| `768`-dim `6L` (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
+| `768`-dim `6L` (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
+| **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `556.57 ms` | **`17.53 ms`** | **`31.8x`** |
 | Shared-KV FlashAttention (`seq512`, `768`-dim) | `159.12 ms` | `36.86 ms` | `4.32x` |
+| Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
-| Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
 
-## Quick check
+---
 
-Requires Rust (`1.88+`) and a Vulkan, Metal, DX12, or software Vulkan (Mesa Lavapipe) adapter.
+## Verification Gates
+
+Run all three verification gates locally (identical to CI on Linux Mesa Lavapipe Vulkan and macOS Metal):
 
 ```bash
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-To validate WGSL shaders with `naga-cli`:
+Validate all `17` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
 
 ```bash
 cargo install naga-cli --locked --version 31.0.1
+for s in crates/gpu-kernels/src/shaders/*.wgsl; do naga "$s"; done
 ```
 
-## Documentation
+---
+
+## Documentation & Governance
 
 - [Architecture overview](ARCHITECTURE.md)
+- [Domain glossary](GLOSSARY.md)
+- [AI agent index (`llms.txt`)](llms.txt)
+- [Roadmap](ROADMAP.md)
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)
-- [Roadmap](ROADMAP.md)
-- [Domain glossary](GLOSSARY.md)
-- [Architecture decision records](docs/adr)
-- [Tracer-bullet tickets](docs/tickets)
-- [gRPC schema](proto/embedroute.proto)
-
-## License
+- [Contributing guide](CONTRIBUTING.md)
+- [Architecture decision records](docs/adr) · [Tickets](docs/tickets) · [gRPC schema](proto/embedroute.proto)
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

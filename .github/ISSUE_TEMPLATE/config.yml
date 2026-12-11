@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/Priyanshu-Aggarwal8/EmbedRoute/security/advisories/new
+    about: Privately report security issues under SECURITY.md
+  - name: Architecture & Roadmap
+    url: https://github.com/Priyanshu-Aggarwal8/EmbedRoute/blob/main/ROADMAP.md
+    about: Review completed milestones and upcoming v1.x enhancements
