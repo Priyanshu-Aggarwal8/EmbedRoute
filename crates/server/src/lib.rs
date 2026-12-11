@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use embedroute_core::{BertConfig, BertWeights, WordPieceTokenizer};
+use embedroute_core::{
+    BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy, WordPieceTokenizer,
+};
+use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +38,10 @@ pub struct ServerConfig {
     pub model_path: PathBuf,
     pub vocab_path: PathBuf,
     pub routes_path: PathBuf,
+    pub config_path: Option<PathBuf>,
+    pub arch: Option<String>,
+    pub precision: String,
+    pub pooling: Option<PoolingStrategy>,
     pub max_seq_len: usize,
     pub force_cpu: bool,
     pub model_name: String,
@@ -47,17 +54,77 @@ pub struct RoutesManifest {
     pub routes: Vec<RouteDefinition>,
 }
 
+pub fn parse_weight_precision(raw: &str) -> Result<WeightPrecision, ServerError> {
+    if raw.eq_ignore_ascii_case("f16") || raw.eq_ignore_ascii_case("f16_packed") {
+        Ok(WeightPrecision::F16Packed)
+    } else if raw.eq_ignore_ascii_case("f32") || raw.is_empty() {
+        Ok(WeightPrecision::F32)
+    } else {
+        Err(embedroute_core::CoreError::InvalidConfig(format!(
+            "unsupported precision '{raw}', expected 'f32' or 'f16'"
+        ))
+        .into())
+    }
+}
+
+pub fn resolve_model_config(cfg: &ServerConfig) -> Result<ModelConfig, ServerError> {
+    if let Some(config_path) = &cfg.config_path {
+        return Ok(ModelConfig::from_hf_config_file(config_path, cfg.pooling)?);
+    }
+    let sibling = cfg.model_path.with_file_name("config.json");
+    if sibling.is_file() {
+        return Ok(ModelConfig::from_hf_config_file(sibling, cfg.pooling)?);
+    }
+    let is_nomic = cfg
+        .arch
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("nomic"));
+    if is_nomic {
+        let mut nc = NomicConfig::nomic_embed_text_v1_5();
+        if let Some(p) = cfg.pooling {
+            nc.pooling = p;
+        }
+        Ok(ModelConfig::Nomic(nc))
+    } else {
+        let mut bc = BertConfig::bge_small_en_v1_5();
+        if let Some(p) = cfg.pooling {
+            bc.pooling = p;
+        }
+        Ok(ModelConfig::Bert(bc))
+    }
+}
+
+pub fn load_server_components_auto(
+    cfg: &ServerConfig,
+) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
+    let model_config = resolve_model_config(cfg)?;
+    let precision = parse_weight_precision(&cfg.precision)?;
+    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_config)?;
+    build_components_with_weights(cfg, weights, precision)
+}
+
 pub fn load_server_components(
     cfg: &ServerConfig,
     bert_config: BertConfig,
 ) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
-    let weights = BertWeights::from_safetensors_file(&cfg.model_path, bert_config)?;
+    let precision = parse_weight_precision(&cfg.precision)?;
+    let weights =
+        ModelWeights::from_safetensors_file(&cfg.model_path, ModelConfig::Bert(bert_config))?;
+    build_components_with_weights(cfg, weights, precision)
+}
+
+fn build_components_with_weights(
+    cfg: &ServerConfig,
+    weights: ModelWeights,
+    precision: WeightPrecision,
+) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
     let tokenizer = Arc::new(WordPieceTokenizer::from_vocab_file(&cfg.vocab_path)?);
-    let embedder = Arc::new(backend::BertEmbedder::from_weights(
+    let embedder = Arc::new(backend::BertEmbedder::from_model_weights(
         weights,
         tokenizer,
         cfg.max_seq_len,
         &cfg.model_name,
+        precision,
         cfg.force_cpu,
     )?);
 

@@ -1,4 +1,5 @@
 pub mod bert;
+pub mod config;
 pub mod error;
 pub mod nomic;
 pub mod ops;
@@ -6,6 +7,7 @@ pub mod tensor;
 pub mod tokenizer;
 
 pub use bert::{BertConfig, BertLayerWeights, BertWeights, PoolingStrategy, pool_cpu};
+pub use config::{ModelConfig, ModelWeights};
 pub use error::CoreError;
 pub use nomic::{NomicConfig, NomicLayerWeights, NomicWeights};
 pub use ops::{

@@ -4,16 +4,16 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 ## Goals
 
-- Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
-- Keep every tensor operation explicit and readable: flat row-major `f32` storage, CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
-- Serve OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`) via `tonic` with an L1 exact cache and L2 cosine-similarity route matrix.
+- Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
+- Keep every tensor operation explicit and readable: flat row-major `f32` storage (plus optional packed `f16` linear weights), CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
+- Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`) via `tonic` with an L1 exact cache and L2 cosine-similarity route matrix.
 
 ## Workspace structure
 
 | Crate | Purpose |
 | --- | --- |
-| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece tokenizer, `safetensors` loader, and CPU golden math ops |
-| `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, WGSL compute shaders, `GpuBertModel`, and `naga` validation |
+| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece tokenizer, HuggingFace `config.json` + `safetensors` loaders (`BERT` and `NomicBert`), and CPU golden math ops |
+| `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 14 WGSL compute shaders, batched `GpuBertModel` and `GpuNomicModel` (`F32` / `F16Packed`), and `naga` validation |
 | `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, and L2 cosine-similarity lookup |
 | `embedroute-server` (`crates/server`) | `axum` HTTP and `tonic` gRPC API server with `tracing` |
 | `embedroute-benches` (`benches`) | `criterion` benchmarks comparing CPU golden ops against `wgpu` and router lookups |
@@ -26,12 +26,28 @@ Configure model weights, WordPiece vocabulary, and route manifest via environmen
 export EMBEDROUTE_MODEL=/path/to/model.safetensors
 export EMBEDROUTE_VOCAB=/path/to/vocab.txt
 export EMBEDROUTE_ROUTES=examples/routes.json
+export EMBEDROUTE_CONFIG=/path/to/config.json   # optional, auto-detects sibling config.json
+export EMBEDROUTE_PRECISION=f16                # f32 (default) or f16 (packed linear weights)
+export EMBEDROUTE_POOLING=cls                  # cls or mean (overrides config default)
+export EMBEDROUTE_MAX_SEQ_LEN=128              # default: 128
 export EMBEDROUTE_HTTP_ADDR=0.0.0.0:8080
 export EMBEDROUTE_GRPC_ADDR=0.0.0.0:50051
 cargo run -p embedroute-server --release
 ```
 
-A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`.
+A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` when loading a Nomic checkpoint without `config.json`.
+
+## Benchmarks
+
+Measured via `cargo bench -p embedroute-benches --bench kernels` on an `NVIDIA GeForce MX450` (Vulkan backend, 6-layer `384`-dim encoder at sequence length `64`):
+
+| Workload | CPU golden | `wgpu` GPU | Speedup |
+| --- | --- | --- | --- |
+| Single sequence (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
+| Single sequence (`seq64`, `F16Packed`) | `89.52 ms` | `8.62 ms` | `10.4x` |
+| Batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.71 ms` (`4.21 ms/item`) | `21.2x` |
+| Router L1 exact cache hit | `200.58 ns` | — | — |
+| Router L2 cosine lookup (`64` routes) | `17.88 µs` | — | — |
 
 ## Quick check
 

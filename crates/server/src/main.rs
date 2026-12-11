@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use embedroute_core::BertConfig;
-use embedroute_server::{ServerConfig, load_server_components, serve_dual};
+use embedroute_core::PoolingStrategy;
+use embedroute_server::{ServerConfig, load_server_components_auto, serve_dual};
 
 #[tokio::main]
 async fn main() {
@@ -35,6 +35,24 @@ async fn main() {
     let force_cpu = std::env::var("EMBEDROUTE_BACKEND")
         .map(|v| v.eq_ignore_ascii_case("cpu"))
         .unwrap_or(false);
+    let config_path = std::env::var_os("EMBEDROUTE_CONFIG").map(PathBuf::from);
+    let arch = std::env::var("EMBEDROUTE_ARCH").ok();
+    let precision = std::env::var("EMBEDROUTE_PRECISION").unwrap_or_else(|_| "f32".to_string());
+    let pooling = std::env::var("EMBEDROUTE_POOLING").ok().and_then(|v| {
+        if v.eq_ignore_ascii_case("cls") {
+            Some(PoolingStrategy::Cls)
+        } else if v.eq_ignore_ascii_case("mean") {
+            Some(PoolingStrategy::Mean)
+        } else {
+            None
+        }
+    });
+    let max_seq_len = std::env::var("EMBEDROUTE_MAX_SEQ_LEN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(128);
+    let model_name =
+        std::env::var("EMBEDROUTE_MODEL_NAME").unwrap_or_else(|_| "bge-small-en-v1.5".to_string());
 
     let cfg = ServerConfig {
         http_addr: http_addr_str.clone(),
@@ -42,16 +60,19 @@ async fn main() {
         model_path,
         vocab_path,
         routes_path,
-        max_seq_len: 128,
+        config_path,
+        arch,
+        precision,
+        pooling,
+        max_seq_len,
         force_cpu,
-        model_name: "bge-small-en-v1.5".to_string(),
+        model_name,
     };
 
-    let (router, embedder) = load_server_components(&cfg, BertConfig::bge_small_en_v1_5())
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to load model or routes");
-            std::process::exit(1);
-        });
+    let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "failed to load model or routes");
+        std::process::exit(1);
+    });
 
     let http_addr: SocketAddr = http_addr_str.parse().expect("valid HTTP address");
     let grpc_addr: SocketAddr = grpc_addr_str.parse().expect("valid gRPC address");
@@ -60,6 +81,8 @@ async fn main() {
         %http_addr,
         %grpc_addr,
         backend = embedder.backend_kind(),
+        arch = embedder.arch_kind(),
+        precision = embedder.precision_kind(),
         adapter = embedder.adapter_name(),
         "starting embedroute dual HTTP/gRPC server"
     );

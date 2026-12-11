@@ -1,18 +1,22 @@
 use std::sync::Arc;
 
-use embedroute_core::{BertWeights, Tokenizer, WordPieceTokenizer};
-use embedroute_gpu::{GpuBertModel, GpuContext};
+use embedroute_core::{BertWeights, ModelWeights, NomicWeights, Tokenizer, WordPieceTokenizer};
+use embedroute_gpu::{GpuBertModel, GpuContext, GpuNomicModel, WeightPrecision};
 use embedroute_router::{RouterError, TextEmbedder};
 
 enum ComputeEngine {
-    Gpu(Box<(GpuContext, GpuBertModel)>),
-    Cpu(Box<BertWeights>),
+    BertGpu(Box<(GpuContext, GpuBertModel)>),
+    BertCpu(Box<BertWeights>),
+    NomicGpu(Box<(GpuContext, GpuNomicModel)>),
+    NomicCpu(Box<NomicWeights>),
 }
 
 pub struct BertEmbedder {
     tokenizer: Arc<WordPieceTokenizer>,
     max_seq_len: usize,
     dim: usize,
+    arch: &'static str,
+    precision: &'static str,
     model_name: String,
     adapter_name: String,
     engine: ComputeEngine,
@@ -26,40 +30,145 @@ impl BertEmbedder {
         model_name: impl Into<String>,
         force_cpu: bool,
     ) -> Result<Self, RouterError> {
-        let dim = weights.config.hidden_size;
-        let model_name = model_name.into();
-
-        if !force_cpu
-            && let Ok(ctx) = GpuContext::new()
-            && let Ok(model) = GpuBertModel::from_weights(&ctx, &weights)
-        {
-            let adapter_name =
-                format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
-            return Ok(Self {
-                tokenizer,
-                max_seq_len,
-                dim,
-                model_name,
-                adapter_name,
-                engine: ComputeEngine::Gpu(Box::new((ctx, model))),
-            });
-        }
-
-        Ok(Self {
+        Self::from_weights_with_precision(
+            weights,
             tokenizer,
             max_seq_len,
-            dim,
             model_name,
-            adapter_name: "cpu-golden".to_string(),
-            engine: ComputeEngine::Cpu(Box::new(weights)),
-        })
+            WeightPrecision::F32,
+            force_cpu,
+        )
+    }
+
+    pub fn from_weights_with_precision(
+        weights: BertWeights,
+        tokenizer: Arc<WordPieceTokenizer>,
+        max_seq_len: usize,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+    ) -> Result<Self, RouterError> {
+        Self::from_model_weights(
+            ModelWeights::Bert(Box::new(weights)),
+            tokenizer,
+            max_seq_len,
+            model_name,
+            precision,
+            force_cpu,
+        )
+    }
+
+    pub fn from_nomic_weights(
+        weights: NomicWeights,
+        tokenizer: Arc<WordPieceTokenizer>,
+        max_seq_len: usize,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+    ) -> Result<Self, RouterError> {
+        Self::from_model_weights(
+            ModelWeights::Nomic(Box::new(weights)),
+            tokenizer,
+            max_seq_len,
+            model_name,
+            precision,
+            force_cpu,
+        )
+    }
+
+    pub fn from_model_weights(
+        weights: ModelWeights,
+        tokenizer: Arc<WordPieceTokenizer>,
+        max_seq_len: usize,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+    ) -> Result<Self, RouterError> {
+        let model_name = model_name.into();
+        let precision_str = match precision {
+            WeightPrecision::F32 => "f32",
+            WeightPrecision::F16Packed => "f16_packed",
+        };
+
+        match weights {
+            ModelWeights::Bert(bert) => {
+                let dim = bert.config.hidden_size;
+                if !force_cpu
+                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(model) =
+                        GpuBertModel::from_weights_with_precision(&ctx, &bert, precision)
+                {
+                    let adapter_name =
+                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
+                    return Ok(Self {
+                        tokenizer,
+                        max_seq_len,
+                        dim,
+                        arch: "bert",
+                        precision: precision_str,
+                        model_name,
+                        adapter_name,
+                        engine: ComputeEngine::BertGpu(Box::new((ctx, model))),
+                    });
+                }
+                Ok(Self {
+                    tokenizer,
+                    max_seq_len,
+                    dim,
+                    arch: "bert",
+                    precision: "f32",
+                    model_name,
+                    adapter_name: "cpu-golden".to_string(),
+                    engine: ComputeEngine::BertCpu(bert),
+                })
+            }
+            ModelWeights::Nomic(nomic) => {
+                let dim = nomic.config.hidden_size;
+                if !force_cpu
+                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(model) =
+                        GpuNomicModel::from_weights_with_precision(&ctx, &nomic, precision)
+                {
+                    let adapter_name =
+                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
+                    return Ok(Self {
+                        tokenizer,
+                        max_seq_len,
+                        dim,
+                        arch: "nomic_bert",
+                        precision: precision_str,
+                        model_name,
+                        adapter_name,
+                        engine: ComputeEngine::NomicGpu(Box::new((ctx, model))),
+                    });
+                }
+                Ok(Self {
+                    tokenizer,
+                    max_seq_len,
+                    dim,
+                    arch: "nomic_bert",
+                    precision: "f32",
+                    model_name,
+                    adapter_name: "cpu-golden".to_string(),
+                    engine: ComputeEngine::NomicCpu(nomic),
+                })
+            }
+        }
     }
 
     pub fn backend_kind(&self) -> &'static str {
         match &self.engine {
-            ComputeEngine::Gpu { .. } => "gpu",
-            ComputeEngine::Cpu { .. } => "cpu",
+            ComputeEngine::BertGpu(_) | ComputeEngine::NomicGpu(_) => "gpu",
+            ComputeEngine::BertCpu(_) | ComputeEngine::NomicCpu(_) => "cpu",
         }
+    }
+
+    pub fn arch_kind(&self) -> &'static str {
+        self.arch
+    }
+
+    pub fn precision_kind(&self) -> &'static str {
+        self.precision
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -104,13 +213,22 @@ impl TextEmbedder for BertEmbedder {
             .collect();
 
         match &self.engine {
-            ComputeEngine::Gpu(inner) => {
+            ComputeEngine::BertGpu(inner) => {
                 let (ctx, model) = &**inner;
                 model
                     .forward_batch(ctx, &slices)
                     .map_err(|e| RouterError::EmbedFailed(e.to_string()))
             }
-            ComputeEngine::Cpu(weights) => weights
+            ComputeEngine::BertCpu(weights) => weights
+                .forward_batch_cpu(&slices)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
+            ComputeEngine::NomicGpu(inner) => {
+                let (ctx, model) = &**inner;
+                model
+                    .forward_batch(ctx, &slices)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))
+            }
+            ComputeEngine::NomicCpu(weights) => weights
                 .forward_batch_cpu(&slices)
                 .map_err(|e| RouterError::EmbedFailed(e.to_string())),
         }

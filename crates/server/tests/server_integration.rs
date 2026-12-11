@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, WordPieceTokenizer};
+use embedroute_core::{
+    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, WordPieceTokenizer,
+};
+use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDecision, RouteDefinition, RouterConfig, SemanticRouter};
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::grpc::{
@@ -14,6 +17,118 @@ use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tonic::transport::{Endpoint, Server as TonicServer, server::TcpIncoming};
 use tower::ServiceExt;
+
+fn serialize_tensors(raw: Vec<(String, Vec<usize>, Vec<f32>)>) -> Vec<u8> {
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &bytes {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
+
+fn synthetic_nomic_bytes(config: &NomicConfig) -> Vec<u8> {
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let gen_w = |name: String, shape: Vec<usize>, seed: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.03 + seed)
+            .collect();
+        (name, shape, vals)
+    };
+    let h = config.hidden_size;
+    let inter = config.intermediate_size;
+    raw.push(gen_w(
+        "embeddings.word_embeddings.weight".to_string(),
+        vec![config.vocab_size, h],
+        0.01,
+    ));
+    raw.push(gen_w(
+        "embeddings.token_type_embeddings.weight".to_string(),
+        vec![config.type_vocab_size, h],
+        0.0,
+    ));
+    raw.push(("emb_ln.weight".to_string(), vec![h], vec![1.0; h]));
+    raw.push(("emb_ln.bias".to_string(), vec![h], vec![0.0; h]));
+
+    for i in 0..config.num_hidden_layers {
+        let s = (i as f32) * 0.005;
+        for (proj, seed) in [
+            ("attn.q_proj", s),
+            ("attn.k_proj", -s),
+            ("attn.v_proj", s * 0.5),
+            ("attn.out_proj", 0.01),
+        ] {
+            raw.push(gen_w(
+                format!("encoder.layers.{i}.{proj}.weight"),
+                vec![h, h],
+                seed,
+            ));
+            raw.push((
+                format!("encoder.layers.{i}.{proj}.bias"),
+                vec![h],
+                vec![0.0; h],
+            ));
+        }
+        raw.push((
+            format!("encoder.layers.{i}.norm1.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm1.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push(gen_w(
+            format!("encoder.layers.{i}.mlp.fc11.weight"),
+            vec![inter, h],
+            0.02,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc11.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(gen_w(
+            format!("encoder.layers.{i}.mlp.fc12.weight"),
+            vec![inter, h],
+            0.01,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc12.bias"),
+            vec![inter],
+            vec![0.0; inter],
+        ));
+        raw.push(gen_w(
+            format!("encoder.layers.{i}.mlp.fc2.weight"),
+            vec![h, inter],
+            -0.02,
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.mlp.fc2.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm2.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw.push((
+            format!("encoder.layers.{i}.norm2.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+    }
+    serialize_tensors(raw)
+}
 
 fn synthetic_bert_bytes(config: &BertConfig) -> Vec<u8> {
     let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -136,18 +251,7 @@ fn synthetic_bert_bytes(config: &BertConfig) -> Vec<u8> {
         ));
     }
 
-    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
-        .into_iter()
-        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
-        .collect();
-    let mut map = HashMap::new();
-    for (n, s, b) in &bytes {
-        map.insert(
-            n.clone(),
-            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
-        );
-    }
-    serialize(&map, None).unwrap()
+    serialize_tensors(raw)
 }
 
 fn test_components() -> (Arc<SemanticRouter>, Arc<BertEmbedder>) {
@@ -306,4 +410,106 @@ async fn grpc_service_handles_embed_and_route_rpcs() {
     assert_eq!(route_resp.route, "compute");
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn http_endpoints_support_nomic_and_f16_packed_backends() {
+    let cfg = NomicConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_seq_len: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+    };
+    let weights = NomicWeights::from_safetensors_bytes(&synthetic_nomic_bytes(&cfg), cfg).unwrap();
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nbilling\ninvoice\ngpu\nshader\n";
+    let tokenizer = Arc::new(WordPieceTokenizer::from_vocab_str(vocab).unwrap());
+    let embedder = Arc::new(
+        BertEmbedder::from_nomic_weights(
+            weights,
+            tokenizer,
+            16,
+            "synthetic-nomic",
+            WeightPrecision::F16Packed,
+            false,
+        )
+        .unwrap(),
+    );
+    let routes = vec![
+        RouteDefinition {
+            name: "billing".to_string(),
+            utterances: vec!["billing invoice".to_string()],
+            threshold: 0.9,
+        },
+        RouteDefinition {
+            name: "compute".to_string(),
+            utterances: vec!["gpu shader".to_string()],
+            threshold: 0.9,
+        },
+    ];
+    let router =
+        Arc::new(SemanticRouter::new(embedder.clone(), routes, RouterConfig::default()).unwrap());
+    let app = build_http_router(AppState { router, embedder });
+
+    let health_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    let health_bytes = axum::body::to_bytes(health_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health["arch"], "nomic_bert");
+    assert_eq!(health["precision"], "f16_packed");
+
+    let emb_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":["billing invoice","gpu"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emb_res.status(), StatusCode::OK);
+    let emb_bytes = axum::body::to_bytes(emb_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let emb_json: EmbeddingsResponse = serde_json::from_slice(&emb_bytes).unwrap();
+    assert_eq!(emb_json.data.len(), 2);
+    assert_eq!(emb_json.data[0].embedding.len(), 16);
+
+    let route_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing invoice"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_res.status(), StatusCode::OK);
+    let route_bytes = axum::body::to_bytes(route_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let decision: RouteDecision = serde_json::from_slice(&route_bytes).unwrap();
+    assert!(decision.matched);
+    assert_eq!(decision.route, "billing");
 }

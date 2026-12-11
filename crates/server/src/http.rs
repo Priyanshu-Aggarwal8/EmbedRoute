@@ -20,6 +20,8 @@ pub struct AppState {
 struct HealthResponse<'a> {
     status: &'static str,
     backend: &'static str,
+    arch: &'static str,
+    precision: &'static str,
     adapter: &'a str,
     model: &'a str,
 }
@@ -89,6 +91,8 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let body = HealthResponse {
         status: "ok",
         backend: state.embedder.backend_kind(),
+        arch: state.embedder.arch_kind(),
+        precision: state.embedder.precision_kind(),
         adapter: state.embedder.adapter_name(),
         model: state.embedder.model_name(),
     };

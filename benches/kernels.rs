@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, vec_add_cpu};
-use embedroute_gpu::{GpuBertModel, GpuContext, matmul_gpu};
+use embedroute_gpu::{GpuBertModel, GpuContext, WeightPrecision, matmul_gpu};
 use embedroute_router::{RouteDefinition, RouterConfig, RouterError, SemanticRouter, TextEmbedder};
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -144,23 +144,44 @@ fn bench_kernels(c: &mut Criterion) {
         let bytes = bench_safetensors(&cfg);
         let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
         let gpu_model = GpuBertModel::from_weights(&ctx, &weights).unwrap();
+        let gpu_f16 =
+            GpuBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F16Packed)
+                .unwrap();
         let ids = vec![2_u32; 64];
         let mask = vec![1_u32; 64];
+        let batch8: Vec<(&[u32], &[u32])> =
+            (0..8).map(|_| (ids.as_slice(), mask.as_slice())).collect();
 
-        c.bench_function("bert_6L_384d_seq64_cpu", |bencher| {
+        let mut group = c.benchmark_group("bert_6L_384d");
+        group.sample_size(20);
+        group.bench_function("seq64_cpu", |bencher| {
             bencher.iter(|| {
                 weights
                     .forward_cpu(black_box(&ids), black_box(&mask))
                     .unwrap()
             });
         });
-        c.bench_function("bert_6L_384d_seq64_gpu", |bencher| {
+        group.bench_function("seq64_gpu_f32", |bencher| {
             bencher.iter(|| {
                 gpu_model
                     .forward(&ctx, black_box(&ids), black_box(&mask))
                     .unwrap()
             });
         });
+        group.bench_function("seq64_gpu_f16_packed", |bencher| {
+            bencher.iter(|| {
+                gpu_f16
+                    .forward(&ctx, black_box(&ids), black_box(&mask))
+                    .unwrap()
+            });
+        });
+        group.bench_function("batch8_seq64_cpu", |bencher| {
+            bencher.iter(|| weights.forward_batch_cpu(black_box(&batch8)).unwrap());
+        });
+        group.bench_function("batch8_seq64_gpu_f16_packed", |bencher| {
+            bencher.iter(|| gpu_f16.forward_batch(&ctx, black_box(&batch8)).unwrap());
+        });
+        group.finish();
     }
 
     let routes: Vec<RouteDefinition> = (0..64)

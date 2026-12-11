@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +94,14 @@ pub struct NomicWeights {
 }
 
 impl NomicWeights {
+    pub fn from_safetensors_file(
+        path: impl AsRef<Path>,
+        config: NomicConfig,
+    ) -> Result<Self, CoreError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_safetensors_bytes(&bytes, config)
+    }
+
     pub fn from_safetensors_bytes(bytes: &[u8], config: NomicConfig) -> Result<Self, CoreError> {
         config.validate()?;
         let st = SafeTensors::deserialize(bytes)?;
