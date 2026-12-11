@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use embedroute_core::{
     BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, Tensor, gelu_cpu,
@@ -16,9 +16,17 @@ use safetensors::tensor::{Dtype, TensorView, serialize};
 
 const TOLERANCE: f32 = 1e-4;
 
+static SHARED_CTX: OnceLock<Arc<GpuContext>> = OnceLock::new();
+
+fn shared_ctx() -> Arc<GpuContext> {
+    SHARED_CTX
+        .get_or_init(|| Arc::new(GpuContext::new().expect("wgpu adapter should initialize")))
+        .clone()
+}
+
 #[test]
 fn vec_add_matches_cpu_golden_across_lengths() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for len in [1_usize, 7, 64, 65, 1025] {
         let a: Vec<f32> = (0..len).map(|i| (i as f32) * 0.25 - 3.0).collect();
@@ -37,7 +45,7 @@ fn vec_add_matches_cpu_golden_across_lengths() {
 
 #[test]
 fn matmul_matches_cpu_golden_across_shapes() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     let shapes = [(1, 1, 1), (16, 16, 16), (64, 64, 64), (65, 129, 33)];
 
@@ -66,7 +74,7 @@ fn matmul_matches_cpu_golden_across_shapes() {
 
 #[test]
 fn matmul_bias_matches_cpu_golden_across_shapes() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (m, k, n) in [(1_usize, 1_usize, 1_usize), (16, 16, 16), (65, 129, 33)] {
         let a_data: Vec<f32> = (0..m * k)
@@ -95,7 +103,7 @@ fn matmul_bias_matches_cpu_golden_across_shapes() {
 
 #[test]
 fn gelu_matches_cpu_golden_across_shapes() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (rows, cols) in [(1_usize, 5_usize), (4, 64), (7, 384)] {
         let data: Vec<f32> = (0..rows * cols)
@@ -117,7 +125,7 @@ fn gelu_matches_cpu_golden_across_shapes() {
 
 #[test]
 fn softmax_matches_cpu_golden_including_large_magnitudes() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     let cases = [
         (1_usize, 1_usize, 0.0_f32),
@@ -146,7 +154,7 @@ fn softmax_matches_cpu_golden_including_large_magnitudes() {
 
 #[test]
 fn layer_norm_matches_cpu_golden_across_widths() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (rows, cols) in [(1_usize, 4_usize), (6, 129), (4, 384), (3, 513)] {
         let data: Vec<f32> = (0..rows * cols)
@@ -174,7 +182,7 @@ fn layer_norm_matches_cpu_golden_across_widths() {
 
 #[test]
 fn attention_matches_cpu_golden_with_mask() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (seq_len, hidden, heads, active) in
         [(5_usize, 16_usize, 4_usize, 3_usize), (70, 384, 12, 65)]
@@ -343,7 +351,7 @@ fn synthetic_safetensors(config: &BertConfig) -> Vec<u8> {
 
 #[test]
 fn bert_forward_matches_cpu_golden_from_safetensors() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for pooling in [PoolingStrategy::Cls, PoolingStrategy::Mean] {
         let cfg = BertConfig {
@@ -386,7 +394,7 @@ fn bert_forward_matches_cpu_golden_from_safetensors() {
 
 #[test]
 fn matmul_bias_f16_packed_matches_cpu_golden() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (m, k, n) in [(1_usize, 1_usize, 1_usize), (16, 16, 16), (65, 129, 33)] {
         let a_data: Vec<f32> = (0..m * k)
@@ -416,7 +424,7 @@ fn matmul_bias_f16_packed_matches_cpu_golden() {
 
 #[test]
 fn rope_matches_cpu_golden_across_dims() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (seq_len, hidden, head_dim, theta) in [
         (4_usize, 16_usize, 8_usize, 10_000.0_f32),
@@ -441,7 +449,7 @@ fn rope_matches_cpu_golden_across_dims() {
 
 #[test]
 fn swiglu_matches_cpu_golden_across_shapes() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
 
     for (rows, cols) in [(1_usize, 7_usize), (8, 513)] {
         let g_data: Vec<f32> = (0..rows * cols)
@@ -576,7 +584,7 @@ fn synthetic_nomic_safetensors(config: &NomicConfig) -> Vec<u8> {
 
 #[test]
 fn nomic_forward_matches_cpu_golden_from_safetensors() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let cfg = NomicConfig {
         vocab_size: 64,
         hidden_size: 32,
@@ -616,7 +624,7 @@ fn nomic_forward_matches_cpu_golden_from_safetensors() {
 
 #[test]
 fn bert_f16_packed_reduces_weight_bytes_and_preserves_cosine_similarity() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let cfg = BertConfig {
         vocab_size: 64,
         hidden_size: 64,
@@ -657,7 +665,7 @@ fn bert_f16_packed_reduces_weight_bytes_and_preserves_cosine_similarity() {
 
 #[test]
 fn bert_batch_matches_cpu_golden_across_f32_and_f16() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let cfg = BertConfig {
         vocab_size: 64,
         hidden_size: 64,
@@ -706,7 +714,7 @@ fn bert_batch_matches_cpu_golden_across_f32_and_f16() {
 
 #[test]
 fn nomic_batch_matches_cpu_golden_across_f32_and_f16() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let cfg = NomicConfig {
         vocab_size: 64,
         hidden_size: 64,
@@ -756,7 +764,7 @@ fn nomic_batch_matches_cpu_golden_across_f32_and_f16() {
 
 #[test]
 fn cosine_scores_matches_cpu_golden() {
-    let ctx = Arc::new(GpuContext::new().expect("wgpu adapter should initialize"));
+    let ctx = shared_ctx();
     let dim = 384_usize;
     let num_utterances = 130_usize;
     let num_queries = 4_usize;
@@ -785,7 +793,7 @@ fn cosine_scores_matches_cpu_golden() {
 
 #[test]
 fn matmul_bias_f16_auto_matches_cpu_golden() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let a_vals: Vec<f32> = (0..(16 * 32))
         .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
         .collect();
@@ -811,7 +819,7 @@ fn matmul_bias_f16_auto_matches_cpu_golden() {
 
 #[test]
 fn bert_f16_auto_preserves_cosine_similarity() {
-    let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+    let ctx = shared_ctx();
     let cfg = BertConfig {
         vocab_size: 64,
         hidden_size: 64,
