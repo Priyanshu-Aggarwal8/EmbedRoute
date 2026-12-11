@@ -9,3 +9,4 @@ Cargo.lock
 skills-lock.json
 __pycache__/
 *.pyc
+docs/walkthroughs/
