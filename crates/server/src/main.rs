@@ -69,6 +69,17 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(2);
+    let query_prefix = std::env::var("EMBEDROUTE_QUERY_PREFIX").ok();
+    let document_prefix = std::env::var("EMBEDROUTE_DOC_PREFIX").ok();
+    let exact_cache_capacity = std::env::var("EMBEDROUTE_EXACT_CACHE_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let semantic_cache_capacity = std::env::var("EMBEDROUTE_SEMANTIC_CACHE_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let semantic_cache_threshold = std::env::var("EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok());
 
     let cfg = ServerConfig {
         http_addr: http_addr_str.clone(),
@@ -85,6 +96,11 @@ async fn main() {
         model_name,
         batch_max_size,
         batch_window_ms,
+        query_prefix,
+        document_prefix,
+        exact_cache_capacity,
+        semantic_cache_capacity,
+        semantic_cache_threshold,
     };
 
     let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {

@@ -84,6 +84,7 @@ fn real_nomic_embed_text_v1_5_matches_cpu_golden_and_routes_accurately() {
                 .unwrap_or_else(|| "general".to_string()),
             exact_cache_capacity: 64,
             normalize_cache_keys: true,
+            ..Default::default()
         },
     )
     .expect("build router");

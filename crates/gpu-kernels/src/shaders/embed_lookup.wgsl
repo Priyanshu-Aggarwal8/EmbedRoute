@@ -1,7 +1,7 @@
 struct Params {
     seq_len: u32,
     hidden_size: u32,
-    _pad0: u32,
+    pos_offset: u32,
     _pad1: u32,
 }
 
@@ -22,8 +22,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = idx / params.hidden_size;
     let d = idx % params.hidden_size;
     let global_t = gid.y * params.seq_len + t;
+    let pos_idx = t + params.pos_offset;
     let tok = input_ids[global_t];
     out[global_t * params.hidden_size + d] = word_emb[tok * params.hidden_size + d]
-        + pos_emb[t * params.hidden_size + d]
+        + pos_emb[pos_idx * params.hidden_size + d]
         + type_emb[d];
 }

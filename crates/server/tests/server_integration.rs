@@ -266,6 +266,7 @@ fn test_components() -> (Arc<SemanticRouter>, Arc<BertEmbedder>) {
         type_vocab_size: 2,
         layer_norm_eps: 1e-12,
         pooling: PoolingStrategy::Cls,
+        position_offset: 0,
     };
     let weights = BertWeights::from_safetensors_bytes(&synthetic_bert_bytes(&cfg), cfg).unwrap();
     let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nbilling\ninvoice\ngpu\nshader\n";
@@ -480,6 +481,7 @@ async fn grpc_service_handles_embed_and_route_rpcs() {
             tonic::Request::new(GrpcEmbedRequest {
                 input: vec!["gpu shader".to_string()],
                 model: None,
+                dimensions: None,
             }),
             PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Embed"),
             JsonCodec::<GrpcEmbedRequest, GrpcEmbedResponse>::default(),
@@ -635,4 +637,119 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
     assert!(decision.matched);
     assert_eq!(decision.route, "billing");
     assert_eq!(decision.top_k.len(), 2);
+}
+
+#[tokio::test]
+async fn matryoshka_dimensions_and_router_metrics_work_over_http_and_grpc() {
+    let (router, embedder) = test_components();
+    let app = build_http_router(AppState::new(router.clone(), embedder.clone()));
+
+    let mrl_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing invoice","dimensions":8}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mrl_res.status(), StatusCode::OK);
+    let mrl_bytes = axum::body::to_bytes(mrl_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let mrl: EmbeddingsResponse = serde_json::from_slice(&mrl_bytes).unwrap();
+    assert_eq!(mrl.data[0].embedding.len(), 8);
+    let norm: f32 = mrl.data[0]
+        .embedding
+        .iter()
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+
+    let bad_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing","dimensions":0}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    let route_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"billing invoice"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_res.status(), StatusCode::OK);
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("embedroute_router_utterances 2"));
+    assert!(metrics_text.contains("embedroute_router_cache_hit_ratio"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let grpc_svc = EmbedRouteGrpcService::new(router, embedder);
+    let server_handle = tokio::spawn(async move {
+        TonicServer::builder()
+            .add_service(grpc_svc)
+            .serve_with_incoming(TcpIncoming::from(listener))
+            .await
+            .unwrap();
+    });
+    let uri = format!("http://{addr}");
+    let channel = Endpoint::from_shared(uri).unwrap().connect().await.unwrap();
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.unwrap();
+    let grpc_mrl = client
+        .unary(
+            tonic::Request::new(GrpcEmbedRequest {
+                input: vec!["gpu shader".to_string()],
+                model: None,
+                dimensions: Some(8),
+            }),
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Embed"),
+            JsonCodec::<GrpcEmbedRequest, GrpcEmbedResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(grpc_mrl.embeddings[0].len(), 8);
+    let g_norm: f32 = grpc_mrl.embeddings[0]
+        .iter()
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt();
+    assert!((g_norm - 1.0).abs() < 1e-4);
+    server_handle.abort();
 }

@@ -11,6 +11,7 @@ service EmbedRouteService {
 message EmbedRequest {
   repeated string input = 1;
   string model = 2;
+  optional uint32 dimensions = 3;
 }
 
 message EmbeddingVector {

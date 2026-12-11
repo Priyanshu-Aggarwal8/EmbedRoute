@@ -3,8 +3,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use embedroute_core::{BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, vec_add_cpu};
-use embedroute_gpu::{GpuBertModel, GpuContext, GpuCosineScorer, WeightPrecision, matmul_gpu};
+use embedroute_core::{
+    BertConfig, BertWeights, PoolingStrategy, Tensor, matmul_cpu, multi_head_attention_cpu,
+    vec_add_cpu,
+};
+use embedroute_gpu::{
+    GpuBertModel, GpuContext, GpuCosineScorer, WeightPrecision, attention_gpu, matmul_gpu,
+};
 use embedroute_router::{RouteDefinition, RouterConfig, RouterError, SemanticRouter, TextEmbedder};
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -140,6 +145,7 @@ fn bench_kernels(c: &mut Criterion) {
             type_vocab_size: 2,
             layer_norm_eps: 1e-12,
             pooling: PoolingStrategy::Cls,
+            position_offset: 0,
         };
         let bytes = bench_safetensors(&cfg);
         let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
@@ -203,6 +209,7 @@ fn bench_kernels(c: &mut Criterion) {
             type_vocab_size: 2,
             layer_norm_eps: 1e-12,
             pooling: PoolingStrategy::Mean,
+            position_offset: 0,
         };
         let bytes_768 = bench_safetensors(&cfg_768);
         let weights_768 = BertWeights::from_safetensors_bytes(&bytes_768, cfg_768).unwrap();
@@ -248,6 +255,45 @@ fn bench_kernels(c: &mut Criterion) {
             });
         });
         g768.finish();
+
+        let attn_seq = 512_usize;
+        let attn_h = 768_usize;
+        let attn_heads = 12_usize;
+        let attn_q =
+            Tensor::from_slice(&vec![0.02_f32; attn_seq * attn_h], vec![attn_seq, attn_h]).unwrap();
+        let attn_k =
+            Tensor::from_slice(&vec![0.01_f32; attn_seq * attn_h], vec![attn_seq, attn_h]).unwrap();
+        let attn_v =
+            Tensor::from_slice(&vec![0.03_f32; attn_seq * attn_h], vec![attn_seq, attn_h]).unwrap();
+        let attn_mask = vec![1_u32; attn_seq];
+        let mut g_attn = c.benchmark_group("attention_seq512_768d");
+        g_attn.sample_size(10);
+        g_attn.bench_function("cpu", |bencher| {
+            bencher.iter(|| {
+                multi_head_attention_cpu(
+                    black_box(&attn_q),
+                    black_box(&attn_k),
+                    black_box(&attn_v),
+                    black_box(&attn_mask),
+                    attn_heads,
+                )
+                .unwrap()
+            });
+        });
+        g_attn.bench_function("gpu_tiled_kv", |bencher| {
+            bencher.iter(|| {
+                attention_gpu(
+                    &ctx,
+                    black_box(&attn_q),
+                    black_box(&attn_k),
+                    black_box(&attn_v),
+                    black_box(&attn_mask),
+                    attn_heads,
+                )
+                .unwrap()
+            });
+        });
+        g_attn.finish();
     }
 
     let routes: Vec<RouteDefinition> = (0..64)

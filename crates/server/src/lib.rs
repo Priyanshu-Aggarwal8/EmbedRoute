@@ -85,6 +85,16 @@ pub struct ServerConfig {
     pub model_name: String,
     pub batch_max_size: usize,
     pub batch_window_ms: u64,
+    #[serde(default)]
+    pub query_prefix: Option<String>,
+    #[serde(default)]
+    pub document_prefix: Option<String>,
+    #[serde(default)]
+    pub exact_cache_capacity: Option<usize>,
+    #[serde(default)]
+    pub semantic_cache_capacity: Option<usize>,
+    #[serde(default)]
+    pub semantic_cache_threshold: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,7 +103,36 @@ pub struct RoutesManifest {
     pub exact_cache_capacity: Option<usize>,
     pub semantic_cache_capacity: Option<usize>,
     pub semantic_cache_threshold: Option<f32>,
+    #[serde(default)]
+    pub query_prefix: Option<String>,
+    #[serde(default)]
+    pub document_prefix: Option<String>,
     pub routes: Vec<RouteDefinition>,
+}
+
+pub fn apply_matryoshka(
+    vectors: Vec<Vec<f32>>,
+    dimensions: Option<usize>,
+    model_dim: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let Some(target) = dimensions else {
+        return Ok(vectors);
+    };
+    if target == 0 || target > model_dim {
+        return Err(format!(
+            "dimensions {target} must be between 1 and model dimension {model_dim}"
+        ));
+    }
+    Ok(vectors
+        .into_iter()
+        .map(|v| {
+            if target == v.len() {
+                v
+            } else {
+                embedroute_core::l2_normalize_cpu(&v[..target])
+            }
+        })
+        .collect())
 }
 
 pub fn parse_weight_precision(raw: &str) -> Result<WeightPrecision, ServerError> {
@@ -129,6 +168,17 @@ pub fn resolve_model_config(cfg: &ServerConfig) -> Result<ModelConfig, ServerErr
             nc.pooling = p;
         }
         Ok(ModelConfig::Nomic(nc))
+    } else if cfg
+        .arch
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("roberta"))
+    {
+        let mut bc = BertConfig::bge_small_en_v1_5();
+        bc.max_position_embeddings = 514;
+        bc.type_vocab_size = 1;
+        bc.position_offset = 2;
+        bc.pooling = cfg.pooling.unwrap_or(PoolingStrategy::Mean);
+        Ok(ModelConfig::Bert(bc))
     } else {
         let mut bc = BertConfig::bge_small_en_v1_5();
         if let Some(p) = cfg.pooling {
@@ -167,6 +217,8 @@ pub fn build_router_from_manifest(
             .unwrap_or_else(|| "fallback".to_string()),
         exact_cache_capacity: manifest.exact_cache_capacity.unwrap_or(1024),
         normalize_cache_keys: true,
+        query_prefix: manifest.query_prefix,
+        document_prefix: manifest.document_prefix,
     };
     let mut router = SemanticRouter::new(embedder.clone(), manifest.routes, router_cfg)?;
     if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
@@ -204,7 +256,22 @@ fn build_components_with_weights(
     );
 
     let manifest_bytes = std::fs::read(&cfg.routes_path)?;
-    let manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
+    let mut manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
+    if cfg.query_prefix.is_some() {
+        manifest.query_prefix = cfg.query_prefix.clone();
+    }
+    if cfg.document_prefix.is_some() {
+        manifest.document_prefix = cfg.document_prefix.clone();
+    }
+    if cfg.exact_cache_capacity.is_some() {
+        manifest.exact_cache_capacity = cfg.exact_cache_capacity;
+    }
+    if cfg.semantic_cache_capacity.is_some() {
+        manifest.semantic_cache_capacity = cfg.semantic_cache_capacity;
+    }
+    if cfg.semantic_cache_threshold.is_some() {
+        manifest.semantic_cache_threshold = cfg.semantic_cache_threshold;
+    }
     let (router, _) = build_router_from_manifest(&embedder, manifest)?;
 
     Ok((router, embedder))

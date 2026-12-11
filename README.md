@@ -4,7 +4,7 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 ## Goals
 
-- Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
+- Run Transformer embedding models (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`, `nomic-embed-text-v1.5`, `roberta` / `xlm-roberta`) across AMD, Apple Silicon, NVIDIA, and CPU Vulkan adapters without CUDA lock-in.
 - Keep every tensor operation explicit and readable: flat row-major `f32` storage (plus optional packed `f16` linear weights), CPU golden references, and differential tests enforcing `1e-4` parity against `wgpu` compute shaders.
 - Serve batched OpenAI-compatible HTTP (`/v1/embeddings`, `/v1/route`, `/v1/routes/reload`, `/v1/models`, `/metrics`, `/healthz`) via `axum` and gRPC (`embedroute.v1.EmbedRouteService`: `Embed`, `Route`, `RouteBatch`) via `tonic` with an L1 exact cache, optional L1.5 semantic cache, L2 cosine-similarity route matrix, and an automatic micro-batcher.
 
@@ -12,7 +12,7 @@ Hardware-agnostic GPU embedding and semantic routing server in Rust and WGSL (`w
 
 | Crate | Purpose |
 | --- | --- |
-| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece, BPE & Unigram (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders (`BERT` and fused `Wqkv` `NomicBert`), and CPU golden math ops |
+| `embedroute-core` (`crates/core`) | Contiguous `Tensor` types, WordPiece, BPE & Unigram (`vocab.txt` / `tokenizer.json`) tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders (`BERT`, `RoBERTa`/`XLM-RoBERTa`, and fused `Wqkv` `NomicBert`), and CPU golden math ops |
 | `embedroute-gpu` (`crates/gpu-kernels`) | `wgpu` device/queue management, 16 WGSL compute shaders, batched `GpuBertModel`, `GpuNomicModel` (`F32` / `F16Packed` / `F16Auto`), `GpuCosineScorer`, and `naga` validation |
 | `embedroute-router` (`crates/router`) | Route manifest, L1 exact cache, optional L1.5 semantic query cache, and CPU/GPU L2 cosine + Top-K lookup |
 | `embedroute-server` (`crates/server`) | `axum` HTTP, `tonic` gRPC, coalescing micro-batcher, Prometheus metrics, and `tracing` |
@@ -38,12 +38,17 @@ export EMBEDROUTE_POOLING=cls                  # cls or mean (overrides config d
 export EMBEDROUTE_MAX_SEQ_LEN=128              # default: 128
 export EMBEDROUTE_BATCH_MAX_SIZE=32            # coalescing micro-batch limit (<= 1 disables)
 export EMBEDROUTE_BATCH_WINDOW_MS=2            # micro-batch coalescing window in ms
+export EMBEDROUTE_QUERY_PREFIX=""              # optional prefix for route queries (e.g. "search_query: ")
+export EMBEDROUTE_DOC_PREFIX=""                # optional prefix for route utterances (e.g. "search_document: ")
+export EMBEDROUTE_EXACT_CACHE_CAP=1024         # optional L1 exact cache capacity override
+export EMBEDROUTE_SEMANTIC_CACHE_CAP=0         # optional L1.5 semantic cache capacity override
+export EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD=0.96
 export EMBEDROUTE_HTTP_ADDR=0.0.0.0:8080
 export EMBEDROUTE_GRPC_ADDR=0.0.0.0:50051
 cargo run -p embedroute-server --release
 ```
 
-A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` when loading a Nomic checkpoint without `config.json`.
+A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`, or `EMBEDROUTE_ARCH=nomic` / `roberta` when loading checkpoints without `config.json`. HTTP `POST /v1/embeddings` and gRPC `Embed` also support OpenAI-compatible Matryoshka `dimensions` truncation + L2 re-normalization.
 
 ### Docker
 
@@ -71,6 +76,7 @@ Measured via `cargo bench -p embedroute-benches --bench kernels` on an `NVIDIA G
 | `768`-dim `6L` encoder (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
 | `768`-dim `6L` encoder (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
 | `768`-dim `6L` encoder (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
+| Shared-KV FlashAttention (`seq512`, `768`-dim) | `159.12 ms` | `36.86 ms` | `4.32x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
 | Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
@@ -93,6 +99,7 @@ cargo install naga-cli --locked --version 31.0.1
 ## Documentation
 
 - [Architecture overview](ARCHITECTURE.md)
+- [Roadmap to 1.0.0](ROADMAP.md)
 - [Domain glossary](GLOSSARY.md)
 - [Architecture decision records](docs/adr)
 - [Tracer-bullet tickets](docs/tickets)

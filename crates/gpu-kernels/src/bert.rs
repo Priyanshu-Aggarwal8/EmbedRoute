@@ -634,7 +634,9 @@ impl GpuBertModel {
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let padded = pack_padded_batch(
             batch,
-            self.config.max_position_embeddings,
+            self.config
+                .max_position_embeddings
+                .saturating_sub(self.config.position_offset),
             self.config.vocab_size,
         )?;
         let total_tokens_usize = padded.batch_size * padded.max_seq;
@@ -679,13 +681,15 @@ impl GpuBertModel {
             0,
             bytemuck::cast_slice(&padded.padded_mask),
         );
+        let pos_offset = u32::try_from(self.config.position_offset)
+            .map_err(|_| GpuError::LengthOverflow(self.config.position_offset))?;
         ctx.queue.write_buffer(
             &cache.emb_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
                 a: seq_len,
                 b: hidden,
-                _pad0: 0,
+                _pad0: pos_offset,
                 _pad1: 0,
             }),
         );

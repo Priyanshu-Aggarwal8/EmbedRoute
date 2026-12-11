@@ -25,6 +25,8 @@ pub struct BertConfig {
     pub type_vocab_size: usize,
     pub layer_norm_eps: f32,
     pub pooling: PoolingStrategy,
+    #[serde(default)]
+    pub position_offset: usize,
 }
 
 impl BertConfig {
@@ -39,6 +41,7 @@ impl BertConfig {
             type_vocab_size: 2,
             layer_norm_eps: 1e-12,
             pooling: PoolingStrategy::Cls,
+            position_offset: 0,
         }
     }
 
@@ -52,6 +55,12 @@ impl BertConfig {
             return Err(CoreError::InvalidConfig(format!(
                 "hidden_size {} not divisible by num_attention_heads {}",
                 self.hidden_size, self.num_attention_heads
+            )));
+        }
+        if self.max_position_embeddings <= self.position_offset {
+            return Err(CoreError::InvalidConfig(format!(
+                "max_position_embeddings {} must exceed position_offset {}",
+                self.max_position_embeddings, self.position_offset
             )));
         }
         Ok(())
@@ -110,6 +119,7 @@ impl BertWeights {
             &[
                 "embeddings.word_embeddings.weight",
                 "bert.embeddings.word_embeddings.weight",
+                "roberta.embeddings.word_embeddings.weight",
             ],
             &[config.vocab_size, h],
         )?;
@@ -118,24 +128,34 @@ impl BertWeights {
             &[
                 "embeddings.position_embeddings.weight",
                 "bert.embeddings.position_embeddings.weight",
+                "roberta.embeddings.position_embeddings.weight",
             ],
             &[config.max_position_embeddings, h],
         )?;
-        let token_type_embeddings = load_tensor(
+        let token_type_embeddings = match load_tensor_optional(
             &st,
             &[
                 "embeddings.token_type_embeddings.weight",
                 "bert.embeddings.token_type_embeddings.weight",
+                "roberta.embeddings.token_type_embeddings.weight",
             ],
             &[config.type_vocab_size, h],
-        )?;
+        )? {
+            Some(t) => t,
+            None => Tensor::from_slice(
+                &vec![0.0_f32; config.type_vocab_size.max(1) * h],
+                vec![config.type_vocab_size.max(1), h],
+            )?,
+        };
         let emb_ln_gamma = load_tensor(
             &st,
             &[
                 "embeddings.LayerNorm.weight",
                 "bert.embeddings.LayerNorm.weight",
+                "roberta.embeddings.LayerNorm.weight",
                 "embeddings.LayerNorm.gamma",
                 "bert.embeddings.LayerNorm.gamma",
+                "roberta.embeddings.LayerNorm.gamma",
             ],
             &[h],
         )?;
@@ -144,8 +164,10 @@ impl BertWeights {
             &[
                 "embeddings.LayerNorm.bias",
                 "bert.embeddings.LayerNorm.bias",
+                "roberta.embeddings.LayerNorm.bias",
                 "embeddings.LayerNorm.beta",
                 "bert.embeddings.LayerNorm.beta",
+                "roberta.embeddings.LayerNorm.beta",
             ],
             &[h],
         )?;
@@ -155,13 +177,15 @@ impl BertWeights {
             let load_linear = |suffix: &str, out_dim: usize, in_dim: usize| {
                 let c1 = format!("encoder.layer.{idx}.{suffix}");
                 let c2 = format!("bert.encoder.layer.{idx}.{suffix}");
-                let raw = load_tensor(&st, &[&c1, &c2], &[out_dim, in_dim])?;
+                let c3 = format!("roberta.encoder.layer.{idx}.{suffix}");
+                let raw = load_tensor(&st, &[&c1, &c2, &c3], &[out_dim, in_dim])?;
                 transpose_2d_cpu(&raw)
             };
             let load_vec = |suffix: &str, len: usize| {
                 let c1 = format!("encoder.layer.{idx}.{suffix}");
                 let c2 = format!("bert.encoder.layer.{idx}.{suffix}");
-                load_tensor(&st, &[&c1, &c2], &[len])
+                let c3 = format!("roberta.encoder.layer.{idx}.{suffix}");
+                load_tensor(&st, &[&c1, &c2, &c3], &[len])
             };
 
             layers.push(BertLayerWeights {
@@ -207,10 +231,10 @@ impl BertWeights {
                 right: attention_mask.len(),
             });
         }
-        if seq_len > self.config.max_position_embeddings {
+        if seq_len + self.config.position_offset > self.config.max_position_embeddings {
             return Err(CoreError::InvalidConfig(format!(
-                "seq_len {seq_len} exceeds max_position_embeddings {}",
-                self.config.max_position_embeddings
+                "seq_len {seq_len} + position_offset {} exceeds max_position_embeddings {}",
+                self.config.position_offset, self.config.max_position_embeddings
             )));
         }
 
@@ -228,8 +252,9 @@ impl BertWeights {
                     self.config.vocab_size
                 )));
             }
+            let pos_idx = t + self.config.position_offset;
             let w_row = &word_data[tok_idx * h..(tok_idx + 1) * h];
-            let p_row = &pos_data[t * h..(t + 1) * h];
+            let p_row = &pos_data[pos_idx * h..(pos_idx + 1) * h];
             let dst = &mut emb[t * h..(t + 1) * h];
             for d in 0..h {
                 dst[d] = w_row[d] + p_row[d] + type_row[d];
@@ -562,6 +587,7 @@ mod tests {
             type_vocab_size: 2,
             layer_norm_eps: 1e-12,
             pooling: PoolingStrategy::Mean,
+            position_offset: 0,
         };
         let bytes = build_synthetic_bert_safetensors(&cfg);
         let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
@@ -589,5 +615,52 @@ mod tests {
         let st = SafeTensors::deserialize(&archive).unwrap();
         let loaded = load_tensor(&st, &["w"], &[2, 2]).unwrap();
         assert_eq!(loaded.as_slice(), &vals);
+    }
+
+    #[test]
+    fn roberta_prefix_and_position_offset_shift_embeddings() {
+        let cfg = BertConfig {
+            vocab_size: 24,
+            hidden_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            max_position_embeddings: 18,
+            type_vocab_size: 1,
+            layer_norm_eps: 1e-5,
+            pooling: PoolingStrategy::Cls,
+            position_offset: 2,
+        };
+        let raw_bytes = build_synthetic_bert_safetensors(&cfg);
+        let st = SafeTensors::deserialize(&raw_bytes).unwrap();
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        for (name, view) in st.tensors() {
+            if name == "embeddings.token_type_embeddings.weight" {
+                continue;
+            }
+            owned.push((
+                format!("roberta.{name}"),
+                view.shape().to_vec(),
+                view.data().to_vec(),
+            ));
+        }
+        let mut map = HashMap::new();
+        for (name, shape, data) in &owned {
+            map.insert(
+                name.clone(),
+                TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+            );
+        }
+        let roberta_bytes = serialize(&map, None).unwrap();
+        let roberta = BertWeights::from_safetensors_bytes(&roberta_bytes, cfg.clone()).unwrap();
+        let mut zero_cfg = cfg;
+        zero_cfg.position_offset = 0;
+        let zero_roberta = BertWeights::from_safetensors_bytes(&roberta_bytes, zero_cfg).unwrap();
+        let shifted_emb = roberta.forward_cpu(&[0, 5, 2], &[1, 1, 1]).unwrap();
+        let unshifted_emb = zero_roberta.forward_cpu(&[0, 5, 2], &[1, 1, 1]).unwrap();
+        assert!(crate::max_abs_diff(&shifted_emb, &unshifted_emb).unwrap() > 1e-3);
+        let norm: f32 = shifted_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+        assert!(roberta.forward_cpu(&[2; 17], &[1; 17]).is_err());
     }
 }

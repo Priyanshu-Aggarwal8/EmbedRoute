@@ -22,6 +22,8 @@ use crate::backend::BertEmbedder;
 pub struct GrpcEmbedRequest {
     pub input: Vec<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -200,14 +202,25 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
                     "input must contain at least one string",
                 ));
             }
+            let model_dim = embedder.dim();
+            if let Some(d) = payload.dimensions
+                && (d == 0 || d > model_dim)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "dimensions {d} must be between 1 and model dimension {model_dim}"
+                )));
+            }
+            let dimensions = payload.dimensions;
             let model = payload
                 .model
                 .unwrap_or_else(|| embedder.model_name().to_string());
             let embeddings = tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = payload.input.iter().map(String::as_str).collect();
-                embedder
+                let vectors = embedder
                     .embed_batch(&refs)
-                    .map_err(|e| Status::internal(e.to_string()))
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                crate::apply_matryoshka(vectors, dimensions, model_dim)
+                    .map_err(Status::invalid_argument)
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))??;

@@ -12,7 +12,7 @@ use embedroute_router::{RouteDecision, SemanticRouter, TextEmbedder};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::BertEmbedder;
-use crate::{HotRouter, RoutesManifest, build_router_from_manifest};
+use crate::{HotRouter, RoutesManifest, apply_matryoshka, build_router_from_manifest};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -61,6 +61,8 @@ impl EmbeddingInput {
 pub struct EmbeddingsRequest {
     pub input: EmbeddingInput,
     pub model: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -229,12 +231,17 @@ async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let r = state
-        .router
-        .current()
-        .ok()
+    let rt_opt = state.router.current().ok();
+    let r = rt_opt
+        .as_ref()
         .and_then(|rt| rt.stats().ok())
         .unwrap_or_default();
+    let utterances = rt_opt.as_ref().map_or(0, |rt| rt.num_utterances());
+    let hit_ratio = if r.total_requests == 0 {
+        0.0
+    } else {
+        (r.l1_hits + r.l1_5_hits) as f64 / r.total_requests as f64
+    };
     let e = state.embedder.stats();
     let body = format!(
         "# TYPE embedroute_router_requests_total counter\n\
@@ -249,6 +256,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          embedroute_router_l1_entries {}\n\
          # TYPE embedroute_router_l1_5_entries gauge\n\
          embedroute_router_l1_5_entries {}\n\
+         # TYPE embedroute_router_utterances gauge\n\
+         embedroute_router_utterances {}\n\
+         # TYPE embedroute_router_cache_hit_ratio gauge\n\
+         embedroute_router_cache_hit_ratio {:.6}\n\
          # TYPE embedroute_batches_total counter\n\
          embedroute_batches_total {}\n\
          # TYPE embedroute_vectors_total counter\n\
@@ -261,6 +272,8 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         r.misses,
         r.l1_entries,
         r.l1_5_entries,
+        utterances,
+        hit_ratio,
         e.batches_total,
         e.vectors_total,
         e.embed_duration_seconds,
@@ -301,6 +314,19 @@ async fn embeddings(
         ));
     }
 
+    let dimensions = req.dimensions;
+    let model_dim = state.embedder.dim();
+    if let Some(d) = dimensions
+        && (d == 0 || d > model_dim)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("dimensions {d} must be between 1 and model dimension {model_dim}"),
+            }),
+        ));
+    }
+
     let model = req
         .model
         .unwrap_or_else(|| state.embedder.model_name().to_string());
@@ -309,7 +335,7 @@ async fn embeddings(
     let (data, total_tokens) = tokio::task::spawn_blocking(move || {
         let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
         let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-        let vectors = embedder.embed_batch(&refs).map_err(|err| {
+        let raw_vectors = embedder.embed_batch(&refs).map_err(|err| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
@@ -317,6 +343,8 @@ async fn embeddings(
                 }),
             )
         })?;
+        let vectors = apply_matryoshka(raw_vectors, dimensions, model_dim)
+            .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
         let items = vectors
             .into_iter()
             .enumerate()

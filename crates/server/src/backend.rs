@@ -134,6 +134,11 @@ impl BertEmbedder {
         match weights {
             ModelWeights::Bert(bert) => {
                 let dim = bert.config.hidden_size;
+                let arch = if bert.config.position_offset > 0 {
+                    "roberta"
+                } else {
+                    "bert"
+                };
                 if !force_cpu
                     && let Ok(ctx) = GpuContext::new()
                     && let Ok(model) =
@@ -146,7 +151,7 @@ impl BertEmbedder {
                         tokenizer,
                         max_seq_len,
                         dim,
-                        arch: "bert",
+                        arch,
                         precision: precision_str,
                         model_name,
                         adapter_name,
@@ -160,7 +165,7 @@ impl BertEmbedder {
                     tokenizer,
                     max_seq_len,
                     dim,
-                    arch: "bert",
+                    arch,
                     precision: "f32",
                     model_name,
                     adapter_name: "cpu-golden".to_string(),

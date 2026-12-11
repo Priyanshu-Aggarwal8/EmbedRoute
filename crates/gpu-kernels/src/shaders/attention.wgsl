@@ -1,4 +1,6 @@
 const WG_SIZE: u32 = 64u;
+const TILE_D: u32 = 32u;
+const STRIDE_D: u32 = 33u;
 
 struct Params {
     seq_len: u32,
@@ -14,9 +16,11 @@ struct Params {
 @group(0) @binding(4) var<storage, read> mask: array<u32>;
 @group(0) @binding(5) var<storage, read_write> out: array<f32>;
 
+var<workgroup> wg_q: array<f32, 256>;
 var<workgroup> wg_scores: array<f32, 64>;
 var<workgroup> wg_red: array<f32, 64>;
 var<workgroup> wg_out: array<f32, 256>;
+var<workgroup> wg_kv: array<f32, 2112>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -32,6 +36,7 @@ fn main(
     let scale = inverseSqrt(f32(params.head_dim));
 
     for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
+        wg_q[d] = q[q_base + d];
         wg_out[d] = 0.0;
     }
     var running_m: f32 = -1e30;
@@ -39,16 +44,36 @@ fn main(
     workgroupBarrier();
 
     for (var tile_start: u32 = 0u; tile_start < params.seq_len; tile_start = tile_start + WG_SIZE) {
+        let tile_count = min(WG_SIZE, params.seq_len - tile_start);
         let ki = tile_start + tid;
-        var score: f32 = -1e30;
-        if (ki < params.seq_len && mask[token_base + ki] != 0u) {
-            let k_base = (token_base + ki) * params.hidden_size + head_offset;
-            var dot: f32 = 0.0;
-            for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-                dot = dot + q[q_base + d] * k[k_base + d];
+        let key_valid = ki < params.seq_len && mask[token_base + ki] != 0u;
+        var dot: f32 = 0.0;
+
+        for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {
+            let chunk_d = min(TILE_D, params.head_dim - d_start);
+            let total_elems = tile_count * chunk_d;
+            for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
+                let tok = idx / chunk_d;
+                let dl = idx % chunk_d;
+                let k_tok = token_base + tile_start + tok;
+                wg_kv[tok * STRIDE_D + dl] = select(
+                    0.0,
+                    k[k_tok * params.hidden_size + head_offset + d_start + dl],
+                    mask[k_tok] != 0u,
+                );
             }
-            score = dot * scale;
+            workgroupBarrier();
+
+            if (key_valid) {
+                let row_off = tid * STRIDE_D;
+                for (var dl: u32 = 0u; dl < chunk_d; dl = dl + 1u) {
+                    dot = dot + wg_q[d_start + dl] * wg_kv[row_off + dl];
+                }
+            }
+            workgroupBarrier();
         }
+
+        let score = select(-1e30, dot * scale, key_valid);
         wg_scores[tid] = score;
         wg_red[tid] = score;
         workgroupBarrier();
@@ -64,7 +89,7 @@ fn main(
         workgroupBarrier();
 
         var p: f32 = 0.0;
-        if (ki < params.seq_len && mask[token_base + ki] != 0u) {
+        if (key_valid) {
             p = exp(score - m_new);
         }
         wg_scores[tid] = p;
@@ -79,7 +104,6 @@ fn main(
         }
         let tile_l = wg_red[0];
         let alpha = select(exp(running_m - m_new), 0.0, running_m < -1e20);
-        let tile_count = min(WG_SIZE, params.seq_len - tile_start);
 
         for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
             var acc = wg_out[d] * alpha;

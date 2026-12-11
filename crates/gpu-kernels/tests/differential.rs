@@ -184,9 +184,12 @@ fn layer_norm_matches_cpu_golden_across_widths() {
 fn attention_matches_cpu_golden_with_mask() {
     let ctx = shared_ctx();
 
-    for (seq_len, hidden, heads, active) in
-        [(5_usize, 16_usize, 4_usize, 3_usize), (70, 384, 12, 65)]
-    {
+    for (seq_len, hidden, heads, active) in [
+        (5_usize, 16_usize, 4_usize, 3_usize),
+        (70, 384, 12, 65),
+        (256, 768, 12, 200),
+        (512, 768, 12, 420),
+    ] {
         let q_data: Vec<f32> = (0..seq_len * hidden)
             .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
             .collect();
@@ -364,6 +367,7 @@ fn bert_forward_matches_cpu_golden_from_safetensors() {
             type_vocab_size: 2,
             layer_norm_eps: 1e-12,
             pooling,
+            position_offset: 0,
         };
         let bytes = synthetic_safetensors(&cfg);
         let weights = BertWeights::from_safetensors_bytes(&bytes, cfg.clone()).unwrap();
@@ -635,6 +639,7 @@ fn bert_f16_packed_reduces_weight_bytes_and_preserves_cosine_similarity() {
         type_vocab_size: 2,
         layer_norm_eps: 1e-12,
         pooling: PoolingStrategy::Cls,
+        position_offset: 0,
     };
     let bytes = synthetic_safetensors(&cfg);
     let weights = BertWeights::from_safetensors_bytes(&bytes, cfg.clone()).unwrap();
@@ -676,6 +681,7 @@ fn bert_batch_matches_cpu_golden_across_f32_and_f16() {
         type_vocab_size: 2,
         layer_norm_eps: 1e-12,
         pooling: PoolingStrategy::Mean,
+        position_offset: 0,
     };
     let bytes = synthetic_safetensors(&cfg);
     let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
@@ -830,6 +836,7 @@ fn bert_f16_auto_preserves_cosine_similarity() {
         type_vocab_size: 2,
         layer_norm_eps: 1e-12,
         pooling: PoolingStrategy::Mean,
+        position_offset: 0,
     };
     let bytes = synthetic_safetensors(&cfg);
     let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
@@ -845,4 +852,52 @@ fn bert_f16_auto_preserves_cosine_similarity() {
         cos_sim > 0.999,
         "expected F16Auto cos_sim > 0.999, got {cos_sim}"
     );
+}
+
+#[test]
+fn roberta_forward_matches_cpu_golden_with_position_offset() {
+    let ctx = shared_ctx();
+    let cfg = BertConfig {
+        vocab_size: 64,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_position_embeddings: 34,
+        type_vocab_size: 1,
+        layer_norm_eps: 1e-5,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 2,
+    };
+    let raw_bytes = synthetic_safetensors(&cfg);
+    let st = safetensors::SafeTensors::deserialize(&raw_bytes).unwrap();
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, view) in st.tensors() {
+        owned.push((
+            format!("roberta.{name}"),
+            view.shape().to_vec(),
+            view.data().to_vec(),
+        ));
+    }
+    let mut map = HashMap::new();
+    for (name, shape, data) in &owned {
+        map.insert(
+            name.clone(),
+            TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+        );
+    }
+    let bytes = serialize(&map, None).unwrap();
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+    let batch = [
+        (&[0_u32, 7, 15, 2, 1][..], &[1_u32, 1, 1, 1, 0][..]),
+        (&[0_u32, 9, 12, 2][..], &[1_u32, 1, 1, 1][..]),
+    ];
+    let expected = weights.forward_batch_cpu(&batch).unwrap();
+    let gpu = GpuBertModel::from_weights(&ctx, &weights).unwrap();
+    let actual = gpu.forward_batch(&ctx, &batch).unwrap();
+    for (exp, act) in expected.iter().zip(actual.iter()) {
+        let diff = max_abs_diff(exp, act).unwrap();
+        assert!(diff <= TOLERANCE, "roberta diff={diff} > {TOLERANCE}");
+    }
 }

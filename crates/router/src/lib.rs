@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -44,6 +45,10 @@ pub struct RouterConfig {
     pub fallback_route: String,
     pub exact_cache_capacity: usize,
     pub normalize_cache_keys: bool,
+    #[serde(default)]
+    pub query_prefix: Option<String>,
+    #[serde(default)]
+    pub document_prefix: Option<String>,
 }
 
 impl Default for RouterConfig {
@@ -52,7 +57,16 @@ impl Default for RouterConfig {
             fallback_route: "fallback".to_string(),
             exact_cache_capacity: 1024,
             normalize_cache_keys: true,
+            query_prefix: None,
+            document_prefix: None,
         }
+    }
+}
+
+fn apply_prefix<'a>(prefix: Option<&str>, text: &'a str) -> Cow<'a, str> {
+    match prefix {
+        Some(p) if !p.is_empty() => Cow::Owned(format!("{p}{text}")),
+        _ => Cow::Borrowed(text),
     }
 }
 
@@ -206,7 +220,7 @@ impl SemanticRouter {
             });
         }
 
-        let mut utterance_texts: Vec<&str> = Vec::new();
+        let mut utterance_texts: Vec<Cow<'_, str>> = Vec::new();
         let mut utterance_route_idx = Vec::new();
 
         for (route_idx, route) in routes.iter().enumerate() {
@@ -222,12 +236,13 @@ impl SemanticRouter {
                 });
             }
             for utterance in &route.utterances {
-                utterance_texts.push(utterance.as_str());
+                utterance_texts.push(apply_prefix(config.document_prefix.as_deref(), utterance));
                 utterance_route_idx.push(route_idx);
             }
         }
 
-        let embedded = embedder.embed_batch(&utterance_texts)?;
+        let utterance_refs: Vec<&str> = utterance_texts.iter().map(Cow::as_ref).collect();
+        let embedded = embedder.embed_batch(&utterance_refs)?;
         if embedded.len() != utterance_texts.len() {
             return Err(RouterError::EmbedFailed(format!(
                 "batch embed returned {} vectors for {} utterances",
@@ -468,7 +483,12 @@ impl SemanticRouter {
             return Ok(out.into_iter().flatten().collect());
         }
 
-        let embedded = self.embedder.embed_batch(&miss_queries)?;
+        let prefixed_queries: Vec<Cow<'_, str>> = miss_queries
+            .iter()
+            .map(|q| apply_prefix(self.config.query_prefix.as_deref(), q))
+            .collect();
+        let query_refs: Vec<&str> = prefixed_queries.iter().map(Cow::as_ref).collect();
+        let embedded = self.embedder.embed_batch(&query_refs)?;
         if embedded.len() != miss_queries.len() {
             return Err(RouterError::EmbedFailed(format!(
                 "batch embed returned {} vectors for {} queries",
@@ -881,5 +901,59 @@ mod tests {
         assert_eq!(decision.top_k[0].route, "billing");
         assert!(decision.top_k[0].score >= decision.top_k[1].score);
         assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn query_and_document_prefixes_apply_on_init_and_miss_without_polluting_cache_key() {
+        use std::sync::Mutex;
+
+        struct RecordingEmbedder {
+            seen: Mutex<Vec<String>>,
+        }
+
+        impl TextEmbedder for RecordingEmbedder {
+            fn dim(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                self.seen.lock().unwrap().push(text.to_string());
+                if text.contains("invoice") {
+                    Ok(vec![1.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 1.0])
+                }
+            }
+        }
+
+        let embedder = Arc::new(RecordingEmbedder {
+            seen: Mutex::new(Vec::new()),
+        });
+        let routes = vec![RouteDefinition {
+            name: "billing".to_string(),
+            utterances: vec!["invoice".to_string()],
+            threshold: 0.9,
+        }];
+        let cfg = RouterConfig {
+            query_prefix: Some("search_query: ".to_string()),
+            document_prefix: Some("search_document: ".to_string()),
+            ..Default::default()
+        };
+        let router = SemanticRouter::new(embedder.clone(), routes, cfg).unwrap();
+
+        let first = router.route("invoice").unwrap();
+        assert!(first.matched);
+        assert!(!first.cache_hit);
+        let second = router.route("invoice").unwrap();
+        assert!(second.cache_hit);
+
+        let recorded = embedder.seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "search_document: invoice".to_string(),
+                "search_query: invoice".to_string(),
+            ]
+        );
     }
 }
