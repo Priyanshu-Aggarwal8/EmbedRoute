@@ -1,0 +1,13 @@
+[package]
+name = "embedroute-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Semantic routing engine with L1 exact cache and L2 cosine similarity lookup."
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

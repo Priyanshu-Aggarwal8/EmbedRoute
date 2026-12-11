@@ -1,0 +1,18 @@
+[package]
+name = "embedroute-benches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+embedroute-core.workspace = true
+embedroute-gpu.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "kernels"
+path = "kernels.rs"
+harness = false

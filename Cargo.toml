@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/gpu-kernels",
+    "crates/router",
+    "crates/server",
+    "benches",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Priyanshu-Aggarwal8/EmbedRoute"
+authors = ["Priyanshu Aggarwal"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+embedroute-core = { path = "crates/core" }
+embedroute-gpu = { path = "crates/gpu-kernels" }
+wgpu = "31.0.1"
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1.0.3"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+criterion = "0.8.2"

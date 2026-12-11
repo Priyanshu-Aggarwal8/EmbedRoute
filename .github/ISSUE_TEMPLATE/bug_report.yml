@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a kernel mismatch, panic, or routing bug in EmbedRoute
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and actual output.
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: GPU backend and OS
+      description: "Example: Vulkan (RADV) on Linux, Metal on macOS M3, DX12 on Windows, or Mesa Lavapipe"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact command or test case to reproduce the failure.
+    validations:
+      required: true

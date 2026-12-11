@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  clippy-and-naga:
+    name: Clippy and Naga WGSL validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Install naga-cli
+        run: cargo install naga-cli --locked --version 31.0.1
+      - name: Validate WGSL shaders to SPIR-V, MSL, and HLSL
+        run: |
+          mkdir -p target/naga-out
+          for shader in crates/gpu-kernels/src/shaders/*.wgsl; do
+            name=$(basename "$shader" .wgsl)
+            echo "Validating $shader"
+            naga "$shader" "target/naga-out/${name}.spv" "target/naga-out/${name}.metal" "target/naga-out/${name}.hlsl"
+          done
+
+  test-vulkan-lavapipe:
+    name: Workspace tests (Linux Mesa Lavapipe Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Lavapipe Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+          vulkaninfo --summary
+      - name: Run workspace tests on Vulkan
+        env:
+          WGPU_BACKEND: vulkan
+        run: cargo test --workspace
+
+  test-macos-metal:
+    name: Workspace tests (macOS Metal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on Metal
+        env:
+          WGPU_BACKEND: metal
+        run: cargo test --workspace

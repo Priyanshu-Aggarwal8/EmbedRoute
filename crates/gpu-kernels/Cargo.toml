@@ -1,0 +1,20 @@
+[package]
+name = "embedroute-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Hardware-agnostic wgpu compute kernels and naga WGSL validators for EmbedRoute."
+
+[dependencies]
+embedroute-core.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
