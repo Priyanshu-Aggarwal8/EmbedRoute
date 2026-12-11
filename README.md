@@ -25,13 +25,13 @@ Configure model weights, WordPiece vocabulary, and route manifest via environmen
 ```bash
 export EMBEDROUTE_MODEL=/path/to/model.safetensors
 export EMBEDROUTE_VOCAB=/path/to/vocab.txt
-export EMBEDROUTE_ROUTES=/path/to/routes.json
+export EMBEDROUTE_ROUTES=examples/routes.json
 export EMBEDROUTE_HTTP_ADDR=0.0.0.0:8080
 export EMBEDROUTE_GRPC_ADDR=0.0.0.0:50051
 cargo run -p embedroute-server --release
 ```
 
-Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`.
+A starter manifest is included at [examples/routes.json](examples/routes.json). Set `EMBEDROUTE_BACKEND=cpu` to force the CPU golden reference backend instead of `wgpu`.
 
 ## Quick check
 

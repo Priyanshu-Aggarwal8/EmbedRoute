@@ -1,0 +1,33 @@
+{
+  "fallback_route": "general",
+  "exact_cache_capacity": 1024,
+  "routes": [
+    {
+      "name": "billing",
+      "threshold": 0.65,
+      "utterances": [
+        "How do I update my credit card or billing address?",
+        "Download my latest invoice and payment receipt",
+        "Cancel my subscription and request a refund"
+      ]
+    },
+    {
+      "name": "gpu_compute",
+      "threshold": 0.65,
+      "utterances": [
+        "Compile WGSL compute shaders with Naga for Vulkan and Metal",
+        "Optimize tiled matrix multiplication workgroup shared memory",
+        "Debug wgpu storage buffer alignment and pipeline barriers"
+      ]
+    },
+    {
+      "name": "auth_security",
+      "threshold": 0.65,
+      "utterances": [
+        "Reset my account password and enable two-factor authentication",
+        "Rotate API keys and revoke expired access tokens",
+        "Configure OAuth2 login scopes and session timeouts"
+      ]
+    }
+  ]
+}

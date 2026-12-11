@@ -4,6 +4,7 @@ use embedroute_core::{CoreError, Tensor, TensorShape};
 use crate::{GpuContext, GpuError, buffer, dispatch};
 
 const TILE_SIZE: u32 = 16;
+const REG_TILE_SIZE: u32 = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -103,7 +104,7 @@ pub fn matmul_bias_gpu(
         "matmul-bias",
         wgpu::include_wgsl!("../shaders/matmul_bias.wgsl"),
         &[&params_buf, &a_buf, &b_buf, &bias_buf, &c_buf],
-        [n.div_ceil(TILE_SIZE), m.div_ceil(TILE_SIZE), 1],
+        [n.div_ceil(REG_TILE_SIZE), m.div_ceil(REG_TILE_SIZE), 1],
     );
 
     let data = buffer::readback_f32(ctx, &c_buf, out_len)?;

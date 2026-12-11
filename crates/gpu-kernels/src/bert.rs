@@ -7,7 +7,7 @@ use crate::{
     GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
 };
 
-const TILE_SIZE: u32 = 16;
+const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 
 #[repr(C)]
