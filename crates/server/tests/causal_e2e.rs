@@ -12,7 +12,9 @@ use embedroute_gpu::{GpuCausalDecoder, GpuContext, WeightPrecision};
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter};
 use embedroute_server::ModelRegistry;
 use embedroute_server::backend::BertEmbedder;
-use embedroute_server::http::{AppState, ChatCompletionsResponse, build_http_router};
+use embedroute_server::http::{
+    AppState, ChatCompletionsResponse, RerankResponse, build_http_router,
+};
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tower::ServiceExt;
 
@@ -424,6 +426,196 @@ async fn continuous_scheduler_concurrent_chat_and_json_response_format_work() {
     );
     let _: serde_json::Value =
         serde_json::from_str(content).expect("json_object response should parse as valid JSON");
+}
+
+#[tokio::test]
+async fn colbert_maxsim_rerank_speculative_and_pipeline_e2e() {
+    let cfg = ModernBertConfig {
+        vocab_size: 32,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let weights =
+        ModernBertWeights::from_safetensors_bytes(&synthetic_qwen2_gqa_bytes(&cfg), cfg).unwrap();
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "vocab": {
+                "[PAD]": 0,
+                "[UNK]": 1,
+                "[CLS]": 2,
+                "[SEP]": 3,
+                "vulkan": 4,
+                "shader": 5,
+                "baking": 6,
+                "cake": 7,
+                "compute": 8,
+                "gpu": 9
+            }
+        }
+    })
+    .to_string();
+    let tok = Arc::new(AnyTokenizer::from_tokenizer_json_str(&tok_json).unwrap());
+
+    let spec_embedder = Arc::new(
+        BertEmbedder::from_model_weights(
+            ModelWeights::ModernBert(Box::new(weights.clone())),
+            tok.clone(),
+            64,
+            "qwen2-spec",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap()
+        .with_draft_weights(&weights, 3, WeightPrecision::F32)
+        .unwrap(),
+    );
+
+    let pipe_embedder = Arc::new(
+        BertEmbedder::from_model_weights(
+            ModelWeights::ModernBert(Box::new(weights.clone())),
+            tok,
+            64,
+            "qwen2-pipe",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap()
+        .with_pipeline_adapters(&weights, WeightPrecision::F32, &["0", "0"])
+        .unwrap(),
+    );
+
+    let routes = vec![RouteDefinition {
+        name: "gpu".to_string(),
+        utterances: vec!["vulkan shader".to_string()],
+        threshold: 0.5,
+    }];
+    let router = Arc::new(
+        SemanticRouter::new(spec_embedder.clone(), routes, RouterConfig::default()).unwrap(),
+    );
+    let registry = ModelRegistry::new(spec_embedder.clone());
+    registry.register("qwen2-pipe", pipe_embedder).unwrap();
+    let app = build_http_router(AppState::new(router, spec_embedder).with_registry(registry));
+
+    let maxsim_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-spec",
+                        "query": "vulkan shader",
+                        "documents": ["baking cake", "vulkan compute gpu"],
+                        "strategy": "maxsim"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(maxsim_resp.status(), StatusCode::OK);
+    let maxsim_body: RerankResponse = serde_json::from_slice(
+        &axum::body::to_bytes(maxsim_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(maxsim_body.results.len(), 2);
+    assert_eq!(maxsim_body.results[0].index, 1);
+
+    let bad_strategy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-spec",
+                        "query": "vulkan shader",
+                        "documents": ["vulkan compute gpu"],
+                        "strategy": "unknown"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_strategy.status(), StatusCode::BAD_REQUEST);
+
+    let spec_chat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-spec",
+                        "messages": [{"role": "user", "content": "vulkan gpu"}],
+                        "max_tokens": 4,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec_chat.status(), StatusCode::OK);
+
+    let pipe_chat = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-pipe",
+                        "messages": [{"role": "user", "content": "vulkan gpu"}],
+                        "max_tokens": 4,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pipe_chat.status(), StatusCode::OK);
+    let spec_parsed: ChatCompletionsResponse = serde_json::from_slice(
+        &axum::body::to_bytes(spec_chat.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pipe_parsed: ChatCompletionsResponse = serde_json::from_slice(
+        &axum::body::to_bytes(pipe_chat.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        spec_parsed.choices[0].message.content,
+        pipe_parsed.choices[0].message.content
+    );
 }
 
 #[test]

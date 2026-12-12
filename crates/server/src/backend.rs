@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 
 use embedroute_core::{
     BertWeights, JsonMaskState, ModelWeights, ModernBertWeights, NomicWeights, RerankHead,
-    SamplingParams, TokenBatch, Tokenizer, sample_next_token,
+    SamplingParams, TokenBatch, Tokenizer, l2_normalize_cpu, maxsim_cpu, sample_next_token,
 };
 use embedroute_gpu::{
     DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer,
-    GpuModernBertModel, GpuNomicModel, WeightPrecision,
+    GpuModernBertModel, GpuNomicModel, PipelineCausalDecoder, SpeculativeDecoder, WeightPrecision,
+    maxsim_gpu,
 };
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
@@ -32,6 +33,8 @@ enum ComputeEngine {
     ModernBertGpu(Box<(Arc<GpuContext>, GpuModernBertModel)>),
     ModernBertCpu(Box<ModernBertWeights>),
 }
+
+type HiddenBatchOutput = (Vec<Vec<f32>>, Option<Arc<GpuContext>>);
 
 impl ComputeEngine {
     fn run_batch(&self, slices: &[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> {
@@ -71,6 +74,71 @@ impl ComputeEngine {
             ComputeEngine::ModernBertCpu(weights) => weights
                 .forward_batch_cpu_with_norm(slices, normalize)
                 .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn run_hidden_batch_with_ctx(
+        &self,
+        slices: &[(&[u32], &[u32])],
+    ) -> Result<HiddenBatchOutput, String> {
+        match self {
+            ComputeEngine::BertGpu(inner) => {
+                let (ctx, model) = &**inner;
+                let seqs = model
+                    .forward_hidden_batch(ctx, slices)
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, Some(ctx.clone())))
+            }
+            ComputeEngine::BertCpu(weights) => {
+                let seqs = slices
+                    .iter()
+                    .map(|(ids, mask)| {
+                        weights
+                            .forward_hidden_cpu(ids, mask)
+                            .map(|t| t.as_slice().to_vec())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, None))
+            }
+            ComputeEngine::NomicGpu(inner) => {
+                let (ctx, model) = &**inner;
+                let seqs = model
+                    .forward_hidden_batch(ctx, slices)
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, Some(ctx.clone())))
+            }
+            ComputeEngine::NomicCpu(weights) => {
+                let seqs = slices
+                    .iter()
+                    .map(|(ids, mask)| {
+                        weights
+                            .forward_hidden_cpu(ids, mask)
+                            .map(|t| t.as_slice().to_vec())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, None))
+            }
+            ComputeEngine::ModernBertGpu(inner) => {
+                let (ctx, model) = &**inner;
+                let seqs = model
+                    .forward_hidden_batch(ctx, slices)
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, Some(ctx.clone())))
+            }
+            ComputeEngine::ModernBertCpu(weights) => {
+                let seqs = slices
+                    .iter()
+                    .map(|(ids, mask)| {
+                        weights
+                            .forward_hidden_cpu(ids, mask)
+                            .map(|t| t.as_slice().to_vec())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                Ok((seqs, None))
+            }
         }
     }
 }
@@ -133,7 +201,10 @@ struct CausalScheduler {
 
 impl CausalScheduler {
     fn new(ctx: Arc<GpuContext>, decoder: GpuCausalDecoder) -> Self {
-        let decoder = Arc::new(decoder);
+        Self::from_shared(ctx, Arc::new(decoder))
+    }
+
+    fn from_shared(ctx: Arc<GpuContext>, decoder: Arc<GpuCausalDecoder>) -> Self {
         let (tx, rx) = mpsc::channel::<ScheduledChatJob>();
         let worker_ctx = ctx.clone();
         let worker_dec = decoder.clone();
@@ -270,6 +341,8 @@ impl CausalScheduler {
 enum CausalEngine {
     Gpu(Box<CausalScheduler>),
     Cpu(Box<ModernBertWeights>),
+    Pipeline(Box<PipelineCausalDecoder>),
+    Speculative(Box<(SpeculativeDecoder, CausalScheduler)>),
 }
 
 pub struct BertEmbedder {
@@ -685,16 +758,145 @@ impl BertEmbedder {
         Ok(out)
     }
 
+    pub fn with_draft_weights(
+        mut self,
+        draft_weights: &ModernBertWeights,
+        draft_k: usize,
+        draft_precision: WeightPrecision,
+    ) -> Result<Self, RouterError> {
+        let Some(dec) = &self.decoder else {
+            return Err(RouterError::EmbedFailed(
+                "with_draft_weights requires a causal decoder".to_string(),
+            ));
+        };
+        if let CausalEngine::Gpu(sched) = &**dec {
+            let draft_dec = Arc::new(
+                GpuCausalDecoder::from_weights_with_precision(
+                    &sched.ctx,
+                    draft_weights,
+                    draft_precision,
+                )
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?,
+            );
+            let spec = SpeculativeDecoder::new(
+                sched.ctx.clone(),
+                draft_dec,
+                sched.ctx.clone(),
+                sched.decoder.clone(),
+                draft_k,
+            )
+            .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+            let target_sched =
+                CausalScheduler::from_shared(sched.ctx.clone(), sched.decoder.clone());
+            self.decoder = Some(Arc::new(CausalEngine::Speculative(Box::new((
+                spec,
+                target_sched,
+            )))));
+        }
+        Ok(self)
+    }
+
+    pub fn with_pipeline_adapters(
+        mut self,
+        weights: &ModernBertWeights,
+        precision: WeightPrecision,
+        selectors: &[&str],
+    ) -> Result<Self, RouterError> {
+        if !weights.config.is_causal || selectors.len() < 2 {
+            return Ok(self);
+        }
+        let mut ctxs = Vec::with_capacity(selectors.len());
+        for sel in selectors {
+            let ctx = GpuContext::from_adapter_selector(Some(sel))
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+            ctxs.push(Arc::new(ctx));
+        }
+        let pipeline = PipelineCausalDecoder::from_weights(&ctxs, weights, precision)
+            .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+        self.adapter_name = pipeline
+            .shards()
+            .iter()
+            .map(|s| s.adapter_name())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        self.decoder = Some(Arc::new(CausalEngine::Pipeline(Box::new(pipeline))));
+        Ok(self)
+    }
+
     pub fn rerank(
         &self,
         query: &str,
         documents: &[String],
         top_n: Option<usize>,
     ) -> Result<Vec<(usize, f32)>, RouterError> {
+        self.rerank_with_strategy(query, documents, top_n, None)
+    }
+
+    pub fn rerank_with_strategy(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_n: Option<usize>,
+        strategy: Option<&str>,
+    ) -> Result<Vec<(usize, f32)>, RouterError> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        let mut ranked: Vec<(usize, f32)> = if let Some(head) = &self.rerank_head {
+        let use_maxsim = strategy.is_some_and(|s| s.eq_ignore_ascii_case("maxsim"));
+        let mut ranked: Vec<(usize, f32)> = if use_maxsim {
+            let mut batches = Vec::with_capacity(documents.len() + 1);
+            batches.push(self.tokenizer.encode(query, self.max_seq_len));
+            for doc in documents {
+                batches.push(self.tokenizer.encode(doc, self.max_seq_len));
+            }
+            let slices: Vec<(&[u32], &[u32])> = batches
+                .iter()
+                .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
+                .collect();
+            let (raw_seqs, maybe_ctx) = self
+                .engine
+                .run_hidden_batch_with_ctx(&slices)
+                .map_err(RouterError::EmbedFailed)?;
+            let dim = self.dim;
+            let norm_tokens = |flat: &[f32]| -> Vec<f32> {
+                let mut out = Vec::with_capacity(flat.len());
+                for chunk in flat.chunks_exact(dim) {
+                    out.extend_from_slice(&l2_normalize_cpu(chunk));
+                }
+                out
+            };
+            let q_toks = norm_tokens(&raw_seqs[0]);
+            let q_len = q_toks.len() / dim;
+            let doc_vecs: Vec<Vec<f32>> = raw_seqs[1..].iter().map(|d| norm_tokens(d)).collect();
+            let doc_lens: Vec<usize> = doc_vecs.iter().map(|v| v.len() / dim).collect();
+            let max_doc_len = doc_lens.iter().copied().max().unwrap_or(1).max(1);
+            let mut docs_flat = vec![0.0_f32; doc_vecs.len() * max_doc_len * dim];
+            for (idx, vec) in doc_vecs.iter().enumerate() {
+                let dst =
+                    &mut docs_flat[idx * max_doc_len * dim..idx * max_doc_len * dim + vec.len()];
+                dst.copy_from_slice(vec);
+            }
+            let scores = if let Some(ctx) = maybe_ctx {
+                maxsim_gpu(
+                    &ctx,
+                    &q_toks,
+                    q_len,
+                    &docs_flat,
+                    &doc_lens,
+                    max_doc_len,
+                    dim,
+                )
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+            } else {
+                maxsim_cpu(&q_toks, q_len, &docs_flat, &doc_lens, max_doc_len, dim)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+            };
+            scores
+                .into_iter()
+                .enumerate()
+                .map(|(idx, s)| (idx, ((s + 1.0) * 0.5).clamp(0.0, 1.0)))
+                .collect()
+        } else if let Some(head) = &self.rerank_head {
             let pairs: Vec<TokenBatch> = documents
                 .iter()
                 .map(|doc| self.tokenizer.encode_pair(query, doc, self.max_seq_len))
@@ -785,6 +987,30 @@ impl BertEmbedder {
                 .map(|p| weights.generate_cpu(p, sampling, eos))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| RouterError::EmbedFailed(e.to_string()))?,
+            CausalEngine::Pipeline(pipe) => encoded_prompts
+                .iter()
+                .map(|p| pipe.generate(p, sampling, eos))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?,
+            CausalEngine::Speculative(inner) => {
+                let (spec, sched) = &**inner;
+                if sampling.temperature <= 0.0 {
+                    encoded_prompts
+                        .iter()
+                        .map(|p| {
+                            spec.generate(p, sampling.max_tokens, eos)
+                                .map(|(ids, _)| ids)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+                } else {
+                    let refs: Vec<&[u32]> = encoded_prompts.iter().map(Vec::as_slice).collect();
+                    sched
+                        .decoder
+                        .generate_batch(&sched.ctx, &refs, sampling, eos)
+                        .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+                }
+            }
         };
         Ok(encoded_prompts
             .into_iter()
@@ -838,6 +1064,8 @@ impl BertEmbedder {
         let vocab_size = match &**decoder {
             CausalEngine::Gpu(sched) => sched.decoder.config().vocab_size,
             CausalEngine::Cpu(weights) => weights.config.vocab_size,
+            CausalEngine::Pipeline(_) => self.dim.max(1),
+            CausalEngine::Speculative(inner) => inner.1.decoder.config().vocab_size,
         };
         let vocab_pieces = if force_json {
             Some(self.cached_vocab_pieces(vocab_size))
@@ -864,32 +1092,64 @@ impl BertEmbedder {
             prev_text = next_text;
             cont
         };
+        let run_scheduled = |sched: &CausalScheduler,
+                             prompt_ids: Vec<u32>,
+                             vocab_pieces: Option<Arc<Vec<String>>>,
+                             json_mask: Option<JsonMaskState>,
+                             emit: &mut dyn FnMut(u32) -> bool|
+         -> Result<(), RouterError> {
+            let (token_tx, token_rx) = mpsc::channel();
+            sched
+                .tx
+                .send(ScheduledChatJob {
+                    prompt_ids,
+                    sampling,
+                    eos_token_id: eos,
+                    vocab_pieces,
+                    json_mask,
+                    token_tx,
+                })
+                .map_err(|_| RouterError::EmbedFailed("causal scheduler stopped".to_string()))?;
+            while let Ok(msg) = token_rx.recv() {
+                match msg {
+                    Ok(Some(id)) => {
+                        if !emit(id) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => return Err(RouterError::EmbedFailed(err)),
+                }
+            }
+            Ok(())
+        };
         match &**decoder {
             CausalEngine::Gpu(sched) => {
-                let (token_tx, token_rx) = mpsc::channel();
-                sched
-                    .tx
-                    .send(ScheduledChatJob {
-                        prompt_ids,
-                        sampling,
-                        eos_token_id: eos,
-                        vocab_pieces,
-                        json_mask,
-                        token_tx,
-                    })
-                    .map_err(|_| {
-                        RouterError::EmbedFailed("causal scheduler stopped".to_string())
-                    })?;
-                while let Ok(msg) = token_rx.recv() {
-                    match msg {
-                        Ok(Some(id)) => {
-                            if !emit_token(id) {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => return Err(RouterError::EmbedFailed(err)),
+                run_scheduled(sched, prompt_ids, vocab_pieces, json_mask, &mut emit_token)?;
+            }
+            CausalEngine::Pipeline(pipe) => {
+                let generated = pipe
+                    .generate(&prompt_ids, sampling, eos)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+                for id in generated {
+                    if !emit_token(id) {
+                        break;
                     }
+                }
+            }
+            CausalEngine::Speculative(inner) => {
+                let (spec, sched) = &**inner;
+                if sampling.temperature <= 0.0 && json_mask.is_none() {
+                    let (generated, _) = spec
+                        .generate(&prompt_ids, sampling.max_tokens, eos)
+                        .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+                    for id in generated {
+                        if !emit_token(id) {
+                            break;
+                        }
+                    }
+                } else {
+                    run_scheduled(sched, prompt_ids, vocab_pieces, json_mask, &mut emit_token)?;
                 }
             }
             CausalEngine::Cpu(weights) => {

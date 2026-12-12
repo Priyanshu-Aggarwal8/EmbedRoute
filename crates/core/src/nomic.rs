@@ -239,6 +239,20 @@ impl NomicWeights {
         attention_mask: &[u32],
         normalize: bool,
     ) -> Result<Vec<f32>, CoreError> {
+        let hidden = self.forward_hidden_cpu(input_ids, attention_mask)?;
+        let pooled = pool_cpu(&hidden, attention_mask, self.config.pooling)?;
+        if normalize {
+            Ok(l2_normalize_cpu(&pooled))
+        } else {
+            Ok(pooled)
+        }
+    }
+
+    pub fn forward_hidden_cpu(
+        &self,
+        input_ids: &[u32],
+        attention_mask: &[u32],
+    ) -> Result<Tensor, CoreError> {
         let seq_len = input_ids.len();
         if seq_len == 0 || attention_mask.len() != seq_len {
             return Err(CoreError::LengthMismatch {
@@ -323,12 +337,7 @@ impl NomicWeights {
             )?;
         }
 
-        let pooled = pool_cpu(&hidden, attention_mask, self.config.pooling)?;
-        if normalize {
-            Ok(l2_normalize_cpu(&pooled))
-        } else {
-            Ok(pooled)
-        }
+        Ok(hidden)
     }
 
     pub fn forward_batch_cpu(

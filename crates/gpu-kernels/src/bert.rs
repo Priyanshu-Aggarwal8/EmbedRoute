@@ -384,6 +384,7 @@ struct ScratchCache {
     pos_buf: wgpu::Buffer,
     seq_idx_buf: wgpu::Buffer,
     cu_seqlens_buf: wgpu::Buffer,
+    token_hidden_buf: wgpu::Buffer,
     pooled_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     emb_params: wgpu::Buffer,
@@ -599,6 +600,7 @@ impl ScratchCache {
             pos_buf,
             seq_idx_buf,
             cu_seqlens_buf,
+            token_hidden_buf: hidden_a,
             pooled_buf,
             staging_buf,
             emb_params,
@@ -801,7 +803,17 @@ impl GpuBertModel {
         normalize: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         run_chunked_batch(batch, |chunk| {
-            self.forward_batch_chunk(ctx, chunk, normalize)
+            self.forward_batch_chunk(ctx, chunk, normalize, false)
+        })
+    }
+
+    pub fn forward_hidden_batch(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        run_chunked_batch(batch, |chunk| {
+            self.forward_batch_chunk(ctx, chunk, false, true)
         })
     }
 
@@ -810,6 +822,7 @@ impl GpuBertModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
         normalize: bool,
+        return_tokens: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let varlen = pack_varlen_batch(
             batch,
@@ -1034,6 +1047,22 @@ impl GpuBertModel {
                 &bgs.ffn_res_ln,
                 [total_tokens, 1, 1],
             );
+        }
+
+        if return_tokens {
+            ctx.queue.submit(Some(encoder.finish()));
+            let flat = buffer::readback_f32(
+                ctx,
+                &cache.token_hidden_buf,
+                total_tokens_usize * self.config.hidden_size,
+            )?;
+            let mut out = Vec::with_capacity(varlen.batch_size);
+            for w in varlen.cu_seqlens.windows(2) {
+                let s = (w[0] as usize) * self.config.hidden_size;
+                let e = (w[1] as usize) * self.config.hidden_size;
+                out.push(flat[s..e].to_vec());
+            }
+            return Ok(out);
         }
 
         self.kernels.pool_l2.encode_bound(

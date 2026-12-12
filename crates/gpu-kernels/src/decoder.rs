@@ -792,11 +792,45 @@ impl GpuCausalDecoder {
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, prompt_ids.len())?.to_vec();
-        let res = self.run_prefill_step(ctx, s, prompt_ids, &table, false);
+        let res = self.run_prefill_step(ctx, s, prompt_ids, &table, 1, false);
         s.alloc.free_seq(seq_id);
         match res? {
             StepOutput::Logits(v) => Ok(v),
             StepOutput::ArgmaxIds(_) => unreachable!("use_argmax=false returns Logits"),
+        }
+    }
+
+    pub fn verify_trailing_argmax_gpu(
+        &self,
+        ctx: &GpuContext,
+        tokens: &[u32],
+        trailing_count: usize,
+    ) -> Result<Vec<u32>, GpuError> {
+        let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
+        let s = &mut *session;
+        self.validate_prompt(tokens, s.max_seq_len)?;
+        if trailing_count == 0
+            || trailing_count > tokens.len()
+            || trailing_count > s.max_decode_batch
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "verify_trailing_argmax count {trailing_count} invalid for len {} / batch cap {}",
+                tokens.len(),
+                s.max_decode_batch
+            ))
+            .into());
+        }
+        let needed_blocks = tokens.len().div_ceil(KV_PAGE_SIZE);
+        s.prefix_cache
+            .evict_lru_for_pages(&mut s.alloc, needed_blocks);
+        let seq_id = s.next_seq_id;
+        s.next_seq_id += 1;
+        let table = s.alloc.allocate_for_seq(seq_id, tokens.len())?.to_vec();
+        let res = self.run_prefill_step(ctx, s, tokens, &table, trailing_count, true);
+        s.alloc.free_seq(seq_id);
+        match res? {
+            StepOutput::ArgmaxIds(ids) => Ok(ids),
+            StepOutput::Logits(_) => unreachable!("use_argmax=true returns ArgmaxIds"),
         }
     }
 
@@ -1119,7 +1153,7 @@ impl GpuCausalDecoder {
         };
 
         let step_res = if shared_blocks == 0 {
-            self.run_prefill_step(ctx, s, prompt_ids, &table, use_gpu_argmax)
+            self.run_prefill_step(ctx, s, prompt_ids, &table, 1, use_gpu_argmax)
         } else {
             let start_pos = shared_blocks * KV_PAGE_SIZE;
             let mut last_out = None;
@@ -1213,9 +1247,11 @@ impl GpuCausalDecoder {
         session: &mut DecoderSessionState,
         tokens: &[u32],
         block_table: &[usize],
+        trailing_rows: usize,
         use_gpu_argmax: bool,
     ) -> Result<StepOutput, GpuError> {
         let num_tokens_usize = tokens.len();
+        let trailing = trailing_rows.clamp(1, num_tokens_usize.min(session.max_decode_batch));
         let positions: Vec<u32> = (0..num_tokens_usize).map(|i| i as u32).collect();
         let slots: Vec<u32> = (0..num_tokens_usize)
             .map(|p| {
@@ -1240,7 +1276,7 @@ impl GpuCausalDecoder {
             bytemuck::cast_slice(&cu_seqlens),
         );
 
-        self.write_common_uniforms(ctx, session, num_tokens_usize, 1);
+        self.write_common_uniforms(ctx, session, num_tokens_usize, trailing);
         ctx.queue.write_buffer(
             &session.attn_varlen_params,
             0,
@@ -1266,15 +1302,15 @@ impl GpuCausalDecoder {
         self.encode_transformer_stack(&mut encoder, session, num_tokens_usize, 1, true);
 
         let row_bytes = (self.config.hidden_size * 4) as u64;
-        let last_offset = ((num_tokens_usize - 1) * self.config.hidden_size * 4) as u64;
+        let start_offset = ((num_tokens_usize - trailing) * self.config.hidden_size * 4) as u64;
         encoder.copy_buffer_to_buffer(
             &session.norm_buf,
-            last_offset,
+            start_offset,
             &session.last_norm_buf,
             0,
-            row_bytes,
+            row_bytes * trailing as u64,
         );
-        self.encode_lm_head_and_readback(ctx, session, encoder, 1, use_gpu_argmax)
+        self.encode_lm_head_and_readback(ctx, session, encoder, trailing, use_gpu_argmax)
     }
 
     fn dispatch_batched_decode_raw(

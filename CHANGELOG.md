@@ -2,6 +2,12 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [4.0.0] - 2026-12-12
+- **Split-K FlashDecoding (`attention_paged_splitk.wgsl` + `attention_paged_splitk_reduce.wgsl`):** Added two-stage Split-K KV partitioning across GPU compute units (`attention_paged_splitk_gpu`) with log-sum-exp partial rescaling matching `paged_attention_gqa_cpu` within `1e-4`.
+- **Pure-Rust GGUF Quantized Loader (`embedroute-core::gguf`):** Added zero-dependency GGUF v2/v3 parser supporting `F32`, `F16`, `Q8_0`, and `Q4_0` block-quantized tensors, GGUF metadata inference, and automatic detection in `load_model_weights_auto` alongside `.safetensors`.
+- **ColBERT Late-Interaction `MaxSim` (`maxsim.wgsl`) & Hybrid BM25+Dense `EMRTIDX3` Routing:** Added `forward_hidden_batch` across `GpuBertModel`/`GpuNomicModel`/`GpuModernBertModel`, `maxsim_gpu`/`maxsim_cpu`, `POST /v1/rerank` `strategy: "maxsim"`, plus BM25 sparse fusion (`RouterConfig.hybrid_alpha`, `EMBEDROUTE_HYBRID_ALPHA`) with backwards-compatible `EMRTIDX3` index snapshotting.
+- **Speculative Decoding & Multi-GPU Layer Pipeline Sharding:** Added `SpeculativeDecoder` (`verify_trailing_argmax_gpu` multi-token single-pass verification with `EMBEDROUTE_DRAFT_MODEL` server hook) and `PipelineCausalDecoder` (`crates/gpu-kernels/src/pipeline.rs`, `EMBEDROUTE_ADAPTERS` multi-adapter layer splitting), expanding the `naga`-validated WGSL shader suite to `32` kernels.
+
 ## [3.2.0] - 2026-12-12
 - **Iteration-Level Continuous Decode Batching (`CausalScheduler` & `generate_batch`):** Upgraded `GpuCausalDecoder` (`prefill_for_scheduler`, `step_batch_for_scheduler`, `generate_batch`) and `CausalEngine::Gpu` (`crates/server/src/backend.rs`) with an iteration-level continuous batch scheduler that admits new `/v1/chat/completions` JSON and SSE streams between decode steps and executes active sequences concurrently inside single batched `attention_paged` + `lm_head` passes.
 - **FP16 Packed KV-Cache Pages (`KvCachePrecision::F16` / `EMBEDROUTE_KV_CACHE=f16`):** Added `reshape_and_cache_f16.wgsl` (`pack2x16float`) and `attention_paged_f16.wgsl` (`unpack2x16float`) in core WGSL without requiring optional `SHADER_F16`, cutting KV-cache VRAM in half (`2x`) across Vulkan, Metal, and DX12.

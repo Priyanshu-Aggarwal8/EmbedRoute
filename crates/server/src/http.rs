@@ -182,6 +182,8 @@ pub struct RerankRequest {
     pub top_n: Option<usize>,
     #[serde(default)]
     pub return_documents: Option<bool>,
+    #[serde(default)]
+    pub strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -785,11 +787,23 @@ async fn rerank(
                 }),
             )
         })?;
+    if let Some(s) = req.strategy.as_deref()
+        && !s.eq_ignore_ascii_case("auto")
+        && !s.eq_ignore_ascii_case("maxsim")
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("unsupported rerank strategy '{s}', expected 'auto' or 'maxsim'"),
+            }),
+        ));
+    }
     let model = req
         .model
         .unwrap_or_else(|| embedder.model_name().to_string());
     let return_documents = req.return_documents.unwrap_or(false);
     let top_n = req.top_n;
+    let strategy = req.strategy;
     let query = req.query;
     let documents = req.documents;
 
@@ -799,14 +813,16 @@ async fn rerank(
                 .iter()
                 .map(|d| embedder.count_pair_tokens(&query, d))
                 .sum();
-            let ranked = embedder.rerank(&query, &documents, top_n).map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: err.to_string(),
-                    }),
-                )
-            })?;
+            let ranked = embedder
+                .rerank_with_strategy(&query, &documents, top_n, strategy.as_deref())
+                .map_err(|err| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: err.to_string(),
+                        }),
+                    )
+                })?;
             let items = ranked
                 .into_iter()
                 .map(|(index, relevance_score)| RerankResultItem {

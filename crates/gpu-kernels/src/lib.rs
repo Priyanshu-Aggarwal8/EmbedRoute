@@ -7,6 +7,8 @@ pub mod error;
 pub mod kernels;
 pub mod modernbert;
 pub mod nomic;
+pub mod pipeline;
+pub mod speculative;
 
 pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::GpuContext;
@@ -26,9 +28,10 @@ pub use kernels::matmul::{
     matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i4_gpu,
     matmul_bias_i8_gpu, matmul_gpu,
 };
+pub use kernels::maxsim::maxsim_gpu;
 pub use kernels::paged_attention::{
     attention_paged_f16_gpu, attention_paged_gpu, attention_paged_gqa_gpu,
-    reshape_and_cache_f16_gpu, reshape_and_cache_gpu,
+    attention_paged_splitk_gpu, reshape_and_cache_f16_gpu, reshape_and_cache_gpu,
 };
 pub use kernels::rope::rope_gpu;
 pub use kernels::softmax::softmax_gpu;
@@ -36,3 +39,5 @@ pub use kernels::swiglu::swiglu_gpu;
 pub use kernels::vec_add::vec_add_gpu;
 pub use modernbert::GpuModernBertModel;
 pub use nomic::GpuNomicModel;
+pub use pipeline::{PipelineCausalDecoder, PipelineShard};
+pub use speculative::{SpeculativeDecoder, SpeculativeStats};

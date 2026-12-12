@@ -11,6 +11,7 @@ use thiserror::Error;
 
 const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
 const INDEX_MAGIC_V2: &[u8; 8] = b"EMRTIDX2";
+const INDEX_MAGIC_V3: &[u8; 8] = b"EMRTIDX3";
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -59,6 +60,8 @@ pub struct RouterConfig {
     pub ivf_clusters: usize,
     #[serde(default)]
     pub ivf_nprobe: usize,
+    #[serde(default)]
+    pub hybrid_alpha: f32,
 }
 
 impl Default for RouterConfig {
@@ -71,6 +74,7 @@ impl Default for RouterConfig {
             document_prefix: None,
             ivf_clusters: 0,
             ivf_nprobe: 0,
+            hybrid_alpha: 0.0,
         }
     }
 }
@@ -149,7 +153,120 @@ fn route_manifest_fingerprint(
     if config.ivf_clusters > 0 {
         h = fnv1a_update(h, &(config.ivf_clusters as u64).to_le_bytes());
     }
+    if config.hybrid_alpha > 0.0 {
+        h = fnv1a_update(h, &config.hybrid_alpha.to_bits().to_le_bytes());
+    }
     h
+}
+
+fn tokenize_lexical(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 {
+                terms.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        terms.push(cur);
+    }
+    terms
+}
+
+#[derive(Debug, Clone)]
+struct SparseIndex {
+    idf: HashMap<String, f32>,
+    doc_tfs: Vec<HashMap<String, f32>>,
+    doc_lens: Vec<f32>,
+    avgdl: f32,
+}
+
+impl SparseIndex {
+    fn from_routes(routes: &[RouteDefinition]) -> Self {
+        let mut docs_tokens = Vec::new();
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut total_len = 0_usize;
+
+        for route in routes {
+            for utt in &route.utterances {
+                let toks = tokenize_lexical(utt);
+                total_len += toks.len();
+                let mut tf_map: HashMap<String, f32> = HashMap::new();
+                for tok in toks {
+                    *tf_map.entry(tok).or_insert(0.0) += 1.0;
+                }
+                for term in tf_map.keys() {
+                    *df.entry(term.clone()).or_insert(0) += 1;
+                }
+                docs_tokens.push(tf_map);
+            }
+        }
+
+        let n = docs_tokens.len().max(1) as f32;
+        let avgdl = (total_len as f32 / n).max(1.0);
+        let idf = df
+            .into_iter()
+            .map(|(term, count)| {
+                let c = count as f32;
+                let weight = (((n - c + 0.5) / (c + 0.5)) + 1.0).ln().max(0.0);
+                (term, weight)
+            })
+            .collect();
+        let doc_lens = docs_tokens
+            .iter()
+            .map(|m| m.values().sum::<f32>())
+            .collect();
+
+        Self {
+            idf,
+            doc_tfs: docs_tokens,
+            doc_lens,
+            avgdl,
+        }
+    }
+
+    fn score_query(&self, query: &str) -> Vec<f32> {
+        let q_terms = tokenize_lexical(query);
+        if q_terms.is_empty() || self.doc_tfs.is_empty() {
+            return vec![0.0; self.doc_tfs.len()];
+        }
+        let k1 = 1.5_f32;
+        let b = 0.75_f32;
+        let mut max_possible = 0.0_f32;
+        let mut uniq_q: Vec<(&str, f32)> = Vec::new();
+        for term in &q_terms {
+            if let Some(&w) = self.idf.get(term)
+                && !uniq_q.iter().any(|(t, _)| *t == term.as_str())
+            {
+                max_possible += w * (k1 + 1.0);
+                uniq_q.push((term.as_str(), w));
+            }
+        }
+        if max_possible <= 0.0 {
+            return vec![0.0; self.doc_tfs.len()];
+        }
+
+        self.doc_tfs
+            .iter()
+            .zip(self.doc_lens.iter())
+            .map(|(tf_map, &dl)| {
+                let mut sum = 0.0_f32;
+                let norm = k1 * (1.0 - b + b * (dl / self.avgdl));
+                for &(term, idf_w) in &uniq_q {
+                    if let Some(&tf) = tf_map.get(term) {
+                        sum += idf_w * ((tf * (k1 + 1.0)) / (tf + norm));
+                    }
+                }
+                (sum / max_possible).clamp(0.0, 1.0)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +502,7 @@ pub struct SemanticRouter {
     misses: AtomicU64,
     matrix_scorer: Option<Arc<dyn MatrixScorer>>,
     ivf: Option<IvfIndex>,
+    sparse: Option<SparseIndex>,
     default_top_k: usize,
 }
 
@@ -479,6 +597,7 @@ impl SemanticRouter {
         config: RouterConfig,
         ivf: Option<IvfIndex>,
     ) -> Self {
+        let sparse = (config.hybrid_alpha > 0.0).then(|| SparseIndex::from_routes(&routes));
         Self {
             embedder,
             routes,
@@ -493,6 +612,7 @@ impl SemanticRouter {
             misses: AtomicU64::new(0),
             matrix_scorer: None,
             ivf,
+            sparse,
             default_top_k: 0,
             config,
         }
@@ -509,7 +629,33 @@ impl SemanticRouter {
             route_manifest_fingerprint(model_tag, self.dim, &self.routes, &self.config);
         let num_utt = self.utterance_route_idx.len();
         let mut buf = Vec::with_capacity(48 + num_utt * 4 + self.utterance_matrix.len() * 4);
-        if let Some(ivf) = &self.ivf {
+        if self.config.hybrid_alpha > 0.0 {
+            let num_clusters = self.ivf.as_ref().map_or(0, |i| i.num_clusters);
+            let nprobe = self.ivf.as_ref().map_or(0, |i| i.nprobe);
+            buf.extend_from_slice(INDEX_MAGIC_V3);
+            buf.extend_from_slice(&fingerprint.to_le_bytes());
+            buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
+            buf.extend_from_slice(&(num_utt as u64).to_le_bytes());
+            buf.extend_from_slice(&(num_clusters as u64).to_le_bytes());
+            buf.extend_from_slice(&(nprobe as u64).to_le_bytes());
+            for &idx in &self.utterance_route_idx {
+                buf.extend_from_slice(&(idx as u32).to_le_bytes());
+            }
+            for &val in &self.utterance_matrix {
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            if let Some(ivf) = &self.ivf {
+                for &c in &ivf.centroids {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+                for bucket in &ivf.buckets {
+                    buf.extend_from_slice(&(bucket.len() as u32).to_le_bytes());
+                    for &u in bucket {
+                        buf.extend_from_slice(&(u as u32).to_le_bytes());
+                    }
+                }
+            }
+        } else if let Some(ivf) = &self.ivf {
             buf.extend_from_slice(INDEX_MAGIC_V2);
             buf.extend_from_slice(&fingerprint.to_le_bytes());
             buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
@@ -564,17 +710,23 @@ impl SemanticRouter {
         if bytes.len() < 32 {
             return None;
         }
+        let is_v3 = &bytes[0..8] == INDEX_MAGIC_V3;
         let is_v2 = &bytes[0..8] == INDEX_MAGIC_V2;
-        if !is_v2 && &bytes[0..8] != INDEX_MAGIC {
+        if !is_v3 && !is_v2 && &bytes[0..8] != INDEX_MAGIC {
             return None;
         }
         if is_v2 && config.ivf_clusters == 0 {
             return None;
         }
-        if !is_v2 && config.ivf_clusters > 0 && expected_route_idx.len() > config.ivf_clusters {
+        if !is_v2
+            && !is_v3
+            && config.ivf_clusters > 0
+            && expected_route_idx.len() > config.ivf_clusters
+        {
             return None;
         }
-        let header_len = if is_v2 { 48 } else { 32 };
+        let has_ivf_header = is_v2 || is_v3;
+        let header_len = if has_ivf_header { 48 } else { 32 };
         if bytes.len() < header_len {
             return None;
         }
@@ -590,7 +742,7 @@ impl SemanticRouter {
         let base_bytes = header_len
             .checked_add(saved_utt.checked_mul(4)?)?
             .checked_add(saved_utt.checked_mul(dim)?.checked_mul(4)?)?;
-        if bytes.len() < base_bytes || (!is_v2 && bytes.len() != base_bytes) {
+        if bytes.len() < base_bytes || (!has_ivf_header && bytes.len() != base_bytes) {
             return None;
         }
         for &expected_idx in &expected_route_idx {
@@ -610,54 +762,63 @@ impl SemanticRouter {
             offset += 4;
         }
 
-        let ivf = if is_v2 {
+        let ivf = if has_ivf_header {
             let num_clusters = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
             let saved_nprobe = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
-            let centroid_elems = num_clusters.checked_mul(dim)?;
-            let centroid_bytes = centroid_elems.checked_mul(4)?;
-            if offset + centroid_bytes > bytes.len() {
-                return None;
-            }
-            let mut centroids = Vec::with_capacity(centroid_elems);
-            for _ in 0..centroid_elems {
-                let v = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
-                if !v.is_finite() {
+            if num_clusters == 0 {
+                if offset != bytes.len() {
                     return None;
                 }
-                centroids.push(v);
-                offset += 4;
-            }
-            let mut buckets = Vec::with_capacity(num_clusters);
-            for _ in 0..num_clusters {
-                if offset + 4 > bytes.len() {
+                None
+            } else {
+                let centroid_elems = num_clusters.checked_mul(dim)?;
+                let centroid_bytes = centroid_elems.checked_mul(4)?;
+                if offset + centroid_bytes > bytes.len() {
                     return None;
                 }
-                let blen = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
-                offset += 4;
-                if offset + blen * 4 > bytes.len() {
-                    return None;
-                }
-                let mut bucket = Vec::with_capacity(blen);
-                for _ in 0..blen {
-                    let u = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
-                    if u >= saved_utt {
+                let mut centroids = Vec::with_capacity(centroid_elems);
+                for _ in 0..centroid_elems {
+                    let v = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+                    if !v.is_finite() {
                         return None;
                     }
-                    bucket.push(u);
+                    centroids.push(v);
                     offset += 4;
                 }
-                buckets.push(bucket);
+                let mut buckets = Vec::with_capacity(num_clusters);
+                for _ in 0..num_clusters {
+                    if offset + 4 > bytes.len() {
+                        return None;
+                    }
+                    let blen =
+                        u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+                    offset += 4;
+                    if offset + blen * 4 > bytes.len() {
+                        return None;
+                    }
+                    let mut bucket = Vec::with_capacity(blen);
+                    for _ in 0..blen {
+                        let u =
+                            u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+                        if u >= saved_utt {
+                            return None;
+                        }
+                        bucket.push(u);
+                        offset += 4;
+                    }
+                    buckets.push(bucket);
+                }
+                if offset != bytes.len() {
+                    return None;
+                }
+                let probe = config.ivf_nprobe.max(saved_nprobe).clamp(1, num_clusters);
+                Some(IvfIndex {
+                    centroids,
+                    num_clusters,
+                    nprobe: probe,
+                    buckets,
+                })
             }
-            if offset != bytes.len() {
-                return None;
-            }
-            let probe = config.ivf_nprobe.max(saved_nprobe).clamp(1, num_clusters);
-            Some(IvfIndex {
-                centroids,
-                num_clusters,
-                nprobe: probe,
-                buckets,
-            })
         } else {
             None
         };
@@ -707,6 +868,13 @@ impl SemanticRouter {
 
     pub fn with_default_top_k(mut self, top_k: usize) -> Self {
         self.default_top_k = top_k;
+        self
+    }
+
+    pub fn with_hybrid_alpha(mut self, alpha: f32) -> Self {
+        let clamped = alpha.clamp(0.0, 1.0);
+        self.config.hybrid_alpha = clamped;
+        self.sparse = (clamped > 0.0).then(|| SparseIndex::from_routes(&self.routes));
         self
     }
 
@@ -937,7 +1105,8 @@ impl SemanticRouter {
                 .read()
                 .map_err(|_| RouterError::CachePoisoned)?;
 
-            for (orig_idx, raw) in miss_indices.into_iter().zip(embedded) {
+            for (idx_in_miss, (orig_idx, raw)) in miss_indices.into_iter().zip(embedded).enumerate()
+            {
                 if raw.len() != self.dim {
                     return Err(RouterError::EmbeddingDimMismatch {
                         expected: self.dim,
@@ -961,7 +1130,7 @@ impl SemanticRouter {
                 } else {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     l2_indices.push(orig_idx);
-                    l2_vecs.push(query_vec);
+                    l2_vecs.push((miss_queries[idx_in_miss], query_vec));
                 }
             }
         }
@@ -970,28 +1139,51 @@ impl SemanticRouter {
             let num_utt = self.utterance_route_idx.len();
             let batch_scores = if let Some(ivf) = &self.ivf {
                 let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
-                for v in &l2_vecs {
+                for (_, v) in &l2_vecs {
                     flat.extend(ivf.score_query(&self.utterance_matrix, num_utt, self.dim, v));
                 }
                 flat
             } else if let Some(scorer) = &self.matrix_scorer {
                 let mut flat = Vec::with_capacity(l2_vecs.len() * self.dim);
-                for v in &l2_vecs {
+                for (_, v) in &l2_vecs {
                     flat.extend_from_slice(v);
                 }
                 scorer.score_queries(&flat, l2_vecs.len())?
             } else {
                 let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
-                for v in &l2_vecs {
+                for (_, v) in &l2_vecs {
                     flat.extend(self.cpu_utterance_scores(v));
                 }
                 flat
             };
 
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            for (pos, (orig_idx, query_vec)) in l2_indices.into_iter().zip(l2_vecs).enumerate() {
+            let alpha = self.config.hybrid_alpha.clamp(0.0, 1.0);
+            for (pos, (orig_idx, (raw_query, query_vec))) in
+                l2_indices.into_iter().zip(l2_vecs).enumerate()
+            {
                 let row = &batch_scores[pos * num_utt..(pos + 1) * num_utt];
-                let fresh = self.decision_from_utterance_scores(row, top_k, elapsed);
+                let blended_owned: Vec<f32>;
+                let final_row = if let Some(sparse) = &self.sparse
+                    && alpha > 0.0
+                {
+                    let sp = sparse.score_query(raw_query);
+                    blended_owned = row
+                        .iter()
+                        .zip(sp.iter())
+                        .map(|(&dense, &lexical)| {
+                            if dense.is_finite() {
+                                (1.0 - alpha) * dense + alpha * lexical
+                            } else {
+                                alpha * lexical
+                            }
+                        })
+                        .collect();
+                    blended_owned.as_slice()
+                } else {
+                    row
+                };
+                let fresh = self.decision_from_utterance_scores(final_row, top_k, elapsed);
                 new_exact.push((keys[orig_idx].clone(), fresh.clone()));
                 new_semantic.push((query_vec, fresh.clone()));
                 out[orig_idx] = Some(fresh);
@@ -1539,6 +1731,57 @@ mod tests {
         assert_eq!(reloaded.ivf_cluster_count(), 16);
         let dec = reloaded.route("query_11_test").unwrap();
         assert_eq!(dec.route, "cluster_11");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_dense_sparse_routing_rescues_lexical_matches_and_persists_emrtidx3() {
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let routes = vec![
+            RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["refund invoice discrepancy".to_string()],
+                threshold: 0.4,
+            },
+            RouteDefinition {
+                name: "ops".to_string(),
+                utterances: vec!["restart kubernetes pod".to_string()],
+                threshold: 0.4,
+            },
+        ];
+        let cfg = RouterConfig {
+            hybrid_alpha: 0.5,
+            exact_cache_capacity: 0,
+            ..Default::default()
+        };
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_hybrid_test_{}", std::process::id()));
+        let idx_path = dir.join("hybrid.idx");
+        let _ = std::fs::remove_file(&idx_path);
+
+        let (router, cached) = SemanticRouter::from_index_or_build(
+            embedder.clone(),
+            routes.clone(),
+            cfg.clone(),
+            Some(&idx_path),
+            "kw",
+        )
+        .unwrap();
+        assert!(!cached);
+        let bytes = std::fs::read(&idx_path).unwrap();
+        assert_eq!(&bytes[0..8], INDEX_MAGIC_V3);
+
+        let dec = router.route("kubernetes pod crash").unwrap();
+        assert!(dec.matched);
+        assert_eq!(dec.route, "ops");
+
+        let (reloaded, hit) =
+            SemanticRouter::from_index_or_build(embedder, routes, cfg, Some(&idx_path), "kw")
+                .unwrap();
+        assert!(hit);
+        let dec2 = reloaded.route("kubernetes pod crash").unwrap();
+        assert_eq!(dec2.route, "ops");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

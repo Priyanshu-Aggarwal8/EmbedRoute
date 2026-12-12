@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v3.0.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.0.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,16 +24,16 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v3.0.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.0.0`) |
 | --- | --- | --- |
-| **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe (`EMBEDROUTE_ADAPTER`) |
-| **Tokenizer runtime** | C++ `tokenizers` / Oniguruma bindings | Pure-Rust `WordPiece`, `BPE`, and `Unigram` Viterbi (with `decode`) |
-| **Weight precision** | FP32 / vendor-specific INT8 | `F32`, `F16Packed` (`2x`), `SHADER_F16`, `I8` (`4x`), and **`I4` (`8x` group-wise INT4)** |
-| **Attention & KV cache** | Static padded CUDA kernels | **`GQA`**, **Ragged `cu_seqlens` varlen**, and **vLLM-style `PagedAttention` + prefix sharing** |
-| **Semantic routing** | Separate app code + embedding HTTP roundtrip | Built-in **L1 exact (~200 ns) -> L1.5 semantic -> L2 / `IVF` (`6.82x`) GPU router** |
-| **OpenAI & streaming** | Separate serving runtimes | Unified **`/v1/embeddings`**, **`/v1/rerank`**, **`/v1/route`**, **`/v1/chat/completions` (SSE)**, & gRPC `EmbedStream` |
-| **Deployment footprint** | Multi-GB CUDA base images | Prebuilt single release binary + slim Vulkan/Metal runtime |
-| **Correctness guarantee** | Implicit framework kernels | All `25` WGSL shaders verified by `naga` (SPIR-V/MSL/HLSL) + CPU differential tests (`1e-4`) |
+| **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe (`EMBEDROUTE_ADAPTER` & multi-GPU `EMBEDROUTE_ADAPTERS`) |
+| **Tokenizer & format runtime** | C++ `tokenizers` / `llama.cpp` FFI | Pure-Rust `WordPiece`, `BPE`, `Unigram` Viterbi + **`safetensors` & zero-C++ `GGUF` (`Q8_0`/`Q4_0`/`F16`)** |
+| **Weight & KV precision** | FP32 / vendor-specific INT8 | `F32`, `F16Packed` (`2x`), `SHADER_F16`, `I8` (`4x`), **`I4` (`8x` INT4)** + **`EMBEDROUTE_KV_CACHE=f16` (`2x` KV)** |
+| **Attention & decode loop** | Static padded CUDA kernels | **`GQA`**, **Ragged `cu_seqlens`**, **Continuous Batched `PagedAttention`**, **Split-K FlashDecoding**, **Speculative Decode** |
+| **Semantic routing & rerank** | Separate app code + vector store | Built-in **L1 -> L1.5 -> L2 / `IVF` (`6.82x`) / Hybrid BM25+Dense (`EMRTIDX3`)** + **ColBERT `MaxSim` & Cross-Encoder** |
+| **OpenAI & streaming** | Separate serving runtimes | Unified **`/v1/embeddings`**, **`/v1/rerank`**, **`/v1/route`**, **`/v1/chat/completions` (SSE + `json_object`)**, & gRPC `EmbedStream` |
+| **Deployment footprint** | Multi-GB CUDA base images | Prebuilt single release binary + multi-arch GHCR Docker images |
+| **Correctness guarantee** | Implicit framework kernels | All `32` WGSL shaders verified by `naga` (SPIR-V/MSL/HLSL) + CPU differential tests (`1e-4`) |
 
 ---
 

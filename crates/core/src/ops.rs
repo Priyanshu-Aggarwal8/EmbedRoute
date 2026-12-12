@@ -702,6 +702,60 @@ pub fn argmax_vocab_cpu(logits: &[f32], rows: usize, cols: usize) -> Result<Vec<
     Ok(out)
 }
 
+pub fn maxsim_cpu(
+    q: &[f32],
+    q_len: usize,
+    docs: &[f32],
+    doc_lens: &[usize],
+    max_doc_len: usize,
+    dim: usize,
+) -> Result<Vec<f32>, CoreError> {
+    if q_len == 0 || dim == 0 || max_doc_len == 0 {
+        return Err(CoreError::InvalidConfig(
+            "maxsim_cpu requires non-zero q_len, max_doc_len, and dim".to_string(),
+        ));
+    }
+    if q.len() != q_len * dim {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: q_len * dim,
+            actual: q.len(),
+        });
+    }
+    let num_docs = doc_lens.len();
+    if docs.len() != num_docs * max_doc_len * dim {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: num_docs * max_doc_len * dim,
+            actual: docs.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(num_docs);
+    for (doc_id, &d_len) in doc_lens.iter().enumerate() {
+        if d_len > max_doc_len {
+            return Err(CoreError::InvalidConfig(format!(
+                "doc_len {d_len} exceeds max_doc_len {max_doc_len}"
+            )));
+        }
+        if d_len == 0 {
+            out.push(0.0);
+            continue;
+        }
+        let doc_base = doc_id * max_doc_len * dim;
+        let mut total = 0.0_f32;
+        for qt in 0..q_len {
+            let q_vec = &q[qt * dim..(qt + 1) * dim];
+            let mut best = f32::NEG_INFINITY;
+            for dt in 0..d_len {
+                let d_vec = &docs[doc_base + dt * dim..doc_base + (dt + 1) * dim];
+                let dot: f32 = q_vec.iter().zip(d_vec.iter()).map(|(a, b)| a * b).sum();
+                best = best.max(dot);
+            }
+            total += best;
+        }
+        out.push(total / q_len as f32);
+    }
+    Ok(out)
+}
+
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
     if a.len() != b.len() {
         return Err(CoreError::LengthMismatch {

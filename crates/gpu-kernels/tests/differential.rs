@@ -6,20 +6,20 @@ use embedroute_core::{
     ModernBertWeights, NomicConfig, NomicWeights, PagedBlockAllocator, PoolingStrategy,
     SamplingParams, Tensor, argmax_vocab_cpu, gelu_cpu, layer_norm_cpu, matmul_bias_cpu,
     matmul_bias_f16_cpu, matmul_bias_i4_cpu, matmul_bias_i8_cpu, matmul_cpu, max_abs_diff,
-    multi_head_attention_cpu, multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major,
-    pack_i4_matrix_row_major, pack_i8_matrix_row_major, paged_attention_cpu,
-    paged_attention_gqa_cpu, reshape_and_cache_cpu, residual_rms_norm_fused_cpu, rms_norm_cpu,
-    rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
+    maxsim_cpu, multi_head_attention_cpu, multi_head_attention_with_causal_cpu,
+    pack_f16_matrix_row_major, pack_i4_matrix_row_major, pack_i8_matrix_row_major,
+    paged_attention_cpu, paged_attention_gqa_cpu, reshape_and_cache_cpu,
+    residual_rms_norm_fused_cpu, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
     GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel,
-    WeightPrecision, argmax_vocab_gpu, attention_gpu, attention_gqa_with_causal_gpu,
-    attention_paged_f16_gpu, attention_paged_gpu, attention_paged_gqa_gpu,
-    attention_with_causal_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu,
-    matmul_bias_hw_f16_gpu, matmul_bias_i4_gpu, matmul_bias_i8_gpu, matmul_gpu,
-    reshape_and_cache_f16_gpu, reshape_and_cache_gpu, residual_layer_norm_gpu,
-    residual_rms_norm_fused_gpu, residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu,
-    swiglu_gpu, vec_add_gpu,
+    PipelineCausalDecoder, SpeculativeDecoder, WeightPrecision, argmax_vocab_gpu, attention_gpu,
+    attention_gqa_with_causal_gpu, attention_paged_f16_gpu, attention_paged_gpu,
+    attention_paged_gqa_gpu, attention_paged_splitk_gpu, attention_with_causal_gpu, gelu_gpu,
+    layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
+    matmul_bias_i4_gpu, matmul_bias_i8_gpu, matmul_gpu, maxsim_gpu, reshape_and_cache_f16_gpu,
+    reshape_and_cache_gpu, residual_layer_norm_gpu, residual_rms_norm_fused_gpu,
+    residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -1925,4 +1925,190 @@ fn causal_decoder_batched_decode_and_f16_kv_match_cpu_golden() {
             .unwrap(),
         cpu_out[..2].to_vec()
     );
+}
+
+#[test]
+fn flash_decoding_splitk_and_maxsim_match_cpu_golden() {
+    let ctx = shared_ctx();
+    let num_pages = 12_usize;
+    let num_heads = 4_usize;
+    let num_kv_heads = 2_usize;
+    let head_dim = 16_usize;
+    let kv_hidden = num_kv_heads * head_dim;
+    let page_stride = num_kv_heads * KV_PAGE_SIZE * head_dim;
+
+    let mut alloc = PagedBlockAllocator::new(num_pages).unwrap();
+    let t0 = alloc.allocate_for_seq(1, 150).unwrap().to_vec();
+    let t1 = alloc.allocate_for_seq(2, 12).unwrap().to_vec();
+    let (bt_matrix, max_blocks) = alloc.block_table_matrix(&[1, 2]).unwrap();
+
+    let mut k_cache = vec![0.0_f32; num_pages * page_stride];
+    let mut v_cache = vec![0.0_f32; num_pages * page_stride];
+    let mut slots = Vec::with_capacity(162);
+    for pos in 0..150 {
+        slots.push((t0[pos / KV_PAGE_SIZE] * KV_PAGE_SIZE + pos % KV_PAGE_SIZE) as u32);
+    }
+    for pos in 0..12 {
+        slots.push((t1[pos / KV_PAGE_SIZE] * KV_PAGE_SIZE + pos % KV_PAGE_SIZE) as u32);
+    }
+    let k_src: Vec<f32> = (0..162 * kv_hidden)
+        .map(|i| ((i % 37) as f32) * 0.03 - 0.5)
+        .collect();
+    let v_src: Vec<f32> = (0..162 * kv_hidden)
+        .map(|i| ((i % 31) as f32) * 0.04 - 0.6)
+        .collect();
+    reshape_and_cache_gpu(
+        &ctx,
+        &k_src,
+        &v_src,
+        &slots,
+        num_kv_heads,
+        head_dim,
+        &mut k_cache,
+        &mut v_cache,
+    )
+    .unwrap();
+
+    let q = Tensor::from_slice(
+        &(0..2 * num_heads * head_dim)
+            .map(|i| ((i % 23) as f32) * 0.05 - 0.5)
+            .collect::<Vec<_>>(),
+        vec![2, num_heads * head_dim],
+    )
+    .unwrap();
+    let ctx_lens = vec![150_u32, 12];
+    let expected = paged_attention_gqa_cpu(
+        &q,
+        &k_cache,
+        &v_cache,
+        &bt_matrix,
+        &ctx_lens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        max_blocks,
+        KV_PAGE_SIZE,
+    )
+    .unwrap();
+    let actual = attention_paged_splitk_gpu(
+        &ctx,
+        &q,
+        &k_cache,
+        &v_cache,
+        &bt_matrix,
+        &ctx_lens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        max_blocks,
+        4,
+    )
+    .unwrap();
+    let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "flash-decoding splitk diff={diff}");
+
+    let q_len = 5_usize;
+    let num_docs = 3_usize;
+    let max_doc_len = 7_usize;
+    let dim = 32_usize;
+    let q_vecs: Vec<f32> = (0..q_len * dim)
+        .map(|i| ((i % 17) as f32) * 0.07 - 0.5)
+        .collect();
+    let docs_vecs: Vec<f32> = (0..num_docs * max_doc_len * dim)
+        .map(|i| ((i % 29) as f32) * 0.04 - 0.4)
+        .collect();
+    let doc_lens = vec![7_usize, 3, 5];
+    let exp_ms = maxsim_cpu(&q_vecs, q_len, &docs_vecs, &doc_lens, max_doc_len, dim).unwrap();
+    let act_ms = maxsim_gpu(
+        &ctx,
+        &q_vecs,
+        q_len,
+        &docs_vecs,
+        &doc_lens,
+        max_doc_len,
+        dim,
+    )
+    .unwrap();
+    assert!(max_abs_diff(&exp_ms, &act_ms).unwrap() <= TOLERANCE);
+}
+
+#[test]
+fn speculative_decoder_and_pipeline_sharding_match_cpu_golden() {
+    let ctx = shared_ctx();
+    let cfg = ModernBertConfig {
+        vocab_size: 48,
+        hidden_size: 64,
+        num_hidden_layers: 4,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let target_bytes = synthetic_modernbert_safetensors(&cfg);
+    let target_weights =
+        ModernBertWeights::from_safetensors_bytes(&target_bytes, cfg.clone()).unwrap();
+    let target_dec = Arc::new(GpuCausalDecoder::from_weights(&ctx, &target_weights).unwrap());
+
+    let prompt = [2_u32, 7, 13, 19, 25];
+    let greedy = SamplingParams {
+        max_tokens: 6,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 1,
+    };
+    let expected_gen = target_weights.generate_cpu(&prompt, greedy, None).unwrap();
+
+    // 1. Self-speculative exact draft achieves 100% acceptance in fewer target passes.
+    let spec_exact = SpeculativeDecoder::new(
+        ctx.clone(),
+        target_dec.clone(),
+        ctx.clone(),
+        target_dec.clone(),
+        3,
+    )
+    .unwrap();
+    let (spec_out, stats) = spec_exact.generate(&prompt, 6, None).unwrap();
+    assert_eq!(spec_out, expected_gen);
+    assert_eq!(stats.accepted_draft_tokens, stats.proposed_draft_tokens);
+    assert!(stats.target_passes < 6);
+
+    // 2. Divergent quantized draft rejects mismatches gracefully and still matches CPU golden.
+    let mut div_cfg = cfg.clone();
+    div_cfg.num_hidden_layers = 1;
+    let div_bytes = synthetic_modernbert_safetensors(&div_cfg);
+    let div_weights = ModernBertWeights::from_safetensors_bytes(&div_bytes, div_cfg).unwrap();
+    let div_dec = Arc::new(
+        GpuCausalDecoder::from_weights_with_precision(
+            &ctx,
+            &div_weights,
+            WeightPrecision::I4Packed,
+        )
+        .unwrap(),
+    );
+    let spec_div =
+        SpeculativeDecoder::new(ctx.clone(), div_dec, ctx.clone(), target_dec, 3).unwrap();
+    let (div_out, _) = spec_div.generate(&prompt, 6, None).unwrap();
+    assert_eq!(div_out, expected_gen);
+
+    // 3. Multi-context PipelineCausalDecoder shards 4 layers across [ctx0, ctx1] cleanly.
+    let ctx2 = Arc::new(GpuContext::new().expect("second wgpu context"));
+    let pipeline = PipelineCausalDecoder::from_weights(
+        &[ctx.clone(), ctx2],
+        &target_weights,
+        WeightPrecision::F32,
+    )
+    .unwrap();
+    assert_eq!(pipeline.shard_count(), 2);
+    assert_eq!(pipeline.shards()[0].layer_range(), &(0..2));
+    assert_eq!(pipeline.shards()[1].layer_range(), &(2..4));
+
+    let cpu_logits = target_weights.next_token_logits_cpu(&prompt).unwrap();
+    let pipe_logits = pipeline.next_token_logits_gpu(&prompt).unwrap();
+    assert!(max_abs_diff(&cpu_logits, &pipe_logits).unwrap() <= TOLERANCE);
+    let pipe_gen = pipeline.generate(&prompt, greedy, None).unwrap();
+    assert_eq!(pipe_gen, expected_gen);
 }

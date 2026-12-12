@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use embedroute_core::{
     AnyTokenizer, BertConfig, ModelConfig, ModelWeights, ModernBertConfig, NomicConfig,
-    PoolingStrategy, RerankHead,
+    PoolingStrategy, RerankHead, is_gguf_bytes, load_modernbert_from_gguf_file,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter, TextEmbedder};
@@ -197,6 +197,8 @@ pub struct ServerConfig {
     pub batch_max_tokens: Option<usize>,
     #[serde(default)]
     pub max_loaded_models: Option<usize>,
+    #[serde(default)]
+    pub hybrid_alpha: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -419,6 +421,7 @@ pub fn build_embedder_from_spec(
         models_config_path: None,
         batch_max_tokens: base.and_then(|b| b.batch_max_tokens),
         max_loaded_models: None,
+        hybrid_alpha: base.and_then(|b| b.hybrid_alpha),
     };
     Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
 }
@@ -437,6 +440,8 @@ pub struct RoutesManifest {
     pub ivf_clusters: Option<usize>,
     #[serde(default)]
     pub ivf_nprobe: Option<usize>,
+    #[serde(default)]
+    pub hybrid_alpha: Option<f32>,
     pub routes: Vec<RouteDefinition>,
 }
 
@@ -540,12 +545,59 @@ pub fn resolve_model_config(cfg: &ServerConfig) -> Result<ModelConfig, ServerErr
     }
 }
 
+fn path_is_gguf(path: &std::path::Path) -> bool {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return true;
+    }
+    if let Ok(mut file) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut magic = [0_u8; 4];
+        if file.read_exact(&mut magic).is_ok() {
+            return is_gguf_bytes(&magic);
+        }
+    }
+    false
+}
+
+pub fn load_model_weights_auto(cfg: &ServerConfig) -> Result<ModelWeights, ServerError> {
+    if path_is_gguf(&cfg.model_path) {
+        let override_cfg = if let Some(config_path) = &cfg.config_path {
+            match ModelConfig::from_hf_config_file(config_path, cfg.pooling)? {
+                ModelConfig::ModernBert(c) => Some(c),
+                _ => None,
+            }
+        } else {
+            let sibling = cfg.model_path.with_file_name("config.json");
+            if sibling.is_file() {
+                match ModelConfig::from_hf_config_file(sibling, cfg.pooling)? {
+                    ModelConfig::ModernBert(c) => Some(c),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        let mut mb = load_modernbert_from_gguf_file(&cfg.model_path, override_cfg)?;
+        if let Some(p) = cfg.pooling {
+            mb.config.pooling = p;
+        }
+        return Ok(ModelWeights::ModernBert(Box::new(mb)));
+    }
+    let model_config = resolve_model_config(cfg)?;
+    Ok(ModelWeights::from_safetensors_file(
+        &cfg.model_path,
+        model_config,
+    )?)
+}
+
 pub fn load_server_components_auto(
     cfg: &ServerConfig,
 ) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
-    let model_config = resolve_model_config(cfg)?;
     let precision = parse_weight_precision(&cfg.precision)?;
-    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_config)?;
+    let weights = load_model_weights_auto(cfg)?;
     build_components_with_weights(cfg, weights, precision)
 }
 
@@ -581,6 +633,7 @@ pub fn build_router_from_manifest_with_index(
         document_prefix: manifest.document_prefix,
         ivf_clusters: manifest.ivf_clusters.unwrap_or(0),
         ivf_nprobe: manifest.ivf_nprobe.unwrap_or(0),
+        hybrid_alpha: manifest.hybrid_alpha.unwrap_or(0.0),
     };
     let (mut router, _) = SemanticRouter::from_index_or_build(
         embedder.clone(),
@@ -606,9 +659,8 @@ pub fn build_router_from_manifest_with_index(
 }
 
 fn build_embedder_from_config(cfg: &ServerConfig) -> Result<backend::BertEmbedder, ServerError> {
-    let model_config = resolve_model_config(cfg)?;
     let precision = parse_weight_precision(&cfg.precision)?;
-    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_config)?;
+    let weights = load_model_weights_auto(cfg)?;
     build_embedder_with_weights(cfg, weights, precision)
 }
 
@@ -618,6 +670,10 @@ fn build_embedder_with_weights(
     precision: WeightPrecision,
 ) -> Result<backend::BertEmbedder, ServerError> {
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path)?);
+    let mb_ref = match &weights {
+        ModelWeights::ModernBert(mb) => Some((**mb).clone()),
+        _ => None,
+    };
     let mut raw_embedder = backend::BertEmbedder::from_model_weights(
         weights,
         tokenizer,
@@ -631,8 +687,34 @@ fn build_embedder_with_weights(
         cfg.batch_max_tokens.unwrap_or(4096),
         cfg.batch_window_ms,
     );
-    if let Ok(Some(head)) = RerankHead::from_safetensors_file(&cfg.model_path, raw_embedder.dim()) {
+    if !path_is_gguf(&cfg.model_path)
+        && let Ok(Some(head)) =
+            RerankHead::from_safetensors_file(&cfg.model_path, raw_embedder.dim())
+    {
         raw_embedder = raw_embedder.with_rerank_head(head);
+    }
+    if !cfg.force_cpu
+        && let Some(mb) = &mb_ref
+        && mb.config.is_causal
+    {
+        if let Ok(raw_adapters) = std::env::var("EMBEDROUTE_ADAPTERS") {
+            let selectors: Vec<&str> = raw_adapters
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if selectors.len() >= 2 {
+                raw_embedder = raw_embedder.with_pipeline_adapters(mb, precision, &selectors)?;
+            }
+        }
+        if let Some(draft_path) = std::env::var_os("EMBEDROUTE_DRAFT_MODEL").map(PathBuf::from) {
+            let mut draft_cfg = cfg.clone();
+            draft_cfg.model_path = draft_path;
+            draft_cfg.config_path = None;
+            if let Ok(ModelWeights::ModernBert(draft_mb)) = load_model_weights_auto(&draft_cfg) {
+                raw_embedder = raw_embedder.with_draft_weights(&draft_mb, 4, precision)?;
+            }
+        }
     }
     Ok(raw_embedder)
 }
@@ -666,6 +748,9 @@ fn build_components_with_weights(
     }
     if cfg.ivf_nprobe.is_some() {
         manifest.ivf_nprobe = cfg.ivf_nprobe;
+    }
+    if cfg.hybrid_alpha.is_some() {
+        manifest.hybrid_alpha = cfg.hybrid_alpha;
     }
     let (router, _) = build_router_from_manifest_with_index(
         &embedder,

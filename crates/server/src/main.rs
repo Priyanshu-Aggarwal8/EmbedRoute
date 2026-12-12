@@ -7,8 +7,8 @@ use embedroute_core::{AnyTokenizer, ModelWeights, PoolingStrategy, max_abs_diff}
 use embedroute_router::TextEmbedder;
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::{
-    ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime, load_server_components_auto,
-    parse_weight_precision, resolve_model_config, serve_dual_with_registry,
+    ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime, load_model_weights_auto,
+    load_server_components_auto, parse_weight_precision, serve_dual_with_registry,
 };
 
 fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
@@ -119,6 +119,9 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
         max_loaded_models: std::env::var("EMBEDROUTE_MAX_LOADED_MODELS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok()),
+        hybrid_alpha: std::env::var("EMBEDROUTE_HYBRID_ALPHA")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok()),
     }))
 }
 
@@ -141,10 +144,14 @@ fn build_verify_embedder(
 }
 
 fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
-    let model_cfg = resolve_model_config(cfg).map_err(|e| e.to_string())?;
-    let arch = model_cfg.arch_name();
-    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_cfg)
-        .map_err(|e| e.to_string())?;
+    let weights = load_model_weights_auto(cfg).map_err(|e| e.to_string())?;
+    let arch = match &weights {
+        ModelWeights::Bert(b) if b.config.position_offset > 0 => "roberta",
+        ModelWeights::Bert(_) => "bert",
+        ModelWeights::Nomic(_) => "nomic_bert",
+        ModelWeights::ModernBert(m) if m.config.is_causal => "causal_decoder",
+        ModelWeights::ModernBert(_) => "modernbert",
+    };
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path).map_err(|e| e.to_string())?);
     let cpu = build_verify_embedder(cfg, weights.clone(), tokenizer.clone(), true)?;
     let target = build_verify_embedder(cfg, weights, tokenizer, cfg.force_cpu)?;
@@ -226,9 +233,7 @@ fn run_eval_routes(cfg: &ServerConfig) -> Result<(), String> {
 }
 
 fn run_bench(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
-    let model_cfg = resolve_model_config(cfg).map_err(|e| e.to_string())?;
-    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_cfg)
-        .map_err(|e| e.to_string())?;
+    let weights = load_model_weights_auto(cfg).map_err(|e| e.to_string())?;
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path).map_err(|e| e.to_string())?);
     let embedder = build_verify_embedder(cfg, weights, tokenizer, cfg.force_cpu)?;
     let iters = iters.max(1);
