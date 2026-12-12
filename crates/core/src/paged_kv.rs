@@ -126,6 +126,112 @@ impl PagedBlockAllocator {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PrefixCacheEntry {
+    pub tokens: Vec<u32>,
+    pub seq_id: u64,
+    pub num_blocks: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefixCache {
+    max_entries: usize,
+    entries: Vec<PrefixCacheEntry>,
+}
+
+impl PrefixCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn match_longest(&mut self, prompt_ids: &[u32], page_size: usize) -> Option<(u64, usize)> {
+        if page_size == 0 || prompt_ids.len() <= 1 || self.entries.is_empty() {
+            return None;
+        }
+        let max_prefix_blocks = prompt_ids.len().saturating_sub(1) / page_size;
+        if max_prefix_blocks == 0 {
+            return None;
+        }
+        let mut best_idx = None;
+        let mut best_blocks = 0_usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let common = entry
+                .tokens
+                .iter()
+                .zip(prompt_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let reuse_blocks = (common / page_size)
+                .min(entry.num_blocks)
+                .min(max_prefix_blocks);
+            if reuse_blocks >= best_blocks && reuse_blocks > 0 {
+                best_blocks = reuse_blocks;
+                best_idx = Some(idx);
+            }
+        }
+        let idx = best_idx?;
+        let entry = self.entries.remove(idx);
+        let seq_id = entry.seq_id;
+        self.entries.push(entry);
+        Some((seq_id, best_blocks))
+    }
+
+    pub fn insert_or_replace(
+        &mut self,
+        alloc: &mut PagedBlockAllocator,
+        tokens: Vec<u32>,
+        seq_id: u64,
+        page_size: usize,
+    ) {
+        if self.max_entries == 0 || page_size == 0 || tokens.len() < page_size {
+            alloc.free_seq(seq_id);
+            return;
+        }
+        let num_blocks = tokens.len() / page_size;
+        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
+            let old = self.entries.remove(pos);
+            alloc.free_seq(old.seq_id);
+        }
+        self.entries.push(PrefixCacheEntry {
+            tokens,
+            seq_id,
+            num_blocks,
+        });
+        while self.entries.len() > self.max_entries {
+            let lru = self.entries.remove(0);
+            alloc.free_seq(lru.seq_id);
+        }
+    }
+
+    pub fn evict_lru_for_pages(
+        &mut self,
+        alloc: &mut PagedBlockAllocator,
+        needed_free_pages: usize,
+    ) {
+        while alloc.free_pages() < needed_free_pages && !self.entries.is_empty() {
+            let lru = self.entries.remove(0);
+            alloc.free_seq(lru.seq_id);
+        }
+    }
+
+    pub fn clear(&mut self, alloc: &mut PagedBlockAllocator) {
+        for entry in self.entries.drain(..) {
+            alloc.free_seq(entry.seq_id);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paged_attention_cpu(
     q: &Tensor,
@@ -338,5 +444,40 @@ mod tests {
 
         alloc.free_seq(2);
         assert_eq!(alloc.free_pages(), 8);
+    }
+
+    #[test]
+    fn prefix_cache_retains_multiple_prompts_and_evicts_lru_on_pressure() {
+        let mut alloc = PagedBlockAllocator::new(6).unwrap();
+        let mut cache = PrefixCache::new(2);
+
+        alloc.allocate_for_seq(1, 32).unwrap();
+        let p1: Vec<u32> = (100..132).collect();
+        cache.insert_or_replace(&mut alloc, p1.clone(), 1, KV_PAGE_SIZE);
+
+        alloc.allocate_for_seq(2, 32).unwrap();
+        let p2: Vec<u32> = (200..232).collect();
+        cache.insert_or_replace(&mut alloc, p2.clone(), 2, KV_PAGE_SIZE);
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(alloc.free_pages(), 2);
+
+        // Touch p1 so p2 becomes LRU.
+        let mut q1 = p1.clone();
+        q1.push(999);
+        assert_eq!(cache.match_longest(&q1, KV_PAGE_SIZE), Some((1, 2)));
+
+        // Reclaiming 4 free pages evicts p2 first (2 -> 4 free pages) while preserving p1.
+        cache.evict_lru_for_pages(&mut alloc, 4);
+        assert_eq!(alloc.free_pages(), 4);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.match_longest(&q1, KV_PAGE_SIZE), Some((1, 2)));
+
+        let mut q2 = p2;
+        q2.push(999);
+        assert_eq!(cache.match_longest(&q2, KV_PAGE_SIZE), None);
+
+        cache.clear(&mut alloc);
+        assert_eq!(alloc.free_pages(), 6);
     }
 }

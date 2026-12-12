@@ -10,6 +10,8 @@ DEFAULT_MODELS = {
     "nomic": "nomic-ai/nomic-embed-text-v1.5",
     "bge-reranker": "BAAI/bge-reranker-base",
     "modernbert": "answerdotai/ModernBERT-base",
+    "qwen2.5": "Qwen/Qwen2.5-0.5B-Instruct",
+    "smollm2": "HuggingFaceTB/SmolLM2-135M-Instruct",
 }
 
 REQUIRED_FILES = ("config.json", "model.safetensors")
@@ -52,7 +54,7 @@ def main() -> int:
         nargs="?",
         default="bge-small",
         help=(
-            "Preset (bge-small, minilm, nomic, bge-reranker, modernbert) "
+            "Preset (bge-small, minilm, nomic, bge-reranker, modernbert, qwen2.5, smollm2) "
             "or HuggingFace repo id (e.g. BAAI/bge-small-en-v1.5)"
         ),
     )

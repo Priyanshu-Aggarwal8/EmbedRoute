@@ -1665,3 +1665,71 @@ fn reshape_and_cache_and_causal_paged_decode_match_cpu_golden() {
     let gpu_gen_2 = decoder.generate(&ctx, &prompt_2, sampling, None).unwrap();
     assert_eq!(cpu_gen_2, gpu_gen_2);
 }
+
+#[test]
+fn causal_decoder_retains_multiple_lru_prefixes_and_caps_context() {
+    let ctx = shared_ctx();
+    let cfg = ModernBertConfig {
+        vocab_size: 64,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 128,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let bytes = synthetic_modernbert_safetensors(&cfg);
+    let weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let decoder =
+        GpuCausalDecoder::from_weights_with_context(&ctx, &weights, WeightPrecision::F32, 48)
+            .unwrap();
+    assert_eq!(decoder.max_context_len().unwrap(), 48);
+
+    let sampling = SamplingParams {
+        max_tokens: 3,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 1,
+    };
+    let prompt_a: Vec<u32> = (0..18).map(|i| 4 + (i % 20)).collect();
+    let prompt_b: Vec<u32> = (0..18).map(|i| 28 + (i % 20)).collect();
+
+    assert_eq!(
+        decoder.generate(&ctx, &prompt_a, sampling, None).unwrap(),
+        weights.generate_cpu(&prompt_a, sampling, None).unwrap()
+    );
+    assert_eq!(decoder.cached_prefix_count().unwrap(), 1);
+
+    assert_eq!(
+        decoder.generate(&ctx, &prompt_b, sampling, None).unwrap(),
+        weights.generate_cpu(&prompt_b, sampling, None).unwrap()
+    );
+    assert_eq!(decoder.cached_prefix_count().unwrap(), 2);
+
+    let mut prompt_a_followup = prompt_a[..17].to_vec();
+    prompt_a_followup.push(55);
+    assert_eq!(
+        decoder
+            .generate(&ctx, &prompt_a_followup, sampling, None)
+            .unwrap(),
+        weights
+            .generate_cpu(&prompt_a_followup, sampling, None)
+            .unwrap()
+    );
+
+    let mut prompt_b_followup = prompt_b[..17].to_vec();
+    prompt_b_followup.push(58);
+    assert_eq!(
+        decoder
+            .generate(&ctx, &prompt_b_followup, sampling, None)
+            .unwrap(),
+        weights
+            .generate_cpu(&prompt_b_followup, sampling, None)
+            .unwrap()
+    );
+    assert_eq!(decoder.cached_prefix_count().unwrap(), 2);
+}

@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["semantic-router", "ivf", "embeddings", "vector-search", "llm"]
+categories = ["algorithms", "science"]
 description = "Semantic routing engine with L1 exact cache and L2 cosine similarity lookup."
 
 [dependencies]

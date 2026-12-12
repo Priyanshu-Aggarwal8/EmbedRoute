@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["wgpu", "wgsl", "gpu-compute", "paged-attention", "vulkan"]
+categories = ["science", "hardware-support"]
 description = "Hardware-agnostic wgpu compute kernels and naga WGSL validators for EmbedRoute."
 
 [dependencies]

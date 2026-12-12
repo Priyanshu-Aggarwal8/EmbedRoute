@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["embeddings", "tokenizer", "safetensors", "llm", "transformer"]
+categories = ["science", "text-processing"]
 description = "Tensor shapes, tokenization interfaces, and CPU golden reference math ops for EmbedRoute."
 
 [dependencies]

@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use embedroute_core::{
-    CoreError, KV_PAGE_SIZE, ModernBertConfig, ModernBertWeights, PagedBlockAllocator,
+    CoreError, KV_PAGE_SIZE, ModernBertConfig, ModernBertWeights, PagedBlockAllocator, PrefixCache,
     SamplingParams, Tensor, TensorShape, sample_next_token,
 };
 
@@ -16,6 +16,8 @@ use crate::{GpuContext, GpuError, buffer, dispatch::CompiledKernel};
 
 const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
+pub const DEFAULT_DECODER_MAX_CONTEXT: usize = 2048;
+const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 16;
 
 struct DecoderKernels {
     embed_lookup: CompiledKernel,
@@ -106,7 +108,7 @@ struct DecoderLayerBindGroups {
 struct DecoderSessionState {
     alloc: PagedBlockAllocator,
     _kv_caches: Vec<LayerKvBuffers>,
-    prefix_cache: Option<(Vec<u32>, u64)>,
+    prefix_cache: PrefixCache,
     next_seq_id: u64,
     max_seq_len: usize,
     max_blocks: usize,
@@ -141,9 +143,13 @@ struct DecoderSessionState {
 }
 
 impl DecoderSessionState {
-    fn new(ctx: &GpuContext, decoder: &GpuCausalDecoder) -> Result<Self, GpuError> {
+    fn new(
+        ctx: &GpuContext,
+        decoder: &GpuCausalDecoder,
+        max_context_limit: usize,
+    ) -> Result<Self, GpuError> {
         let cfg = &decoder.config;
-        let max_seq_len = cfg.max_seq_len.max(1);
+        let max_seq_len = cfg.max_seq_len.min(max_context_limit).max(1);
         let max_blocks = max_seq_len.div_ceil(KV_PAGE_SIZE).max(1);
         let num_pages = (max_blocks * 3).max(8);
         let hidden = cfg.hidden_size;
@@ -430,7 +436,7 @@ impl DecoderSessionState {
         Ok(Self {
             alloc,
             _kv_caches: kv_caches,
-            prefix_cache: None,
+            prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES),
             next_seq_id: 1,
             max_seq_len,
             max_blocks,
@@ -466,6 +472,47 @@ impl DecoderSessionState {
     }
 }
 
+impl DecoderSessionState {
+    fn empty(ctx: &GpuContext) -> Result<Self, GpuError> {
+        Ok(Self {
+            alloc: PagedBlockAllocator::new(1)?,
+            _kv_caches: Vec::new(),
+            prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES),
+            next_seq_id: 1,
+            max_seq_len: 1,
+            max_blocks: 1,
+            ids_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            pos_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            seq_idx_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            cu_seqlens_buf: buffer::storage_dst_buffer(ctx, "dec-init", 8),
+            slot_mapping_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            block_table_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            context_len_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            hidden_b: buffer::storage_rw_buffer(ctx, "dec-init", 4),
+            last_norm_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            logits_buf: buffer::storage_rw_buffer(ctx, "dec-init", 4),
+            logits_staging: buffer::staging_read_buffer(ctx, "dec-init", 4),
+            emb_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            ln_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            mm_qkv_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            mm_hh_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            mm_hi_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            mm_ih_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            mm_hv_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            rope_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
+            reshape_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            attn_varlen_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
+            attn_paged_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
+            vec_h_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            swiglu_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            embed_bg: buffer_dummy_bg(ctx),
+            layer_bgs: Vec::new(),
+            final_norm_bg: buffer_dummy_bg(ctx),
+            lm_head_bg: buffer_dummy_bg(ctx),
+        })
+    }
+}
+
 pub struct GpuCausalDecoder {
     config: ModernBertConfig,
     precision: WeightPrecision,
@@ -488,6 +535,20 @@ impl GpuCausalDecoder {
         ctx: &GpuContext,
         weights: &ModernBertWeights,
         precision: WeightPrecision,
+    ) -> Result<Self, GpuError> {
+        let env_cap = std::env::var("EMBEDROUTE_MAX_CONTEXT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_DECODER_MAX_CONTEXT);
+        Self::from_weights_with_context(ctx, weights, precision, env_cap)
+    }
+
+    pub fn from_weights_with_context(
+        ctx: &GpuContext,
+        weights: &ModernBertWeights,
+        precision: WeightPrecision,
+        max_context_limit: usize,
     ) -> Result<Self, GpuError> {
         weights.config.validate()?;
         if !weights.config.is_causal {
@@ -597,44 +658,9 @@ impl GpuCausalDecoder {
             lm_head_w,
             lm_head_b,
             layers,
-            session: Mutex::new(DecoderSessionState {
-                alloc: PagedBlockAllocator::new(1)?,
-                _kv_caches: Vec::new(),
-                prefix_cache: None,
-                next_seq_id: 1,
-                max_seq_len: 1,
-                max_blocks: 1,
-                ids_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                pos_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                seq_idx_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                cu_seqlens_buf: buffer::storage_dst_buffer(ctx, "dec-init", 8),
-                slot_mapping_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                block_table_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                context_len_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                hidden_b: buffer::storage_rw_buffer(ctx, "dec-init", 4),
-                last_norm_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
-                logits_buf: buffer::storage_rw_buffer(ctx, "dec-init", 4),
-                logits_staging: buffer::staging_read_buffer(ctx, "dec-init", 4),
-                emb_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                ln_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                mm_qkv_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                mm_hh_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                mm_hi_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                mm_ih_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                mm_hv_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                rope_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
-                reshape_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                attn_varlen_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
-                attn_paged_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
-                vec_h_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                swiglu_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
-                embed_bg: buffer_dummy_bg(ctx),
-                layer_bgs: Vec::new(),
-                final_norm_bg: buffer_dummy_bg(ctx),
-                lm_head_bg: buffer_dummy_bg(ctx),
-            }),
+            session: Mutex::new(DecoderSessionState::empty(ctx)?),
         };
-        let state = DecoderSessionState::new(ctx, &decoder)?;
+        let state = DecoderSessionState::new(ctx, &decoder, max_context_limit)?;
         decoder.session = Mutex::new(state);
         Ok(decoder)
     }
@@ -643,20 +669,39 @@ impl GpuCausalDecoder {
         &self.config
     }
 
+    pub fn cached_prefix_count(&self) -> Result<usize, GpuError> {
+        let session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
+        Ok(session.prefix_cache.len())
+    }
+
+    pub fn max_context_len(&self) -> Result<usize, GpuError> {
+        let session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
+        Ok(session.max_seq_len)
+    }
+
     pub fn next_token_logits_gpu(
         &self,
         ctx: &GpuContext,
         prompt_ids: &[u32],
     ) -> Result<Vec<f32>, GpuError> {
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
-        let seq_id = session.next_seq_id;
-        session.next_seq_id += 1;
-        let table = session
-            .alloc
-            .allocate_for_seq(seq_id, prompt_ids.len())?
-            .to_vec();
-        let res = self.run_forward_step(ctx, &mut session, prompt_ids, 0, &table, true);
-        session.alloc.free_seq(seq_id);
+        let s = &mut *session;
+        if prompt_ids.is_empty() || prompt_ids.len() > s.max_seq_len {
+            return Err(CoreError::InvalidConfig(format!(
+                "prompt length {} outside [1, {}]",
+                prompt_ids.len(),
+                s.max_seq_len
+            ))
+            .into());
+        }
+        let needed_blocks = prompt_ids.len().div_ceil(KV_PAGE_SIZE);
+        s.prefix_cache
+            .evict_lru_for_pages(&mut s.alloc, needed_blocks);
+        let seq_id = s.next_seq_id;
+        s.next_seq_id += 1;
+        let table = s.alloc.allocate_for_seq(seq_id, prompt_ids.len())?.to_vec();
+        let res = self.run_forward_step(ctx, s, prompt_ids, 0, &table, true);
+        s.alloc.free_seq(seq_id);
         res
     }
 
@@ -700,46 +745,44 @@ impl GpuCausalDecoder {
         }
 
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
-        let seq_id = session.next_seq_id;
-        session.next_seq_id += 1;
+        let s = &mut *session;
+        if prompt_ids.len() > s.max_seq_len {
+            return Err(CoreError::InvalidConfig(format!(
+                "prompt length {} exceeds decoder context limit {}",
+                prompt_ids.len(),
+                s.max_seq_len
+            ))
+            .into());
+        }
+        let seq_id = s.next_seq_id;
+        s.next_seq_id += 1;
 
-        let prefix_match = session
-            .prefix_cache
-            .as_ref()
-            .and_then(|(cached_tokens, pid)| {
-                let common = cached_tokens
-                    .iter()
-                    .zip(prompt_ids.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let full_blocks = common / KV_PAGE_SIZE;
-                let max_prefix_blocks = prompt_ids.len().saturating_sub(1) / KV_PAGE_SIZE;
-                let reuse_blocks = full_blocks.min(max_prefix_blocks);
-                (reuse_blocks > 0).then_some((*pid, reuse_blocks))
-            });
-        let shared_blocks = if let Some((prefix_seq_id, reuse_blocks)) = prefix_match {
-            session
-                .alloc
-                .fork_prefix(prefix_seq_id, seq_id, reuse_blocks)?;
+        let shared_blocks = if let Some((prefix_seq_id, reuse_blocks)) =
+            s.prefix_cache.match_longest(prompt_ids, KV_PAGE_SIZE)
+        {
+            s.alloc.fork_prefix(prefix_seq_id, seq_id, reuse_blocks)?;
             reuse_blocks
         } else {
             0
         };
 
+        let needed_blocks = prompt_ids.len().div_ceil(KV_PAGE_SIZE);
+        let extra_blocks = needed_blocks.saturating_sub(shared_blocks);
+        if extra_blocks > 0 {
+            s.prefix_cache
+                .evict_lru_for_pages(&mut s.alloc, extra_blocks);
+        }
+
         let run_result = (|| -> Result<Vec<u32>, GpuError> {
-            let mut table = session
-                .alloc
-                .allocate_for_seq(seq_id, prompt_ids.len())?
-                .to_vec();
+            let mut table = s.alloc.allocate_for_seq(seq_id, prompt_ids.len())?.to_vec();
             let mut logits = if shared_blocks == 0 {
-                self.run_forward_step(ctx, &mut session, prompt_ids, 0, &table, true)?
+                self.run_forward_step(ctx, s, prompt_ids, 0, &table, true)?
             } else {
                 let start_pos = shared_blocks * KV_PAGE_SIZE;
                 let mut last_logits = Vec::new();
                 for (offset, &tok) in prompt_ids[start_pos..].iter().enumerate() {
                     let pos = start_pos + offset;
-                    last_logits =
-                        self.run_forward_step(ctx, &mut session, &[tok], pos, &table, false)?;
+                    last_logits = self.run_forward_step(ctx, s, &[tok], pos, &table, false)?;
                 }
                 last_logits
             };
@@ -747,22 +790,21 @@ impl GpuCausalDecoder {
             let mut generated = Vec::new();
             for (cur_len, step) in (prompt_ids.len()..).zip(0..sampling.max_tokens) {
                 let next_id = sample_next_token(&logits, sampling, step);
-                if Some(next_id) == eos_token_id || cur_len >= session.max_seq_len {
+                if Some(next_id) == eos_token_id || cur_len >= s.max_seq_len {
                     break;
                 }
                 generated.push(next_id);
                 if !on_token(next_id) || generated.len() >= sampling.max_tokens {
                     break;
                 }
-                if cur_len + 1 >= session.max_seq_len {
+                if cur_len + 1 >= s.max_seq_len {
                     break;
                 }
-                table = session
-                    .alloc
-                    .allocate_for_seq(seq_id, cur_len + 1)?
-                    .to_vec();
-                logits =
-                    self.run_forward_step(ctx, &mut session, &[next_id], cur_len, &table, false)?;
+                if (cur_len + 1).div_ceil(KV_PAGE_SIZE) > table.len() {
+                    s.prefix_cache.evict_lru_for_pages(&mut s.alloc, 1);
+                }
+                table = s.alloc.allocate_for_seq(seq_id, cur_len + 1)?.to_vec();
+                logits = self.run_forward_step(ctx, s, &[next_id], cur_len, &table, false)?;
             }
             Ok(generated)
         })();
@@ -770,29 +812,29 @@ impl GpuCausalDecoder {
         let generated = match run_result {
             Ok(g) => g,
             Err(err) => {
-                session.alloc.free_seq(seq_id);
+                s.alloc.free_seq(seq_id);
                 return Err(err);
             }
         };
 
-        let old_prefix = session.prefix_cache.take();
-        if let Some((_, old_id)) = old_prefix {
-            session.alloc.free_seq(old_id);
-        }
         let prompt_blocks = prompt_ids.len() / KV_PAGE_SIZE;
         if prompt_blocks > 0 {
-            let new_prefix_id = session.next_seq_id;
-            session.next_seq_id += 1;
-            if session
-                .alloc
+            let new_prefix_id = s.next_seq_id;
+            s.next_seq_id += 1;
+            if s.alloc
                 .fork_prefix(seq_id, new_prefix_id, prompt_blocks)
                 .is_ok()
             {
                 let saved_len = prompt_blocks * KV_PAGE_SIZE;
-                session.prefix_cache = Some((prompt_ids[..saved_len].to_vec(), new_prefix_id));
+                s.prefix_cache.insert_or_replace(
+                    &mut s.alloc,
+                    prompt_ids[..saved_len].to_vec(),
+                    new_prefix_id,
+                    KV_PAGE_SIZE,
+                );
             }
         }
-        session.alloc.free_seq(seq_id);
+        s.alloc.free_seq(seq_id);
         Ok(generated)
     }
 

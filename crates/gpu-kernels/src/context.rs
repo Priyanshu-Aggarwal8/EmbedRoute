@@ -95,11 +95,23 @@ impl GpuContext {
         } else {
             wgpu::Features::empty()
         };
+        let adapter_limits = adapter.limits();
+        let mut required_limits = wgpu::Limits::default();
+        if adapter_limits.max_buffer_size > required_limits.max_buffer_size {
+            required_limits.max_buffer_size = adapter_limits.max_buffer_size;
+        }
+        if adapter_limits.max_storage_buffer_binding_size
+            > required_limits.max_storage_buffer_binding_size
+        {
+            required_limits.max_storage_buffer_binding_size =
+                adapter_limits.max_storage_buffer_binding_size;
+        }
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("embedroute-device"),
                 required_features,
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
                 ..Default::default()
             })

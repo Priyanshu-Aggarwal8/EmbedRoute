@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["openai-api", "grpc", "axum", "tonic", "inference-server"]
+categories = ["web-programming::http-server", "network-programming"]
 description = "High-throughput axum HTTP and tonic gRPC server for EmbedRoute."
 
 [dependencies]

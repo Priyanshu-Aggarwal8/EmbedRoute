@@ -25,4 +25,8 @@ ENV EMBEDROUTE_ROUTES=/app/examples/routes.json
 
 EXPOSE 8080 50051
 
+LABEL org.opencontainers.image.source="https://github.com/Priyanshu-Aggarwal8/EmbedRoute"
+LABEL org.opencontainers.image.description="Zero-CUDA hardware-agnostic GPU embedding, reranking, semantic routing, and causal decode server in Rust + wgpu."
+LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
 ENTRYPOINT ["/usr/local/bin/embedroute-server"]

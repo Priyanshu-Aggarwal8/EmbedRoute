@@ -23,8 +23,8 @@ pub use ops::{
     rope_cpu, rope_with_offset_cpu, softmax_cpu, swiglu_cpu, transpose_2d_cpu, vec_add_cpu,
 };
 pub use paged_kv::{
-    KV_PAGE_SIZE, PagedBlockAllocator, paged_attention_cpu, paged_attention_gqa_cpu,
-    reshape_and_cache_cpu,
+    KV_PAGE_SIZE, PagedBlockAllocator, PrefixCache, PrefixCacheEntry, paged_attention_cpu,
+    paged_attention_gqa_cpu, reshape_and_cache_cpu,
 };
 pub use tensor::{Tensor, TensorShape};
 pub use tokenizer::{
