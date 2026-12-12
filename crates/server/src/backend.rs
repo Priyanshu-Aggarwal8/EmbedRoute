@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use embedroute_core::{
-    BertWeights, ModelWeights, ModernBertWeights, NomicWeights, RerankHead, SamplingParams,
-    TokenBatch, Tokenizer,
+    BertWeights, JsonMaskState, ModelWeights, ModernBertWeights, NomicWeights, RerankHead,
+    SamplingParams, TokenBatch, Tokenizer, sample_next_token,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel,
-    WeightPrecision,
+    DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer,
+    GpuModernBertModel, GpuNomicModel, WeightPrecision,
 };
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
@@ -74,8 +75,200 @@ impl ComputeEngine {
     }
 }
 
+struct ScheduledChatJob {
+    prompt_ids: Vec<u32>,
+    sampling: SamplingParams,
+    eos_token_id: Option<u32>,
+    vocab_pieces: Option<Arc<Vec<String>>>,
+    json_mask: Option<JsonMaskState>,
+    token_tx: mpsc::Sender<Result<Option<u32>, String>>,
+}
+
+struct RunningChatSlot {
+    slot: DecodeActiveSlot,
+    sampling: SamplingParams,
+    eos_token_id: Option<u32>,
+    vocab_pieces: Option<Arc<Vec<String>>>,
+    json_mask: Option<JsonMaskState>,
+    token_tx: mpsc::Sender<Result<Option<u32>, String>>,
+    emitted: usize,
+}
+
+impl RunningChatSlot {
+    fn select_from_output(
+        &mut self,
+        logits: &[f32],
+        argmax_id: Option<u32>,
+        _vocab_size: usize,
+    ) -> u32 {
+        if let Some(id) = argmax_id {
+            return id;
+        }
+        if let (Some(mask), Some(pieces)) = (self.json_mask.as_mut(), self.vocab_pieces.as_deref())
+        {
+            let tok = mask.select_next_token(
+                logits,
+                pieces,
+                self.eos_token_id,
+                self.sampling,
+                self.emitted,
+            );
+            if Some(tok) != self.eos_token_id
+                && let Some(piece) = pieces.get(tok as usize)
+            {
+                mask.feed_str(piece);
+            }
+            tok
+        } else {
+            sample_next_token(logits, self.sampling, self.emitted)
+        }
+    }
+}
+
+struct CausalScheduler {
+    ctx: Arc<GpuContext>,
+    decoder: Arc<GpuCausalDecoder>,
+    tx: mpsc::Sender<ScheduledChatJob>,
+}
+
+impl CausalScheduler {
+    fn new(ctx: Arc<GpuContext>, decoder: GpuCausalDecoder) -> Self {
+        let decoder = Arc::new(decoder);
+        let (tx, rx) = mpsc::channel::<ScheduledChatJob>();
+        let worker_ctx = ctx.clone();
+        let worker_dec = decoder.clone();
+        let max_ctx = decoder.max_context_len().unwrap_or(1);
+        let max_batch = decoder.max_decode_batch().unwrap_or(1);
+        let vocab_size = decoder.config().vocab_size;
+
+        let _ = std::thread::Builder::new()
+            .name("embedroute-causal-scheduler".to_string())
+            .spawn(move || {
+                let mut running: Vec<RunningChatSlot> = Vec::new();
+                loop {
+                    let mut arrived = Vec::new();
+                    if running.is_empty() {
+                        match rx.recv() {
+                            Ok(job) => arrived.push(job),
+                            Err(_) => break,
+                        }
+                    }
+                    while running.len() + arrived.len() < max_batch {
+                        match rx.try_recv() {
+                            Ok(job) => arrived.push(job),
+                            Err(_) => break,
+                        }
+                    }
+
+                    for job in arrived {
+                        let use_argmax = job.sampling.temperature <= 0.0 && job.json_mask.is_none();
+                        match worker_dec.prefill_for_scheduler(
+                            &worker_ctx,
+                            &job.prompt_ids,
+                            use_argmax,
+                        ) {
+                            Ok((slot, logits, argmax_id)) => {
+                                let mut r = RunningChatSlot {
+                                    slot,
+                                    sampling: job.sampling,
+                                    eos_token_id: job.eos_token_id,
+                                    vocab_pieces: job.vocab_pieces,
+                                    json_mask: job.json_mask,
+                                    token_tx: job.token_tx,
+                                    emitted: 0,
+                                };
+                                let tok = r.select_from_output(&logits, argmax_id, vocab_size);
+                                let hit_eos = Some(tok) == r.eos_token_id;
+                                let at_cap = r.slot.cur_len >= max_ctx;
+                                if hit_eos || at_cap || r.sampling.max_tokens == 0 {
+                                    let _ = r.token_tx.send(Ok(None));
+                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    continue;
+                                }
+                                r.emitted += 1;
+                                let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
+                                if !client_open
+                                    || r.emitted >= r.sampling.max_tokens
+                                    || r.slot.cur_len + 1 >= max_ctx
+                                {
+                                    let _ = r.token_tx.send(Ok(None));
+                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    continue;
+                                }
+                                r.slot.next_token_pending = Some(tok);
+                                running.push(r);
+                            }
+                            Err(err) => {
+                                let _ = job.token_tx.send(Err(err.to_string()));
+                            }
+                        }
+                    }
+
+                    if running.is_empty() {
+                        continue;
+                    }
+
+                    let all_argmax = running
+                        .iter()
+                        .all(|r| r.sampling.temperature <= 0.0 && r.json_mask.is_none());
+                    let mut slots: Vec<DecodeActiveSlot> =
+                        running.iter().map(|r| r.slot.clone()).collect();
+                    match worker_dec.step_batch_for_scheduler(&worker_ctx, &mut slots, all_argmax) {
+                        Ok((logits, argmax_ids)) => {
+                            let mut next_running = Vec::with_capacity(running.len());
+                            for (idx, (mut r, updated_slot)) in
+                                running.drain(..).zip(slots).enumerate()
+                            {
+                                r.slot = updated_slot;
+                                let row_logits = if logits.is_empty() {
+                                    &[]
+                                } else {
+                                    &logits[idx * vocab_size..(idx + 1) * vocab_size]
+                                };
+                                let argmax_id = argmax_ids.as_ref().map(|ids| ids[idx]);
+                                let tok = r.select_from_output(row_logits, argmax_id, vocab_size);
+                                let hit_eos =
+                                    Some(tok) == r.eos_token_id || r.slot.cur_len >= max_ctx;
+                                if hit_eos {
+                                    let _ = r.token_tx.send(Ok(None));
+                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    continue;
+                                }
+                                r.emitted += 1;
+                                let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
+                                if !client_open
+                                    || r.emitted >= r.sampling.max_tokens
+                                    || r.slot.cur_len + 1 >= max_ctx
+                                {
+                                    let _ = r.token_tx.send(Ok(None));
+                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    continue;
+                                }
+                                r.slot.next_token_pending = Some(tok);
+                                next_running.push(r);
+                            }
+                            running = next_running;
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for (r, slot) in running.drain(..).zip(slots) {
+                                let _ = r.token_tx.send(Err(msg.clone()));
+                                let _ = worker_dec.finish_slot_for_scheduler(slot, false);
+                            }
+                        }
+                    }
+                }
+                for r in running {
+                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, false);
+                }
+            });
+
+        Self { ctx, decoder, tx }
+    }
+}
+
 enum CausalEngine {
-    Gpu(Box<(Arc<GpuContext>, GpuCausalDecoder)>),
+    Gpu(Box<CausalScheduler>),
     Cpu(Box<ModernBertWeights>),
 }
 
@@ -90,6 +283,7 @@ pub struct BertEmbedder {
     backend_kind: &'static str,
     engine: Arc<ComputeEngine>,
     decoder: Option<Arc<CausalEngine>>,
+    vocab_pieces_cache: OnceLock<Arc<Vec<String>>>,
     rerank_head: Option<RerankHead>,
     stats: Arc<AtomicEmbedStats>,
     batcher: Option<TokenBatcher>,
@@ -214,6 +408,7 @@ impl BertEmbedder {
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::BertGpu(Box::new((Arc::new(ctx), model)))),
                         decoder: None,
+                        vocab_pieces_cache: OnceLock::new(),
                         rerank_head: None,
                         stats,
                         batcher: None,
@@ -230,6 +425,7 @@ impl BertEmbedder {
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::BertCpu(bert)),
                     decoder: None,
+                    vocab_pieces_cache: OnceLock::new(),
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -256,6 +452,7 @@ impl BertEmbedder {
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::NomicGpu(Box::new((Arc::new(ctx), model)))),
                         decoder: None,
+                        vocab_pieces_cache: OnceLock::new(),
                         rerank_head: None,
                         stats,
                         batcher: None,
@@ -272,6 +469,7 @@ impl BertEmbedder {
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::NomicCpu(nomic)),
                     decoder: None,
+                    vocab_pieces_cache: OnceLock::new(),
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -294,7 +492,10 @@ impl BertEmbedder {
                         GpuCausalDecoder::from_weights_with_precision(&ctx_arc, &mb, precision)
                             .ok()
                             .map(|dec| {
-                                Arc::new(CausalEngine::Gpu(Box::new((ctx_arc.clone(), dec))))
+                                Arc::new(CausalEngine::Gpu(Box::new(CausalScheduler::new(
+                                    ctx_arc.clone(),
+                                    dec,
+                                ))))
                             })
                     } else {
                         None
@@ -315,6 +516,7 @@ impl BertEmbedder {
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((ctx_arc, model)))),
                         decoder,
+                        vocab_pieces_cache: OnceLock::new(),
                         rerank_head: None,
                         stats,
                         batcher: None,
@@ -336,6 +538,7 @@ impl BertEmbedder {
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::ModernBertCpu(mb)),
                     decoder,
+                    vocab_pieces_cache: OnceLock::new(),
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -535,11 +738,83 @@ impl BertEmbedder {
         self.decoder.is_some()
     }
 
+    fn cached_vocab_pieces(&self, vocab_size: usize) -> Arc<Vec<String>> {
+        self.vocab_pieces_cache
+            .get_or_init(|| Arc::new(self.tokenizer.vocab_pieces(vocab_size)))
+            .clone()
+    }
+
+    pub fn generate_chat_batch(
+        &self,
+        prompts: &[&str],
+        sampling: SamplingParams,
+        eos_token_id: Option<u32>,
+    ) -> Result<Vec<(String, usize, usize)>, RouterError> {
+        let Some(decoder) = &self.decoder else {
+            return Err(RouterError::EmbedFailed(
+                "loaded model is not a causal decoder".to_string(),
+            ));
+        };
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded_prompts: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|prompt| {
+                let batch = self.tokenizer.encode(prompt, self.max_seq_len);
+                batch
+                    .input_ids
+                    .into_iter()
+                    .zip(batch.attention_mask)
+                    .filter(|(_, m)| *m != 0)
+                    .map(|(id, _)| id)
+                    .collect()
+            })
+            .collect();
+        let eos = eos_token_id.or_else(|| self.tokenizer.eos_token_id());
+        let generated_lists = match &**decoder {
+            CausalEngine::Gpu(sched) => {
+                let refs: Vec<&[u32]> = encoded_prompts.iter().map(Vec::as_slice).collect();
+                sched
+                    .decoder
+                    .generate_batch(&sched.ctx, &refs, sampling, eos)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+            }
+            CausalEngine::Cpu(weights) => encoded_prompts
+                .iter()
+                .map(|p| weights.generate_cpu(p, sampling, eos))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?,
+        };
+        Ok(encoded_prompts
+            .into_iter()
+            .zip(generated_lists)
+            .map(|(prompt_ids, gen_ids)| {
+                let text = self.tokenizer.decode(&gen_ids);
+                (text, prompt_ids.len(), gen_ids.len())
+            })
+            .collect())
+    }
+
     pub fn generate_chat_streaming<F>(
         &self,
         prompt: &str,
         sampling: SamplingParams,
         eos_token_id: Option<u32>,
+        on_delta: F,
+    ) -> Result<(String, usize, usize), RouterError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_chat_streaming_with_format(prompt, sampling, eos_token_id, false, on_delta)
+    }
+
+    pub fn generate_chat_streaming_with_format<F>(
+        &self,
+        prompt: &str,
+        sampling: SamplingParams,
+        eos_token_id: Option<u32>,
+        force_json: bool,
         mut on_delta: F,
     ) -> Result<(String, usize, usize), RouterError>
     where
@@ -559,6 +834,18 @@ impl BertEmbedder {
             .map(|(id, _)| id)
             .collect();
         let prompt_tokens = prompt_ids.len();
+        let eos = eos_token_id.or_else(|| self.tokenizer.eos_token_id());
+        let vocab_size = match &**decoder {
+            CausalEngine::Gpu(sched) => sched.decoder.config().vocab_size,
+            CausalEngine::Cpu(weights) => weights.config.vocab_size,
+        };
+        let vocab_pieces = if force_json {
+            Some(self.cached_vocab_pieces(vocab_size))
+        } else {
+            None
+        };
+        let json_mask = force_json.then(JsonMaskState::new);
+
         let mut gen_ids = Vec::new();
         let mut prev_text = String::new();
         let mut emit_token = |id: u32| -> bool {
@@ -578,18 +865,60 @@ impl BertEmbedder {
             cont
         };
         match &**decoder {
-            CausalEngine::Gpu(inner) => {
-                let (ctx, dec) = &**inner;
-                dec.generate_streaming(ctx, &prompt_ids, sampling, eos_token_id, emit_token)
-                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+            CausalEngine::Gpu(sched) => {
+                let (token_tx, token_rx) = mpsc::channel();
+                sched
+                    .tx
+                    .send(ScheduledChatJob {
+                        prompt_ids,
+                        sampling,
+                        eos_token_id: eos,
+                        vocab_pieces,
+                        json_mask,
+                        token_tx,
+                    })
+                    .map_err(|_| {
+                        RouterError::EmbedFailed("causal scheduler stopped".to_string())
+                    })?;
+                while let Ok(msg) = token_rx.recv() {
+                    match msg {
+                        Ok(Some(id)) => {
+                            if !emit_token(id) {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => return Err(RouterError::EmbedFailed(err)),
+                    }
+                }
             }
             CausalEngine::Cpu(weights) => {
-                let generated = weights
-                    .generate_cpu(&prompt_ids, sampling, eos_token_id)
-                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
-                for id in generated {
-                    if !emit_token(id) {
-                        break;
+                if let (Some(mut mask), Some(pieces)) = (json_mask, vocab_pieces) {
+                    let mut seq = prompt_ids;
+                    for step in 0..sampling.max_tokens {
+                        let logits = weights
+                            .next_token_logits_cpu(&seq)
+                            .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+                        let next_id = mask.select_next_token(&logits, &pieces, eos, sampling, step);
+                        if Some(next_id) == eos || seq.len() >= weights.config.max_seq_len {
+                            break;
+                        }
+                        if let Some(piece) = pieces.get(next_id as usize) {
+                            mask.feed_str(piece);
+                        }
+                        seq.push(next_id);
+                        if !emit_token(next_id) {
+                            break;
+                        }
+                    }
+                } else {
+                    let generated = weights
+                        .generate_cpu(&prompt_ids, sampling, eos)
+                        .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+                    for id in generated {
+                        if !emit_token(id) {
+                            break;
+                        }
                     }
                 }
             }

@@ -655,6 +655,53 @@ pub fn swiglu_cpu(gate: &Tensor, up: &Tensor) -> Result<Tensor, CoreError> {
     Tensor::new(out, gate.shape().clone())
 }
 
+pub fn residual_rms_norm_fused_cpu(
+    a: &Tensor,
+    b: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor), CoreError> {
+    if a.shape() != b.shape() {
+        return Err(CoreError::LengthMismatch {
+            left: a.as_slice().len(),
+            right: b.as_slice().len(),
+        });
+    }
+    let sum_data = vec_add_cpu(a.as_slice(), b.as_slice())?;
+    let sum = Tensor::new(sum_data, a.shape().clone())?;
+    let normed = rms_norm_cpu(&sum, weight, eps)?;
+    Ok((sum, normed))
+}
+
+pub fn argmax_vocab_cpu(logits: &[f32], rows: usize, cols: usize) -> Result<Vec<u32>, CoreError> {
+    if rows == 0 || cols == 0 {
+        return Err(CoreError::InvalidConfig(
+            "argmax_vocab_cpu requires non-zero rows and cols".to_string(),
+        ));
+    }
+    let expected = rows * cols;
+    if logits.len() != expected {
+        return Err(CoreError::ParamLengthMismatch {
+            expected,
+            actual: logits.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &logits[r * cols..(r + 1) * cols];
+        let mut best_idx = 0_usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (c, &val) in row.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = c;
+            }
+        }
+        out.push(best_idx as u32);
+    }
+    Ok(out)
+}
+
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
     if a.len() != b.len() {
         return Err(CoreError::LengthMismatch {

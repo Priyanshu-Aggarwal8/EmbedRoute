@@ -31,10 +31,10 @@ pub(crate) struct RopeParams {
 struct ModernKernelCache {
     embed_lookup: CompiledKernel,
     rms_norm: CompiledKernel,
+    residual_rms_norm_fused: CompiledKernel,
     matmul_bias: CompiledKernel,
     split_qkv_rope: CompiledKernel,
     attention: CompiledKernel,
-    vec_add: CompiledKernel,
     swiglu: CompiledKernel,
     pool_l2: CompiledKernel,
 }
@@ -54,6 +54,11 @@ impl ModernKernelCache {
                 "mb-rms-norm",
                 wgpu::include_wgsl!("shaders/rms_norm.wgsl"),
             ),
+            residual_rms_norm_fused: CompiledKernel::new(
+                ctx,
+                "mb-res-rms-norm-fused",
+                wgpu::include_wgsl!("shaders/residual_rms_norm_fused.wgsl"),
+            ),
             matmul_bias: CompiledKernel::new(ctx, "mb-matmul-bias", matmul_shader),
             split_qkv_rope: CompiledKernel::new(
                 ctx,
@@ -61,11 +66,6 @@ impl ModernKernelCache {
                 wgpu::include_wgsl!("shaders/split_qkv_rope_varlen.wgsl"),
             ),
             attention: CompiledKernel::new(ctx, "mb-attn-varlen", attn_shader),
-            vec_add: CompiledKernel::new(
-                ctx,
-                "mb-vec-add",
-                wgpu::include_wgsl!("shaders/vec_add.wgsl"),
-            ),
             swiglu: CompiledKernel::new(
                 ctx,
                 "mb-swiglu",
@@ -96,18 +96,16 @@ pub(crate) struct GpuModernLayerWeights {
 }
 
 struct ModernLayerBindGroups {
-    attn_norm: wgpu::BindGroup,
     qkv: wgpu::BindGroup,
     split_qkv_rope: wgpu::BindGroup,
     attn: wgpu::BindGroup,
     attn_o: wgpu::BindGroup,
-    attn_res: wgpu::BindGroup,
-    ffn_norm: wgpu::BindGroup,
+    attn_res_ffn_norm: wgpu::BindGroup,
     ffn_gate: wgpu::BindGroup,
     ffn_up: wgpu::BindGroup,
     ffn_swiglu: wgpu::BindGroup,
     ffn_down: wgpu::BindGroup,
-    ffn_res: wgpu::BindGroup,
+    ffn_res_next_norm: wgpu::BindGroup,
 }
 
 struct ModernScratchCache {
@@ -127,12 +125,11 @@ struct ModernScratchCache {
     mm_ih_params: wgpu::Buffer,
     rope_params: wgpu::Buffer,
     attn_params: wgpu::Buffer,
-    vec_h_params: wgpu::Buffer,
     swiglu_params: wgpu::Buffer,
     pool_params: wgpu::Buffer,
     embed_bg: wgpu::BindGroup,
+    init_norm_bg: wgpu::BindGroup,
     layer_bgs: Vec<ModernLayerBindGroups>,
-    final_norm_bg: wgpu::BindGroup,
     pool_bg: wgpu::BindGroup,
 }
 
@@ -231,7 +228,6 @@ impl ModernScratchCache {
                 _pad2: 0,
             },
         );
-        let vec_h_params = buffer::uniform_buffer(ctx, "mb-vec-h-p", &zero_pair);
         let swiglu_params = buffer::uniform_buffer(ctx, "mb-swiglu-p", &zero_pair);
         let pool_params = buffer::uniform_buffer(
             ctx,
@@ -256,108 +252,124 @@ impl ModernScratchCache {
             ],
         );
 
+        let init_norm_w = model
+            .layers
+            .first()
+            .map_or(&model.final_norm_w, |l| &l.attn_norm_w);
+        let init_norm_bg = model.kernels.rms_norm.bind(
+            ctx,
+            "mb-init-norm",
+            &[&ln_params, &hidden_a, init_norm_w, &norm_buf],
+        );
+
         let layer_bgs = model
             .layers
             .iter()
-            .map(|layer| ModernLayerBindGroups {
-                attn_norm: model.kernels.rms_norm.bind(
-                    ctx,
-                    "mb-attn-norm",
-                    &[&ln_params, &hidden_a, &layer.attn_norm_w, &norm_buf],
-                ),
-                qkv: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "mb-qkv",
-                    &[
-                        &mm_qkv_params,
-                        &norm_buf,
-                        &layer.w_qkv,
-                        &layer.b_qkv,
-                        &qkv_buf,
-                    ],
-                ),
-                split_qkv_rope: model.kernels.split_qkv_rope.bind(
-                    ctx,
-                    "mb-split-qkv-rope",
-                    &[&rope_params, &pos_buf, &qkv_buf, &q_rot, &k_rot, &v_buf],
-                ),
-                attn: model.kernels.attention.bind(
-                    ctx,
-                    "mb-attn",
-                    &[
-                        &attn_params,
-                        &q_rot,
-                        &k_rot,
-                        &v_buf,
-                        &cu_seqlens_buf,
-                        &seq_idx_buf,
-                        &attn_buf,
-                    ],
-                ),
-                attn_o: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "mb-attn-o",
-                    &[&mm_hh_params, &attn_buf, &layer.w_o, &layer.b_o, &proj_buf],
-                ),
-                attn_res: model.kernels.vec_add.bind(
-                    ctx,
-                    "mb-attn-res",
-                    &[&vec_h_params, &hidden_a, &proj_buf, &hidden_b],
-                ),
-                ffn_norm: model.kernels.rms_norm.bind(
-                    ctx,
-                    "mb-ffn-norm",
-                    &[&ln_params, &hidden_b, &layer.ffn_norm_w, &norm_buf],
-                ),
-                ffn_gate: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "mb-ffn-gate",
-                    &[
-                        &mm_hi_params,
-                        &norm_buf,
-                        &layer.w_gate,
-                        &layer.b_gate,
-                        &gate_buf,
-                    ],
-                ),
-                ffn_up: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "mb-ffn-up",
-                    &[&mm_hi_params, &norm_buf, &layer.w_up, &layer.b_up, &up_buf],
-                ),
-                ffn_swiglu: model.kernels.swiglu.bind(
-                    ctx,
-                    "mb-ffn-swiglu",
-                    &[&swiglu_params, &gate_buf, &up_buf, &ffn_mid],
-                ),
-                ffn_down: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "mb-ffn-down",
-                    &[
-                        &mm_ih_params,
-                        &ffn_mid,
-                        &layer.w_down,
-                        &layer.b_down,
-                        &proj_buf,
-                    ],
-                ),
-                ffn_res: model.kernels.vec_add.bind(
-                    ctx,
-                    "mb-ffn-res",
-                    &[&vec_h_params, &hidden_b, &proj_buf, &hidden_a],
-                ),
+            .enumerate()
+            .map(|(i, layer)| {
+                let next_norm_w = model
+                    .layers
+                    .get(i + 1)
+                    .map_or(&model.final_norm_w, |l| &l.attn_norm_w);
+                ModernLayerBindGroups {
+                    qkv: model.kernels.matmul_bias.bind(
+                        ctx,
+                        "mb-qkv",
+                        &[
+                            &mm_qkv_params,
+                            &norm_buf,
+                            &layer.w_qkv,
+                            &layer.b_qkv,
+                            &qkv_buf,
+                        ],
+                    ),
+                    split_qkv_rope: model.kernels.split_qkv_rope.bind(
+                        ctx,
+                        "mb-split-qkv-rope",
+                        &[&rope_params, &pos_buf, &qkv_buf, &q_rot, &k_rot, &v_buf],
+                    ),
+                    attn: model.kernels.attention.bind(
+                        ctx,
+                        "mb-attn",
+                        &[
+                            &attn_params,
+                            &q_rot,
+                            &k_rot,
+                            &v_buf,
+                            &cu_seqlens_buf,
+                            &seq_idx_buf,
+                            &attn_buf,
+                        ],
+                    ),
+                    attn_o: model.kernels.matmul_bias.bind(
+                        ctx,
+                        "mb-attn-o",
+                        &[&mm_hh_params, &attn_buf, &layer.w_o, &layer.b_o, &proj_buf],
+                    ),
+                    attn_res_ffn_norm: model.kernels.residual_rms_norm_fused.bind(
+                        ctx,
+                        "mb-attn-res-ffn-norm",
+                        &[
+                            &ln_params,
+                            &hidden_a,
+                            &proj_buf,
+                            &layer.ffn_norm_w,
+                            &hidden_b,
+                            &norm_buf,
+                        ],
+                    ),
+                    ffn_gate: model.kernels.matmul_bias.bind(
+                        ctx,
+                        "mb-ffn-gate",
+                        &[
+                            &mm_hi_params,
+                            &norm_buf,
+                            &layer.w_gate,
+                            &layer.b_gate,
+                            &gate_buf,
+                        ],
+                    ),
+                    ffn_up: model.kernels.matmul_bias.bind(
+                        ctx,
+                        "mb-ffn-up",
+                        &[&mm_hi_params, &norm_buf, &layer.w_up, &layer.b_up, &up_buf],
+                    ),
+                    ffn_swiglu: model.kernels.swiglu.bind(
+                        ctx,
+                        "mb-ffn-swiglu",
+                        &[&swiglu_params, &gate_buf, &up_buf, &ffn_mid],
+                    ),
+                    ffn_down: model.kernels.matmul_bias.bind(
+                        ctx,
+                        "mb-ffn-down",
+                        &[
+                            &mm_ih_params,
+                            &ffn_mid,
+                            &layer.w_down,
+                            &layer.b_down,
+                            &proj_buf,
+                        ],
+                    ),
+                    ffn_res_next_norm: model.kernels.residual_rms_norm_fused.bind(
+                        ctx,
+                        "mb-ffn-res-next-norm",
+                        &[
+                            &ln_params,
+                            &hidden_b,
+                            &proj_buf,
+                            next_norm_w,
+                            &hidden_a,
+                            &norm_buf,
+                        ],
+                    ),
+                }
             })
             .collect();
 
-        let final_norm_bg = model.kernels.rms_norm.bind(
-            ctx,
-            "mb-final-norm",
-            &[&ln_params, &hidden_a, &model.final_norm_w, &hidden_b],
-        );
         let pool_bg = model.kernels.pool_l2.bind(
             ctx,
             "mb-pool",
-            &[&pool_params, &hidden_b, &cu_seqlens_buf, &pooled_buf],
+            &[&pool_params, &norm_buf, &cu_seqlens_buf, &pooled_buf],
         );
 
         Self {
@@ -377,12 +389,11 @@ impl ModernScratchCache {
             mm_ih_params,
             rope_params,
             attn_params,
-            vec_h_params,
             swiglu_params,
             pool_params,
             embed_bg,
+            init_norm_bg,
             layer_bgs,
-            final_norm_bg,
             pool_bg,
         }
     }
@@ -679,16 +690,6 @@ impl GpuModernBertModel {
             }),
         );
         ctx.queue.write_buffer(
-            &cache.vec_h_params,
-            0,
-            bytemuck::bytes_of(&U32PairParams {
-                a: total_tokens * hidden,
-                b: 0,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-        );
-        ctx.queue.write_buffer(
             &cache.swiglu_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
@@ -714,7 +715,6 @@ impl GpuModernBertModel {
         );
 
         let wg_emb = [hidden.div_ceil(WG_64), total_tokens, 1];
-        let wg_h = [(total_tokens * hidden).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_split_rope = [(hidden / 2).div_ceil(WG_64), total_tokens, 1];
         let wg_mm_qkv = [
@@ -747,14 +747,14 @@ impl GpuModernBertModel {
         self.kernels
             .embed_lookup
             .encode_bound(&mut encoder, "mb-embed", &cache.embed_bg, wg_emb);
+        self.kernels.rms_norm.encode_bound(
+            &mut encoder,
+            "mb-init-norm",
+            &cache.init_norm_bg,
+            [total_tokens, 1, 1],
+        );
 
         for bgs in &cache.layer_bgs {
-            self.kernels.rms_norm.encode_bound(
-                &mut encoder,
-                "mb-attn-norm",
-                &bgs.attn_norm,
-                [total_tokens, 1, 1],
-            );
             self.kernels
                 .matmul_bias
                 .encode_bound(&mut encoder, "mb-qkv", &bgs.qkv, wg_mm_qkv);
@@ -773,13 +773,10 @@ impl GpuModernBertModel {
             self.kernels
                 .matmul_bias
                 .encode_bound(&mut encoder, "mb-attn-o", &bgs.attn_o, wg_mm_hh);
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "mb-attn-res", &bgs.attn_res, wg_h);
-            self.kernels.rms_norm.encode_bound(
+            self.kernels.residual_rms_norm_fused.encode_bound(
                 &mut encoder,
-                "mb-ffn-norm",
-                &bgs.ffn_norm,
+                "mb-attn-res-ffn-norm",
+                &bgs.attn_res_ffn_norm,
                 [total_tokens, 1, 1],
             );
             self.kernels.matmul_bias.encode_bound(
@@ -800,17 +797,14 @@ impl GpuModernBertModel {
                 &bgs.ffn_down,
                 wg_mm_ih,
             );
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "mb-ffn-res", &bgs.ffn_res, wg_h);
+            self.kernels.residual_rms_norm_fused.encode_bound(
+                &mut encoder,
+                "mb-ffn-res-next-norm",
+                &bgs.ffn_res_next_norm,
+                [total_tokens, 1, 1],
+            );
         }
 
-        self.kernels.rms_norm.encode_bound(
-            &mut encoder,
-            "mb-final-norm",
-            &cache.final_norm_bg,
-            [total_tokens, 1, 1],
-        );
         self.kernels.pool_l2.encode_bound(
             &mut encoder,
             "mb-pool",

@@ -211,6 +211,12 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ChatCompletionsRequest {
     pub model: Option<String>,
     pub messages: Vec<ChatMessage>,
@@ -222,6 +228,8 @@ pub struct ChatCompletionsRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -988,6 +996,19 @@ async fn chat_completions(
         ));
     }
 
+    let force_json = match req.response_format.as_ref().map(|r| r.kind.as_str()) {
+        None | Some("text") => false,
+        Some("json_object" | "json_schema") => true,
+        Some(other) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: format!("unsupported response_format.type '{other}'"),
+                }),
+            ));
+        }
+    };
+
     let model = req
         .model
         .unwrap_or_else(|| embedder.model_name().to_string());
@@ -1010,16 +1031,22 @@ async fn chat_completions(
         let model_stream = model.clone();
         let id_stream = chat_id.clone();
         tokio::task::spawn_blocking(move || {
-            let res = embedder.generate_chat_streaming(&prompt, sampling, None, |delta| {
-                let chunk = serde_json::json!({
-                    "id": id_stream,
-                    "object": "chat.completion.chunk",
-                    "model": model_stream,
-                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}],
-                });
-                let line = format!("data: {chunk}\n\n");
-                tx.blocking_send(Ok(Bytes::from(line))).is_ok()
-            });
+            let res = embedder.generate_chat_streaming_with_format(
+                &prompt,
+                sampling,
+                None,
+                force_json,
+                |delta| {
+                    let chunk = serde_json::json!({
+                        "id": id_stream,
+                        "object": "chat.completion.chunk",
+                        "model": model_stream,
+                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}],
+                    });
+                    let line = format!("data: {chunk}\n\n");
+                    tx.blocking_send(Ok(Bytes::from(line))).is_ok()
+                },
+            );
             match res {
                 Ok(_) => {
                     let done_chunk = serde_json::json!({
@@ -1053,7 +1080,7 @@ async fn chat_completions(
     let (text, prompt_tokens, completion_tokens) = run_guarded(&state, async move {
         tokio::task::spawn_blocking(move || {
             embedder
-                .generate_chat_streaming(&prompt, sampling, None, |_| true)
+                .generate_chat_streaming_with_format(&prompt, sampling, None, force_json, |_| true)
                 .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,

@@ -282,6 +282,150 @@ async fn qwen2_gqa_i4_tied_embeddings_and_chat_completions_sse_e2e() {
     assert!(sse_text.contains("data: [DONE]"));
 }
 
+#[tokio::test]
+async fn continuous_scheduler_concurrent_chat_and_json_response_format_work() {
+    let cfg = ModernBertConfig {
+        vocab_size: 32,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 128,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let safetensors_bytes = synthetic_qwen2_gqa_bytes(&cfg);
+    let weights = ModernBertWeights::from_safetensors_bytes(&safetensors_bytes, cfg).unwrap();
+
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<|endoftext|>": 0,
+                "user": 1,
+                "hello": 2,
+                "gpu": 3,
+                "vulkan": 4,
+                "{": 5,
+                "\"k\"": 6,
+                ":true}": 7,
+                "bad": 8,
+                "alpha": 9
+            },
+            "merges": []
+        }
+    })
+    .to_string();
+    let tokenizer = Arc::new(AnyTokenizer::from_tokenizer_json_str(&tok_json).unwrap());
+
+    let chat_embedder = Arc::new(
+        BertEmbedder::from_model_weights(
+            ModelWeights::ModernBert(Box::new(weights)),
+            tokenizer,
+            64,
+            "qwen2-json-test",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let batch_out = chat_embedder
+        .generate_chat_batch(
+            &["hello gpu", "vulkan hello"],
+            SamplingParams {
+                max_tokens: 3,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 1,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(batch_out.len(), 2);
+
+    let routes = vec![RouteDefinition {
+        name: "gpu".to_string(),
+        utterances: vec!["vulkan".to_string()],
+        threshold: 0.5,
+    }];
+    let router = Arc::new(
+        SemanticRouter::new(chat_embedder.clone(), routes, RouterConfig::default()).unwrap(),
+    );
+    let registry = ModelRegistry::new(chat_embedder.clone());
+    let app = build_http_router(AppState::new(router, chat_embedder).with_registry(registry));
+
+    let (r1, r2, r_json) = tokio::join!(
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-json-test",
+                        "messages": [{"role": "user", "content": "hello gpu"}],
+                        "max_tokens": 3,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        ),
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-json-test",
+                        "messages": [{"role": "user", "content": "vulkan hello"}],
+                        "max_tokens": 3,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        ),
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-json-test",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 6,
+                        "temperature": 0.0,
+                        "response_format": {"type": "json_object"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        ),
+    );
+    assert_eq!(r1.as_ref().unwrap().status(), StatusCode::OK);
+    assert_eq!(r2.as_ref().unwrap().status(), StatusCode::OK);
+    let json_resp = r_json.unwrap();
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(json_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed: ChatCompletionsResponse = serde_json::from_slice(&body).unwrap();
+    let content = &parsed.choices[0].message.content;
+    assert!(
+        content.starts_with('{'),
+        "expected JSON start, got {content}"
+    );
+    let _: serde_json::Value =
+        serde_json::from_str(content).expect("json_object response should parse as valid JSON");
+}
+
 #[test]
 #[ignore = "requires downloaded models/Qwen2.5-0.5B-Instruct checkpoint"]
 fn real_qwen2_gqa_causal_decode_matches_cpu_golden() {

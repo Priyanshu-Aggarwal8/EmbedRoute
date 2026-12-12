@@ -235,3 +235,63 @@ pub fn residual_rms_norm_gpu(
     let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
     Ok(Tensor::new(data, a.shape().clone())?)
 }
+
+pub fn residual_rms_norm_fused_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor), GpuError> {
+    let (rows_usize, cols_usize) = a.dims_2d()?;
+    if b.dims_2d()? != (rows_usize, cols_usize) {
+        return Err(CoreError::InvalidConfig(
+            "residual_rms_norm_fused inputs must share [rows, cols] shape".to_string(),
+        )
+        .into());
+    }
+    let w_len = weight.dims_1d()?;
+    if w_len != cols_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols_usize,
+            actual: w_len,
+        }
+        .into());
+    }
+
+    let rows = u32::try_from(rows_usize).map_err(|_| GpuError::LengthOverflow(rows_usize))?;
+    let cols = u32::try_from(cols_usize).map_err(|_| GpuError::LengthOverflow(cols_usize))?;
+    let slice = a.as_slice();
+    let byte_len = std::mem::size_of_val(slice) as u64;
+
+    let params_buf = buffer::uniform_buffer(
+        ctx,
+        "res-rms-fused-params",
+        &LayerNormParams {
+            rows,
+            cols,
+            eps,
+            _pad: 0,
+        },
+    );
+    let a_buf = buffer::storage_read_f32(ctx, "res-rms-fused-a", slice);
+    let b_buf = buffer::storage_read_f32(ctx, "res-rms-fused-b", b.as_slice());
+    let w_buf = buffer::storage_read_f32(ctx, "res-rms-fused-w", weight.as_slice());
+    let sum_buf = buffer::storage_rw_buffer(ctx, "res-rms-fused-sum", byte_len);
+    let norm_buf = buffer::storage_rw_buffer(ctx, "res-rms-fused-norm", byte_len);
+
+    dispatch::dispatch_compute(
+        ctx,
+        "residual-rms-norm-fused",
+        wgpu::include_wgsl!("../shaders/residual_rms_norm_fused.wgsl"),
+        &[&params_buf, &a_buf, &b_buf, &w_buf, &sum_buf, &norm_buf],
+        [rows, 1, 1],
+    );
+
+    let sum_data = buffer::readback_f32(ctx, &sum_buf, slice.len())?;
+    let norm_data = buffer::readback_f32(ctx, &norm_buf, slice.len())?;
+    Ok((
+        Tensor::new(sum_data, a.shape().clone())?,
+        Tensor::new(norm_data, a.shape().clone())?,
+    ))
+}

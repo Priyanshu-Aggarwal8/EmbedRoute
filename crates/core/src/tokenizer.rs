@@ -15,6 +15,14 @@ pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str, max_len: usize) -> TokenBatch;
     fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch;
     fn decode(&self, ids: &[u32]) -> String;
+
+    fn eos_token_id(&self) -> Option<u32> {
+        None
+    }
+
+    fn vocab_pieces(&self, vocab_size: usize) -> Vec<String> {
+        Vec::with_capacity(vocab_size.min(1))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +250,20 @@ impl Tokenizer for WordPieceTokenizer {
         }
         out
     }
+
+    fn vocab_pieces(&self, vocab_size: usize) -> Vec<String> {
+        let mut out = vec![String::new(); vocab_size];
+        for (tok, &id) in &self.vocab {
+            let idx = id as usize;
+            if idx < vocab_size && id != self.cls_id && id != self.sep_id && id != self.pad_id {
+                out[idx] = tok
+                    .strip_prefix(&self.subword_prefix)
+                    .unwrap_or(tok)
+                    .to_string();
+            }
+        }
+        out
+    }
 }
 
 fn gpt2_char_to_byte(ch: char) -> Option<u8> {
@@ -451,6 +473,39 @@ impl Tokenizer for BpeTokenizer {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    fn eos_token_id(&self) -> Option<u32> {
+        self.eos_id
+    }
+
+    fn vocab_pieces(&self, vocab_size: usize) -> Vec<String> {
+        let mut out = vec![String::new(); vocab_size];
+        for (tok, &id) in &self.vocab {
+            let idx = id as usize;
+            if idx >= vocab_size
+                || Some(id) == self.bos_id
+                || Some(id) == self.eos_id
+                || id == self.pad_id
+            {
+                continue;
+            }
+            if !self.byte_level {
+                out[idx] = tok.clone();
+            } else {
+                let mut bytes = Vec::new();
+                for ch in tok.chars() {
+                    if let Some(b) = gpt2_char_to_byte(ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0_u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                out[idx] = String::from_utf8_lossy(&bytes).into_owned();
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +624,25 @@ impl Tokenizer for UnigramTokenizer {
         }
         raw.replace('\u{2581}', " ").trim_start().to_string()
     }
+
+    fn eos_token_id(&self) -> Option<u32> {
+        self.eos_id
+    }
+
+    fn vocab_pieces(&self, vocab_size: usize) -> Vec<String> {
+        let mut out = vec![String::new(); vocab_size];
+        for (tok, &(id, _)) in &self.pieces {
+            let idx = id as usize;
+            if idx < vocab_size
+                && Some(id) != self.bos_id
+                && Some(id) != self.eos_id
+                && id != self.pad_id
+            {
+                out[idx] = tok.replace('\u{2581}', " ");
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -600,6 +674,21 @@ impl Tokenizer for AnyTokenizer {
             Self::WordPiece(t) => t.decode(ids),
             Self::Bpe(t) => t.decode(ids),
             Self::Unigram(t) => t.decode(ids),
+        }
+    }
+    fn eos_token_id(&self) -> Option<u32> {
+        match self {
+            Self::WordPiece(t) => t.eos_token_id(),
+            Self::Bpe(t) => t.eos_token_id(),
+            Self::Unigram(t) => t.eos_token_id(),
+        }
+    }
+
+    fn vocab_pieces(&self, vocab_size: usize) -> Vec<String> {
+        match self {
+            Self::WordPiece(t) => t.vocab_pieces(vocab_size),
+            Self::Bpe(t) => t.vocab_pieces(vocab_size),
+            Self::Unigram(t) => t.vocab_pieces(vocab_size),
         }
     }
 }

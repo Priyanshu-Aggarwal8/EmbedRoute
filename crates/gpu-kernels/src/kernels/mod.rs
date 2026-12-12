@@ -1,3 +1,4 @@
+pub mod argmax;
 pub mod attention;
 pub mod cosine;
 pub mod gelu;

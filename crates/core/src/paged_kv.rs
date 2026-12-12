@@ -4,6 +4,23 @@ use crate::{CoreError, Tensor, TensorShape};
 
 pub const KV_PAGE_SIZE: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCachePrecision {
+    #[default]
+    F32,
+    F16,
+}
+
+impl KvCachePrecision {
+    pub fn from_label(label: &str) -> Self {
+        if label.eq_ignore_ascii_case("f16") || label.eq_ignore_ascii_case("fp16") {
+            Self::F16
+        } else {
+            Self::F32
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PagedBlockAllocator {
     num_pages: usize,
