@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use embedroute_core::TokenBatch;
+use embedroute_core::{TokenBatch, Tokenizer};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BatcherStats {
@@ -44,9 +44,16 @@ struct BatchJob {
     reply: mpsc::SyncSender<Result<Vec<Vec<f32>>, String>>,
 }
 
+struct RawBatchJob {
+    texts: Vec<String>,
+    reply: mpsc::SyncSender<Result<Vec<Vec<f32>>, String>>,
+}
+
 pub struct TokenBatcher {
     tx: Option<mpsc::Sender<BatchJob>>,
+    raw_tx: Option<mpsc::Sender<RawBatchJob>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    tok_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TokenBatcher {
@@ -60,8 +67,68 @@ impl TokenBatcher {
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<BatchJob>();
+        let worker = Self::spawn_gpu_worker(max_batch_items, window, stats, rx, dispatch_fn);
+        Self {
+            tx: Some(tx),
+            raw_tx: None,
+            worker: Mutex::new(Some(worker)),
+            tok_worker: Mutex::new(None),
+        }
+    }
+
+    pub fn with_tokenizer<F>(
+        max_batch_items: usize,
+        window: Duration,
+        stats: Arc<AtomicEmbedStats>,
+        tokenizer: Arc<dyn Tokenizer>,
+        max_seq_len: usize,
+        dispatch_fn: F,
+    ) -> Self
+    where
+        F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<BatchJob>();
+        let worker = Self::spawn_gpu_worker(max_batch_items, window, stats, rx, dispatch_fn);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawBatchJob>();
+        let gpu_tx = tx.clone();
+        let tok_worker = thread::spawn(move || {
+            while let Ok(raw) = raw_rx.recv() {
+                let tokens: Vec<TokenBatch> = raw
+                    .texts
+                    .iter()
+                    .map(|t| tokenizer.encode(t, max_seq_len))
+                    .collect();
+                if gpu_tx
+                    .send(BatchJob {
+                        tokens,
+                        reply: raw.reply,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            raw_tx: Some(raw_tx),
+            worker: Mutex::new(Some(worker)),
+            tok_worker: Mutex::new(Some(tok_worker)),
+        }
+    }
+
+    fn spawn_gpu_worker<F>(
+        max_batch_items: usize,
+        window: Duration,
+        stats: Arc<AtomicEmbedStats>,
+        rx: mpsc::Receiver<BatchJob>,
+        dispatch_fn: F,
+    ) -> JoinHandle<()>
+    where
+        F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
+    {
         let cap = max_batch_items.max(1);
-        let worker = thread::spawn(move || {
+        thread::spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut group = vec![first];
                 let mut total_items = group[0].tokens.len();
@@ -131,12 +198,27 @@ impl TokenBatcher {
                     }
                 }
             }
-        });
+        })
+    }
 
-        Self {
-            tx: Some(tx),
-            worker: Mutex::new(Some(worker)),
-        }
+    pub fn submit_texts(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+        let Some(raw_tx) = &self.raw_tx else {
+            return Err("pipelined pre-tokenizer is not enabled".to_string());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        raw_tx
+            .send(RawBatchJob {
+                texts,
+                reply: reply_tx,
+            })
+            .map_err(|_| "pre-tokenization worker stopped".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "micro-batcher reply channel closed".to_string())?
+    }
+
+    pub fn has_pipelined_tokenizer(&self) -> bool {
+        self.raw_tx.is_some()
     }
 
     pub fn submit(&self, tokens: Vec<TokenBatch>) -> Result<Vec<Vec<f32>>, String> {
@@ -157,7 +239,13 @@ impl TokenBatcher {
 
 impl Drop for TokenBatcher {
     fn drop(&mut self) {
+        drop(self.raw_tx.take());
         drop(self.tx.take());
+        if let Ok(mut guard) = self.tok_worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
         {
@@ -206,5 +294,34 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.vectors_total, 4);
         assert!(snap.batches_total < 4);
+    }
+
+    #[test]
+    fn pipelined_tokenizer_worker_processes_concurrent_text_batches() {
+        use embedroute_core::WordPieceTokenizer;
+
+        let tok = Arc::new(
+            WordPieceTokenizer::from_vocab_str("[PAD]\n[UNK]\n[CLS]\n[SEP]\ngpu\nshader\n")
+                .unwrap(),
+        );
+        let stats = Arc::new(AtomicEmbedStats::default());
+        let batcher = TokenBatcher::with_tokenizer(
+            8,
+            Duration::from_millis(10),
+            stats.clone(),
+            tok,
+            16,
+            |slices| {
+                Ok(slices
+                    .iter()
+                    .map(|(ids, _)| vec![ids.len() as f32])
+                    .collect())
+            },
+        );
+        assert!(batcher.has_pipelined_tokenizer());
+        let out = batcher
+            .submit_texts(vec!["gpu".to_string(), "gpu shader".to_string()])
+            .unwrap();
+        assert_eq!(out, vec![vec![3.0], vec![4.0]]);
     }
 }

@@ -18,7 +18,7 @@ use embedroute_server::grpc::{
     GrpcRouteRequest, JsonCodec, pb,
 };
 use embedroute_server::http::{AppState, EmbeddingsResponse, RerankResponse, build_http_router};
-use embedroute_server::{ServerRuntime, encode_f32_base64};
+use embedroute_server::{ModelRegistry, ServerRuntime, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tonic::transport::{Endpoint, Server as TonicServer, server::TcpIncoming};
@@ -1092,4 +1092,94 @@ async fn http_rerank_endpoint_supports_cross_encoder_head_and_biencoder_fallback
         .unwrap();
     assert_eq!(bi_ranked.len(), 1);
     assert_eq!(bi_ranked[0].0, 1);
+}
+
+#[tokio::test]
+async fn multi_model_registry_and_ivf_routing_work_end_to_end() {
+    let (router, default_embedder) = test_components();
+    let cfg32 = BertConfig {
+        vocab_size: 16,
+        hidden_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_position_embeddings: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let weights32 =
+        BertWeights::from_safetensors_bytes(&synthetic_bert_bytes(&cfg32), cfg32).unwrap();
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nbilling\ninvoice\ngpu\nshader\n";
+    let tok = Arc::new(WordPieceTokenizer::from_vocab_str(vocab).unwrap());
+    let alt_embedder = Arc::new(
+        BertEmbedder::from_weights(weights32, tok, 16, "alt-bert-32", true)
+            .unwrap()
+            .with_micro_batching(8, 2),
+    );
+
+    let registry = ModelRegistry::new(default_embedder.clone());
+    registry.register("alt-bert-32", alt_embedder).unwrap();
+    let app = build_http_router(AppState::new(router, default_embedder).with_registry(registry));
+
+    let models_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_res.status(), StatusCode::OK);
+    let models_body = axum::body::to_bytes(models_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let models_json: serde_json::Value = serde_json::from_slice(&models_body).unwrap();
+    let ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["alt-bert-32", "synthetic-bert"]);
+
+    let alt_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"alt-bert-32","input":["billing invoice"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alt_res.status(), StatusCode::OK);
+    let alt_body = axum::body::to_bytes(alt_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let alt_parsed: EmbeddingsResponse = serde_json::from_slice(&alt_body).unwrap();
+    assert_eq!(alt_parsed.model, "alt-bert-32");
+    assert_eq!(alt_parsed.data[0].embedding.len(), 32);
+
+    let missing_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"does-not-exist","input":["billing"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
 }

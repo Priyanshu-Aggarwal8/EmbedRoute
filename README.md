@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 # EmbedRoute
 
@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v2.0.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,7 +24,7 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v1.2.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v2.0.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe |
 | **Tokenizer runtime** | C++ `tokenizers` / Oniguruma bindings | Pure-Rust `WordPiece`, `BPE`, and `Unigram` Viterbi |
@@ -42,7 +42,7 @@ EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transform
 - **OpenAI API, Reranking & gRPC Dual Transport:**
   - HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions` + `encoding_format: "float" | "base64"`), `POST /v1/rerank` (Cross-Encoder pair scoring + `top_n` + `return_documents`), `POST /v1/route` (`top_k` + batching), `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`.
   - HTTP/2 gRPC (`tonic`): Binary Protobuf (`prost`) & JSON dual-codec support on `/embedroute.v1.EmbedRouteService/Embed`, `/Route`, `/RouteBatch`, `/Rerank`, and `/grpc.health.v1.Health/Check`.
-- **Enterprise Hardening Built In:** `x-request-id` correlation headers, constant-time `EMBEDROUTE_API_KEY` Bearer authentication, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED` backpressure), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXCEEDED`), persistent `EMRTIDX1` binary route index snapshotting (`EMBEDROUTE_ROUTE_INDEX`), and Unix `SIGTERM` / `Ctrl+C` graceful drain.
+- **Enterprise Hardening & Scale (`v2.0.0`):** `x-request-id` correlation headers, constant-time `EMBEDROUTE_API_KEY` Bearer authentication, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXHAUSTED`), multi-model `ModelRegistry` (`EMBEDROUTE_MODELS_CONFIG`), two-stage off-thread tokenization pipeline, persistent `EMRTIDX1` / clustered `IVF` `EMRTIDX2` route index snapshotting (`EMBEDROUTE_IVF_CLUSTERS`), and Unix `SIGTERM` / `Ctrl+C` graceful drain.
 
 ---
 
@@ -71,8 +71,8 @@ HTTP /v1/* (Axum) or gRPC (Tonic)
 | --- | --- |
 | `embedroute-core` ([crates/core](crates/core)) | Contiguous `Tensor` storage, WordPiece/BPE/Unigram tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders, Q8/F16 packers, and CPU golden ops |
 | `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `23` portable WGSL shaders (KV-tiled FlashAttention + causal mask, `SHADER_F16` attention, `RMSNorm`, fused residual+LayerNorm/RMSNorm & `split_qkv_rope`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), `GpuBertModel`/`GpuNomicModel`/`GpuModernBertModel`, and `naga` validation |
-| `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, query/document prefixes, and `EMRTIDX1` persistent binary route indexes |
-| `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, `TokenBatcher`, `HotRouter`, Prometheus metrics, auth/backpressure guards, and CLI subcommands |
+| `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, spherical K-Means `IVF` clustering, query/document prefixes, and `EMRTIDX1`/`EMRTIDX2` persistent binary route indexes |
+| `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, pipelined pre-tokenization `TokenBatcher`, multi-model `ModelRegistry`, `HotRouter`, Prometheus metrics, auth/backpressure guards, and CLI subcommands |
 | `embedroute-benches` ([benches](benches)) | `criterion` benchmarks comparing CPU golden references vs `wgpu` and router lookups |
 
 ---
@@ -183,7 +183,10 @@ embedroute-server serve         # Run dual HTTP + gRPC server (default)
 | `EMBEDROUTE_EXACT_CACHE_CAP` | `1024` | Override L1 exact cache entry capacity |
 | `EMBEDROUTE_SEMANTIC_CACHE_CAP` | `0` | Override L1.5 semantic vector cache capacity |
 | `EMBEDROUTE_SEMANTIC_CACHE_THRESHOLD` | `0.96` | Cosine similarity cutoff for L1.5 semantic cache hits |
-| `EMBEDROUTE_ROUTE_INDEX` | — | Persistent `EMRTIDX1` binary route index path (`routes.idx`) |
+| `EMBEDROUTE_ROUTE_INDEX` | — | Persistent `EMRTIDX1`/`EMRTIDX2` binary route index path (`routes.idx`) |
+| `EMBEDROUTE_IVF_CLUSTERS` | `0` (flat scan) | Coarse K-Means IVF cluster count (`> 0` builds `EMRTIDX2`) |
+| `EMBEDROUTE_IVF_NPROBE` | `1` | Number of nearest IVF centroids probed per query |
+| `EMBEDROUTE_MODELS_CONFIG` | — | Path to JSON array registering additional hot models in `ModelRegistry` |
 | `EMBEDROUTE_MAX_INFLIGHT` | Unbounded | Max concurrent requests before `429` / `RESOURCE_EXHAUSTED` |
 | `EMBEDROUTE_REQUEST_TIMEOUT_MS` | Unbounded | Per-request timeout before `504` / `DEADLINE_EXCEEDED` |
 | `EMBEDROUTE_API_KEY` | Open | Optional Bearer secret guarding `/v1/*` and gRPC RPCs |
@@ -213,6 +216,7 @@ Measured via `cargo bench -p embedroute-benches --bench kernels` on an entry-lev
 | Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
+| Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `169.04 µs` (vs `1.15 ms` flat) | n/a | `6.82x` |
 
 ---
 

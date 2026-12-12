@@ -2,6 +2,11 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [2.0.0] - 2026-12-12
+- **Clustered IVF Route Indexing & `EMRTIDX2` Persistence:** Added deterministic two-level spherical K-Means (`IvfIndex`) coarse-to-fine pruning (`RouterConfig.ivf_clusters` / `ivf_nprobe`, `EMBEDROUTE_IVF_CLUSTERS` / `EMBEDROUTE_IVF_NPROBE`) plus `EMRTIDX2` binary snapshots capturing centroids and cluster buckets—cutting `4,096`-utterance `384`-dim lookup from `1.15 ms` to `169.04 µs` (`6.82x` speedup).
+- **Multi-Model Hot `ModelRegistry`:** Added `ModelRegistry` (`EMBEDROUTE_MODELS_CONFIG` JSON manifests), multi-model `GET /v1/models` enumeration, and per-request `"model"` routing (`404` / `NOT_FOUND` on unknown IDs) across `/v1/embeddings`, `/v1/rerank`, and gRPC `Embed`/`Rerank`.
+- **Two-Stage Off-Thread Pre-Tokenization Batcher:** Upgraded `TokenBatcher` with a dedicated background tokenization stage (`TokenBatcher::with_tokenizer`) overlapping CPU tokenization of batch `N+1` with GPU compute of batch `N`.
+
 ## [1.2.0] - 2026-12-12
 - **ModernBERT & Causal Decoder Embeddings (`RMSNorm` + `LastToken` Pooling):** Added `rms_norm_cpu`, `rms_norm.wgsl`, `residual_rms_norm.wgsl`, `PoolingStrategy::LastToken` (`pool_l2.wgsl` mode `2`, `EMBEDROUTE_POOLING=last_token`), `AttentionParams.is_causal` lower-triangular masking (`attention.wgsl` & `attention_hw_f16.wgsl`), and `ModelConfig::ModernBert` (`modernbert`, `qwen2`, `qwen3`, `llama`, `mistral` HF auto-detection + full `F32`/`F16`/`I8` GPU backend).
 - **Cross-Encoder Reranking (`/v1/rerank` + gRPC `Rerank`):** Added `Tokenizer::encode_pair` across WordPiece/BPE/Unigram tokenizers, `RerankHead` safetensors classifier auto-loading (`classifier.*` / `classifier.out_proj.*`) with bi-encoder cosine fallback, HTTP `POST /v1/rerank`, and gRPC `EmbedRouteService/Rerank` (`HybridCodec` Protobuf + JSON).

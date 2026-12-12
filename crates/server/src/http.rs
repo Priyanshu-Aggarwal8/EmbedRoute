@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::BertEmbedder;
 use crate::{
-    HotRouter, RoutesManifest, ServerRuntime, apply_matryoshka, build_router_from_manifest,
-    encode_f32_base64, verify_bearer,
+    HotRouter, ModelRegistry, RoutesManifest, ServerRuntime, apply_matryoshka,
+    build_router_from_manifest, encode_f32_base64, verify_bearer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -27,18 +27,27 @@ static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 pub struct AppState {
     pub router: HotRouter,
     pub embedder: Arc<BertEmbedder>,
+    pub registry: ModelRegistry,
     pub routes_path: Option<PathBuf>,
     pub runtime: ServerRuntime,
 }
 
 impl AppState {
     pub fn new(router: impl Into<HotRouter>, embedder: Arc<BertEmbedder>) -> Self {
+        let registry = ModelRegistry::new(embedder.clone());
         Self {
             router: router.into(),
             embedder,
+            registry,
             routes_path: None,
             runtime: ServerRuntime::default(),
         }
+    }
+
+    pub fn with_registry(mut self, registry: ModelRegistry) -> Self {
+        self.embedder = registry.default_embedder();
+        self.registry = registry;
+        self
     }
 
     pub fn with_runtime(mut self, runtime: ServerRuntime) -> Self {
@@ -186,16 +195,16 @@ pub struct RerankResponse {
 }
 
 #[derive(Serialize)]
-struct ModelCard<'a> {
-    id: &'a str,
+struct ModelCard {
+    id: String,
     object: &'static str,
     owned_by: &'static str,
 }
 
 #[derive(Serialize)]
-struct ModelsListResponse<'a> {
+struct ModelsListResponse {
     object: &'static str,
-    data: Vec<ModelCard<'a>>,
+    data: Vec<ModelCard>,
 }
 
 #[derive(Serialize)]
@@ -405,13 +414,19 @@ async fn reload_routes(
 }
 
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let body = ModelsListResponse {
-        object: "list",
-        data: vec![ModelCard {
-            id: state.embedder.model_name(),
+    let data = state
+        .registry
+        .list()
+        .into_iter()
+        .map(|id| ModelCard {
+            id,
             object: "model",
             owned_by: "embedroute",
-        }],
+        })
+        .collect();
+    let body = ModelsListResponse {
+        object: "list",
+        data,
     };
     Json(serde_json::to_value(body).unwrap_or_default())
 }
@@ -514,8 +529,19 @@ async fn embeddings(
             ));
         }
     };
+    let embedder = state
+        .registry
+        .resolve(req.model.as_deref())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    error: format!("unknown model '{}'", req.model.as_deref().unwrap_or("")),
+                }),
+            )
+        })?;
     let dimensions = req.dimensions;
-    let model_dim = state.embedder.dim();
+    let model_dim = embedder.dim();
     if let Some(d) = dimensions
         && (d == 0 || d > model_dim)
     {
@@ -529,8 +555,7 @@ async fn embeddings(
 
     let model = req
         .model
-        .unwrap_or_else(|| state.embedder.model_name().to_string());
-    let embedder = state.embedder.clone();
+        .unwrap_or_else(|| embedder.model_name().to_string());
 
     let (data, total_tokens) = run_guarded(&state, async move {
         tokio::task::spawn_blocking(move || {
@@ -609,14 +634,24 @@ async fn rerank(
             }),
         ));
     }
+    let embedder = state
+        .registry
+        .resolve(req.model.as_deref())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    error: format!("unknown model '{}'", req.model.as_deref().unwrap_or("")),
+                }),
+            )
+        })?;
     let model = req
         .model
-        .unwrap_or_else(|| state.embedder.model_name().to_string());
+        .unwrap_or_else(|| embedder.model_name().to_string());
     let return_documents = req.return_documents.unwrap_or(false);
     let top_n = req.top_n;
     let query = req.query;
     let documents = req.documents;
-    let embedder = state.embedder.clone();
 
     let (results, total_tokens) = run_guarded(&state, async move {
         tokio::task::spawn_blocking(move || {

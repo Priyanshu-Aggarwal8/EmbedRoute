@@ -290,10 +290,12 @@ impl BertEmbedder {
         }
         let engine = self.engine.clone();
         let stats = self.stats.clone();
-        self.batcher = Some(TokenBatcher::new(
+        self.batcher = Some(TokenBatcher::with_tokenizer(
             max_batch_items,
             Duration::from_millis(window_ms),
             stats,
+            self.tokenizer.clone(),
+            self.max_seq_len,
             move |slices| engine.run_batch(slices),
         ));
         self
@@ -454,6 +456,14 @@ impl TextEmbedder for BertEmbedder {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
         if texts.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(batcher) = &self.batcher
+            && batcher.has_pipelined_tokenizer()
+        {
+            let owned: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
+            return batcher
+                .submit_texts(owned)
+                .map_err(RouterError::EmbedFailed);
         }
         let tokenized: Vec<_> = texts
             .iter()

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
+const INDEX_MAGIC_V2: &[u8; 8] = b"EMRTIDX2";
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -54,6 +55,10 @@ pub struct RouterConfig {
     pub query_prefix: Option<String>,
     #[serde(default)]
     pub document_prefix: Option<String>,
+    #[serde(default)]
+    pub ivf_clusters: usize,
+    #[serde(default)]
+    pub ivf_nprobe: usize,
 }
 
 impl Default for RouterConfig {
@@ -64,6 +69,8 @@ impl Default for RouterConfig {
             normalize_cache_keys: true,
             query_prefix: None,
             document_prefix: None,
+            ivf_clusters: 0,
+            ivf_nprobe: 0,
         }
     }
 }
@@ -139,7 +146,112 @@ fn route_manifest_fingerprint(
             h = hash_delimited(h, utterance.as_bytes());
         }
     }
+    if config.ivf_clusters > 0 {
+        h = fnv1a_update(h, &(config.ivf_clusters as u64).to_le_bytes());
+    }
     h
+}
+
+#[derive(Debug, Clone)]
+struct IvfIndex {
+    centroids: Vec<f32>,
+    num_clusters: usize,
+    nprobe: usize,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl IvfIndex {
+    fn build(
+        matrix: &[f32],
+        num_utt: usize,
+        dim: usize,
+        clusters: usize,
+        nprobe: usize,
+    ) -> Option<Self> {
+        if clusters == 0 || num_utt <= clusters || dim == 0 {
+            return None;
+        }
+        let k = clusters.min(num_utt);
+        let probe = nprobe.clamp(1, k);
+        let mut centroids = Vec::with_capacity(k * dim);
+        for c in 0..k {
+            let src_idx = (c * num_utt) / k;
+            centroids.extend_from_slice(&matrix[src_idx * dim..(src_idx + 1) * dim]);
+        }
+
+        let mut assign = vec![0_usize; num_utt];
+        for _iter in 0..8 {
+            let mut sums = vec![0.0_f32; k * dim];
+            let mut counts = vec![0_usize; k];
+            for (u_idx, slot) in assign.iter_mut().enumerate() {
+                let row = &matrix[u_idx * dim..(u_idx + 1) * dim];
+                let mut best_c = 0_usize;
+                let mut best_sim = f32::NEG_INFINITY;
+                for c in 0..k {
+                    let c_row = &centroids[c * dim..(c + 1) * dim];
+                    let sim: f32 = row.iter().zip(c_row.iter()).map(|(a, b)| a * b).sum();
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_c = c;
+                    }
+                }
+                *slot = best_c;
+                counts[best_c] += 1;
+                let sum_slice = &mut sums[best_c * dim..(best_c + 1) * dim];
+                for (dst, &val) in sum_slice.iter_mut().zip(row.iter()) {
+                    *dst += val;
+                }
+            }
+            for c in 0..k {
+                if counts[c] > 0 {
+                    let norm = l2_normalize_cpu(&sums[c * dim..(c + 1) * dim]);
+                    centroids[c * dim..(c + 1) * dim].copy_from_slice(&norm);
+                }
+            }
+        }
+
+        let mut buckets = vec![Vec::new(); k];
+        for (u_idx, &c) in assign.iter().enumerate() {
+            buckets[c].push(u_idx);
+        }
+        Some(Self {
+            centroids,
+            num_clusters: k,
+            nprobe: probe,
+            buckets,
+        })
+    }
+
+    fn score_query(
+        &self,
+        matrix: &[f32],
+        num_utt: usize,
+        dim: usize,
+        query_vec: &[f32],
+    ) -> Vec<f32> {
+        let mut cluster_scores: Vec<(usize, f32)> = (0..self.num_clusters)
+            .map(|c| {
+                let c_row = &self.centroids[c * dim..(c + 1) * dim];
+                let sim: f32 = c_row.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
+                (c, sim)
+            })
+            .collect();
+        let probe = self.nprobe.min(self.num_clusters);
+        if probe < cluster_scores.len() {
+            cluster_scores.select_nth_unstable_by(probe - 1, |a, b| b.1.total_cmp(&a.1));
+            cluster_scores.truncate(probe);
+        }
+
+        let mut scores = vec![f32::NEG_INFINITY; num_utt];
+        for (c, _) in cluster_scores {
+            for &u_idx in &self.buckets[c] {
+                let row = &matrix[u_idx * dim..(u_idx + 1) * dim];
+                let dot: f32 = row.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
+                scores[u_idx] = dot;
+            }
+        }
+        scores
+    }
 }
 
 pub trait MatrixScorer: Send + Sync {
@@ -272,6 +384,7 @@ pub struct SemanticRouter {
     l1_5_hits: AtomicU64,
     misses: AtomicU64,
     matrix_scorer: Option<Arc<dyn MatrixScorer>>,
+    ivf: Option<IvfIndex>,
     default_top_k: usize,
 }
 
@@ -339,6 +452,33 @@ impl SemanticRouter {
         dim: usize,
         config: RouterConfig,
     ) -> Self {
+        let ivf = IvfIndex::build(
+            &utterance_matrix,
+            utterance_route_idx.len(),
+            dim,
+            config.ivf_clusters,
+            config.ivf_nprobe.max(1),
+        );
+        Self::assemble_with_ivf(
+            embedder,
+            routes,
+            utterance_matrix,
+            utterance_route_idx,
+            dim,
+            config,
+            ivf,
+        )
+    }
+
+    fn assemble_with_ivf(
+        embedder: Arc<dyn TextEmbedder>,
+        routes: Vec<RouteDefinition>,
+        utterance_matrix: Vec<f32>,
+        utterance_route_idx: Vec<usize>,
+        dim: usize,
+        config: RouterConfig,
+        ivf: Option<IvfIndex>,
+    ) -> Self {
         Self {
             embedder,
             routes,
@@ -352,6 +492,7 @@ impl SemanticRouter {
             l1_5_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             matrix_scorer: None,
+            ivf,
             default_top_k: 0,
             config,
         }
@@ -367,16 +508,40 @@ impl SemanticRouter {
         let fingerprint =
             route_manifest_fingerprint(model_tag, self.dim, &self.routes, &self.config);
         let num_utt = self.utterance_route_idx.len();
-        let mut buf = Vec::with_capacity(32 + num_utt * 4 + self.utterance_matrix.len() * 4);
-        buf.extend_from_slice(INDEX_MAGIC);
-        buf.extend_from_slice(&fingerprint.to_le_bytes());
-        buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
-        buf.extend_from_slice(&(num_utt as u64).to_le_bytes());
-        for &idx in &self.utterance_route_idx {
-            buf.extend_from_slice(&(idx as u32).to_le_bytes());
-        }
-        for &val in &self.utterance_matrix {
-            buf.extend_from_slice(&val.to_le_bytes());
+        let mut buf = Vec::with_capacity(48 + num_utt * 4 + self.utterance_matrix.len() * 4);
+        if let Some(ivf) = &self.ivf {
+            buf.extend_from_slice(INDEX_MAGIC_V2);
+            buf.extend_from_slice(&fingerprint.to_le_bytes());
+            buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
+            buf.extend_from_slice(&(num_utt as u64).to_le_bytes());
+            buf.extend_from_slice(&(ivf.num_clusters as u64).to_le_bytes());
+            buf.extend_from_slice(&(ivf.nprobe as u64).to_le_bytes());
+            for &idx in &self.utterance_route_idx {
+                buf.extend_from_slice(&(idx as u32).to_le_bytes());
+            }
+            for &val in &self.utterance_matrix {
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            for &c in &ivf.centroids {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            for bucket in &ivf.buckets {
+                buf.extend_from_slice(&(bucket.len() as u32).to_le_bytes());
+                for &u in bucket {
+                    buf.extend_from_slice(&(u as u32).to_le_bytes());
+                }
+            }
+        } else {
+            buf.extend_from_slice(INDEX_MAGIC);
+            buf.extend_from_slice(&fingerprint.to_le_bytes());
+            buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
+            buf.extend_from_slice(&(num_utt as u64).to_le_bytes());
+            for &idx in &self.utterance_route_idx {
+                buf.extend_from_slice(&(idx as u32).to_le_bytes());
+            }
+            for &val in &self.utterance_matrix {
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
         }
         std::fs::write(path, &buf)?;
         Ok(())
@@ -396,7 +561,21 @@ impl SemanticRouter {
         let (_, expected_route_idx) =
             prepare_utterances(routes, config.document_prefix.as_deref()).ok()?;
         let bytes = std::fs::read(path.as_ref()).ok()?;
-        if bytes.len() < 32 || &bytes[0..8] != INDEX_MAGIC {
+        if bytes.len() < 32 {
+            return None;
+        }
+        let is_v2 = &bytes[0..8] == INDEX_MAGIC_V2;
+        if !is_v2 && &bytes[0..8] != INDEX_MAGIC {
+            return None;
+        }
+        if is_v2 && config.ivf_clusters == 0 {
+            return None;
+        }
+        if !is_v2 && config.ivf_clusters > 0 && expected_route_idx.len() > config.ivf_clusters {
+            return None;
+        }
+        let header_len = if is_v2 { 48 } else { 32 };
+        if bytes.len() < header_len {
             return None;
         }
         let saved_fp = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
@@ -406,14 +585,14 @@ impl SemanticRouter {
         if saved_fp != expected_fp || saved_dim != dim || saved_utt != expected_route_idx.len() {
             return None;
         }
-        let expected_len = 32_usize
+
+        let mut offset = header_len;
+        let base_bytes = header_len
             .checked_add(saved_utt.checked_mul(4)?)?
             .checked_add(saved_utt.checked_mul(dim)?.checked_mul(4)?)?;
-        if bytes.len() != expected_len {
+        if bytes.len() < base_bytes || (!is_v2 && bytes.len() != base_bytes) {
             return None;
         }
-
-        let mut offset = 32;
         for &expected_idx in &expected_route_idx {
             let idx = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
             if idx != expected_idx {
@@ -422,7 +601,7 @@ impl SemanticRouter {
             offset += 4;
         }
         let mut matrix = Vec::with_capacity(saved_utt * dim);
-        while offset < bytes.len() {
+        for _ in 0..(saved_utt * dim) {
             let val = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
             if !val.is_finite() {
                 return None;
@@ -430,19 +609,74 @@ impl SemanticRouter {
             matrix.push(val);
             offset += 4;
         }
+
+        let ivf = if is_v2 {
+            let num_clusters = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
+            let saved_nprobe = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+            let centroid_elems = num_clusters.checked_mul(dim)?;
+            let centroid_bytes = centroid_elems.checked_mul(4)?;
+            if offset + centroid_bytes > bytes.len() {
+                return None;
+            }
+            let mut centroids = Vec::with_capacity(centroid_elems);
+            for _ in 0..centroid_elems {
+                let v = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+                if !v.is_finite() {
+                    return None;
+                }
+                centroids.push(v);
+                offset += 4;
+            }
+            let mut buckets = Vec::with_capacity(num_clusters);
+            for _ in 0..num_clusters {
+                if offset + 4 > bytes.len() {
+                    return None;
+                }
+                let blen = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+                offset += 4;
+                if offset + blen * 4 > bytes.len() {
+                    return None;
+                }
+                let mut bucket = Vec::with_capacity(blen);
+                for _ in 0..blen {
+                    let u = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+                    if u >= saved_utt {
+                        return None;
+                    }
+                    bucket.push(u);
+                    offset += 4;
+                }
+                buckets.push(bucket);
+            }
+            if offset != bytes.len() {
+                return None;
+            }
+            let probe = config.ivf_nprobe.max(saved_nprobe).clamp(1, num_clusters);
+            Some(IvfIndex {
+                centroids,
+                num_clusters,
+                nprobe: probe,
+                buckets,
+            })
+        } else {
+            None
+        };
+
         tracing::info!(
             routes = routes.len(),
             utterances = saved_utt,
             dim,
+            ivf_clusters = ivf.as_ref().map_or(0, |i| i.num_clusters),
             "loaded persistent semantic route index"
         );
-        Some(Self::assemble(
+        Some(Self::assemble_with_ivf(
             embedder,
             routes.to_vec(),
             matrix,
             expected_route_idx,
             dim,
             config.clone(),
+            ivf,
         ))
     }
 
@@ -474,6 +708,23 @@ impl SemanticRouter {
     pub fn with_default_top_k(mut self, top_k: usize) -> Self {
         self.default_top_k = top_k;
         self
+    }
+
+    pub fn with_ivf(mut self, clusters: usize, nprobe: usize) -> Self {
+        self.config.ivf_clusters = clusters;
+        self.config.ivf_nprobe = nprobe;
+        self.ivf = IvfIndex::build(
+            &self.utterance_matrix,
+            self.utterance_route_idx.len(),
+            self.dim,
+            clusters,
+            nprobe.max(1),
+        );
+        self
+    }
+
+    pub fn ivf_cluster_count(&self) -> usize {
+        self.ivf.as_ref().map_or(0, |i| i.num_clusters)
     }
 
     pub fn utterance_matrix(&self) -> &[f32] {
@@ -717,7 +968,13 @@ impl SemanticRouter {
 
         if !l2_indices.is_empty() {
             let num_utt = self.utterance_route_idx.len();
-            let batch_scores = if let Some(scorer) = &self.matrix_scorer {
+            let batch_scores = if let Some(ivf) = &self.ivf {
+                let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
+                for v in &l2_vecs {
+                    flat.extend(ivf.score_query(&self.utterance_matrix, num_utt, self.dim, v));
+                }
+                flat
+            } else if let Some(scorer) = &self.matrix_scorer {
                 let mut flat = Vec::with_capacity(l2_vecs.len() * self.dim);
                 for v in &l2_vecs {
                     flat.extend_from_slice(v);
@@ -1213,6 +1470,75 @@ mod tests {
         assert!(!hit3);
         assert_eq!(stale_embedder.calls.load(Ordering::SeqCst), 2);
         assert_eq!(r3.num_utterances(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ivf_clustered_index_routes_accurately_and_persists_emrtidx2() {
+        struct SyntheticBank;
+        impl TextEmbedder for SyntheticBank {
+            fn dim(&self) -> usize {
+                16
+            }
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                let cluster: usize = text
+                    .split('_')
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let mut v = vec![0.02_f32; 16];
+                v[cluster % 16] = 1.0;
+                Ok(v)
+            }
+        }
+
+        let routes: Vec<RouteDefinition> = (0..16)
+            .map(|c| RouteDefinition {
+                name: format!("cluster_{c}"),
+                utterances: (0..40).map(|u| format!("utt_{c}_{u}")).collect(),
+                threshold: 0.7,
+            })
+            .collect();
+        let cfg = RouterConfig {
+            ivf_clusters: 16,
+            ivf_nprobe: 2,
+            exact_cache_capacity: 0,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("embedroute_ivf_test_{}", std::process::id()));
+        let idx_path = dir.join("ivf.idx");
+        let _ = std::fs::remove_file(&idx_path);
+
+        let (router, cached) = SemanticRouter::from_index_or_build(
+            Arc::new(SyntheticBank),
+            routes.clone(),
+            cfg.clone(),
+            Some(&idx_path),
+            "synth",
+        )
+        .unwrap();
+        assert!(!cached);
+        assert_eq!(router.ivf_cluster_count(), 16);
+
+        for c in [0_usize, 5, 11, 15] {
+            let decision = router.route(&format!("query_{c}_test")).unwrap();
+            assert!(decision.matched);
+            assert_eq!(decision.route, format!("cluster_{c}"));
+        }
+
+        let (reloaded, hit) = SemanticRouter::from_index_or_build(
+            Arc::new(SyntheticBank),
+            routes,
+            cfg,
+            Some(&idx_path),
+            "synth",
+        )
+        .unwrap();
+        assert!(hit);
+        assert_eq!(reloaded.ivf_cluster_count(), 16);
+        let dec = reloaded.route("query_11_test").unwrap();
+        assert_eq!(dec.route, "cluster_11");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

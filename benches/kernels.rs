@@ -371,6 +371,41 @@ fn bench_kernels(c: &mut Criterion) {
             bencher.iter(|| gpu_scorer.score_queries(black_box(&query), 1).unwrap());
         });
     }
+
+    let large_routes: Vec<RouteDefinition> = (0..64)
+        .map(|r| RouteDefinition {
+            name: format!("r_{r}"),
+            utterances: (0..64).map(|u| format!("route {r} phrase {u}")).collect(),
+            threshold: 0.5,
+        })
+        .collect();
+    let flat_4096 = SemanticRouter::new(
+        Arc::new(BenchEmbedder { dim: 384 }),
+        large_routes.clone(),
+        RouterConfig {
+            exact_cache_capacity: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    c.bench_function("router_flat_4096u_384d", |bencher| {
+        bencher.iter(|| flat_4096.route(black_box("route 17 phrase 3")).unwrap());
+    });
+
+    let ivf_4096 = SemanticRouter::new(
+        Arc::new(BenchEmbedder { dim: 384 }),
+        large_routes,
+        RouterConfig {
+            exact_cache_capacity: 0,
+            ivf_clusters: 64,
+            ivf_nprobe: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    c.bench_function("router_ivf_4096u_384d", |bencher| {
+        bencher.iter(|| ivf_4096.route(black_box("route 17 phrase 3")).unwrap());
+    });
 }
 
 criterion_group!(benches, bench_kernels);

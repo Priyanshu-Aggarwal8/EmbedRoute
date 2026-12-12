@@ -7,8 +7,8 @@ use embedroute_core::{AnyTokenizer, ModelWeights, PoolingStrategy, max_abs_diff}
 use embedroute_router::TextEmbedder;
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::{
-    RoutesManifest, ServerConfig, ServerRuntime, load_server_components_auto,
-    parse_weight_precision, resolve_model_config, serve_dual_with_runtime,
+    ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime, load_server_components_auto,
+    parse_weight_precision, resolve_model_config, serve_dual_with_registry,
 };
 
 fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
@@ -106,6 +106,13 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .ok()
             .and_then(|v| v.parse::<u64>().ok()),
         api_key: std::env::var("EMBEDROUTE_API_KEY").ok(),
+        ivf_clusters: std::env::var("EMBEDROUTE_IVF_CLUSTERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        ivf_nprobe: std::env::var("EMBEDROUTE_IVF_NPROBE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        models_config_path: std::env::var_os("EMBEDROUTE_MODELS_CONFIG").map(PathBuf::from),
     }))
 }
 
@@ -329,6 +336,16 @@ async fn main() {
     let http_addr: SocketAddr = cfg.http_addr.parse().expect("valid HTTP address");
     let grpc_addr: SocketAddr = cfg.grpc_addr.parse().expect("valid gRPC address");
     let runtime = ServerRuntime::from_config(&cfg);
+    let registry = ModelRegistry::new(embedder.clone());
+    if let Some(models_path) = &cfg.models_config_path {
+        match registry.register_manifest_file(&cfg, models_path) {
+            Ok(extra) => tracing::info!(extra_models = extra, "loaded additional registry models"),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to load EMBEDROUTE_MODELS_CONFIG");
+                std::process::exit(1);
+            }
+        }
+    }
 
     tracing::info!(
         %http_addr,
@@ -337,15 +354,16 @@ async fn main() {
         arch = embedder.arch_kind(),
         precision = embedder.precision_kind(),
         adapter = embedder.adapter_name(),
+        models = ?registry.list(),
         auth_enabled = runtime.api_key.is_some(),
         "starting embedroute dual HTTP/gRPC server"
     );
 
-    if let Err(err) = serve_dual_with_runtime(
+    if let Err(err) = serve_dual_with_registry(
         http_addr,
         grpc_addr,
         router,
-        embedder,
+        registry,
         Some(cfg.routes_path),
         runtime,
     )

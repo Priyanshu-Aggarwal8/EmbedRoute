@@ -3,6 +3,7 @@ pub mod batcher;
 pub mod grpc;
 pub mod http;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -185,6 +186,145 @@ pub struct ServerConfig {
     pub request_timeout_ms: Option<u64>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub ivf_clusters: Option<usize>,
+    #[serde(default)]
+    pub ivf_nprobe: Option<usize>,
+    #[serde(default)]
+    pub models_config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelEntrySpec {
+    pub id: String,
+    pub model_path: PathBuf,
+    #[serde(default)]
+    pub vocab_path: Option<PathBuf>,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub pooling: Option<PoolingStrategy>,
+    #[serde(default)]
+    pub max_seq_len: Option<usize>,
+    #[serde(default)]
+    pub force_cpu: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct ModelRegistry {
+    default_id: Arc<RwLock<String>>,
+    models: Arc<RwLock<HashMap<String, Arc<backend::BertEmbedder>>>>,
+}
+
+impl ModelRegistry {
+    pub fn new(default_embedder: Arc<backend::BertEmbedder>) -> Self {
+        let id = default_embedder.model_name().to_string();
+        let mut map = HashMap::new();
+        map.insert(id.clone(), default_embedder);
+        Self {
+            default_id: Arc::new(RwLock::new(id)),
+            models: Arc::new(RwLock::new(map)),
+        }
+    }
+
+    pub fn register(
+        &self,
+        id: impl Into<String>,
+        embedder: Arc<backend::BertEmbedder>,
+    ) -> Result<(), ServerError> {
+        let mut map = self
+            .models
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        map.insert(id.into(), embedder);
+        Ok(())
+    }
+
+    pub fn resolve(&self, model: Option<&str>) -> Option<Arc<backend::BertEmbedder>> {
+        let map = self.models.read().ok()?;
+        let trimmed = model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = trimmed {
+            return map.get(id).cloned();
+        }
+        let default_id = self.default_id.read().ok()?;
+        map.get(&*default_id)
+            .cloned()
+            .or_else(|| map.values().next().cloned())
+    }
+
+    pub fn default_embedder(&self) -> Arc<backend::BertEmbedder> {
+        self.resolve(None)
+            .expect("model registry contains at least default embedder")
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        let Ok(map) = self.models.read() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = map.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn register_manifest_file(
+        &self,
+        base: &ServerConfig,
+        path: &std::path::Path,
+    ) -> Result<usize, ServerError> {
+        let raw = std::fs::read(path)?;
+        let specs: Vec<ModelEntrySpec> = serde_json::from_slice(&raw)?;
+        let mut loaded = 0_usize;
+        for spec in &specs {
+            let vocab_path = if let Some(p) = &spec.vocab_path {
+                p.clone()
+            } else if spec.model_path.with_file_name("tokenizer.json").is_file() {
+                spec.model_path.with_file_name("tokenizer.json")
+            } else if spec.model_path.with_file_name("vocab.txt").is_file() {
+                spec.model_path.with_file_name("vocab.txt")
+            } else {
+                base.vocab_path.clone()
+            };
+            let entry_cfg = ServerConfig {
+                http_addr: base.http_addr.clone(),
+                grpc_addr: base.grpc_addr.clone(),
+                model_path: spec.model_path.clone(),
+                vocab_path,
+                routes_path: base.routes_path.clone(),
+                config_path: spec.config_path.clone(),
+                arch: spec.arch.clone(),
+                precision: spec
+                    .precision
+                    .clone()
+                    .unwrap_or_else(|| base.precision.clone()),
+                pooling: spec.pooling.or(base.pooling),
+                max_seq_len: spec.max_seq_len.unwrap_or(base.max_seq_len),
+                force_cpu: spec.force_cpu.unwrap_or(base.force_cpu),
+                model_name: spec.id.clone(),
+                batch_max_size: base.batch_max_size,
+                batch_window_ms: base.batch_window_ms,
+                query_prefix: None,
+                document_prefix: None,
+                exact_cache_capacity: None,
+                semantic_cache_capacity: None,
+                semantic_cache_threshold: None,
+                route_index_path: None,
+                max_inflight: None,
+                request_timeout_ms: None,
+                api_key: None,
+                ivf_clusters: None,
+                ivf_nprobe: None,
+                models_config_path: None,
+            };
+            let emb = Arc::new(build_embedder_from_config(&entry_cfg)?);
+            self.register(spec.id.clone(), emb)?;
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +337,10 @@ pub struct RoutesManifest {
     pub query_prefix: Option<String>,
     #[serde(default)]
     pub document_prefix: Option<String>,
+    #[serde(default)]
+    pub ivf_clusters: Option<usize>,
+    #[serde(default)]
+    pub ivf_nprobe: Option<usize>,
     pub routes: Vec<RouteDefinition>,
 }
 
@@ -337,6 +481,8 @@ pub fn build_router_from_manifest_with_index(
         normalize_cache_keys: true,
         query_prefix: manifest.query_prefix,
         document_prefix: manifest.document_prefix,
+        ivf_clusters: manifest.ivf_clusters.unwrap_or(0),
+        ivf_nprobe: manifest.ivf_nprobe.unwrap_or(0),
     };
     let (mut router, _) = SemanticRouter::from_index_or_build(
         embedder.clone(),
@@ -361,11 +507,18 @@ pub fn build_router_from_manifest_with_index(
     Ok((Arc::new(router), uses_gpu_scorer))
 }
 
-fn build_components_with_weights(
+fn build_embedder_from_config(cfg: &ServerConfig) -> Result<backend::BertEmbedder, ServerError> {
+    let model_config = resolve_model_config(cfg)?;
+    let precision = parse_weight_precision(&cfg.precision)?;
+    let weights = ModelWeights::from_safetensors_file(&cfg.model_path, model_config)?;
+    build_embedder_with_weights(cfg, weights, precision)
+}
+
+fn build_embedder_with_weights(
     cfg: &ServerConfig,
     weights: ModelWeights,
     precision: WeightPrecision,
-) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
+) -> Result<backend::BertEmbedder, ServerError> {
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path)?);
     let mut raw_embedder = backend::BertEmbedder::from_model_weights(
         weights,
@@ -379,7 +532,15 @@ fn build_components_with_weights(
     if let Ok(Some(head)) = RerankHead::from_safetensors_file(&cfg.model_path, raw_embedder.dim()) {
         raw_embedder = raw_embedder.with_rerank_head(head);
     }
-    let embedder = Arc::new(raw_embedder);
+    Ok(raw_embedder)
+}
+
+fn build_components_with_weights(
+    cfg: &ServerConfig,
+    weights: ModelWeights,
+    precision: WeightPrecision,
+) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
+    let embedder = Arc::new(build_embedder_with_weights(cfg, weights, precision)?);
 
     let manifest_bytes = std::fs::read(&cfg.routes_path)?;
     let mut manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -397,6 +558,12 @@ fn build_components_with_weights(
     }
     if cfg.semantic_cache_threshold.is_some() {
         manifest.semantic_cache_threshold = cfg.semantic_cache_threshold;
+    }
+    if cfg.ivf_clusters.is_some() {
+        manifest.ivf_clusters = cfg.ivf_clusters;
+    }
+    if cfg.ivf_nprobe.is_some() {
+        manifest.ivf_nprobe = cfg.ivf_nprobe;
     }
     let (router, _) = build_router_from_manifest_with_index(
         &embedder,
@@ -442,16 +609,32 @@ pub async fn serve_dual_with_runtime(
     routes_path: Option<PathBuf>,
     runtime: ServerRuntime,
 ) -> Result<(), ServerError> {
+    let registry = ModelRegistry::new(embedder);
+    serve_dual_with_registry(http_addr, grpc_addr, router, registry, routes_path, runtime).await
+}
+
+pub async fn serve_dual_with_registry(
+    http_addr: SocketAddr,
+    grpc_addr: SocketAddr,
+    router: Arc<SemanticRouter>,
+    registry: ModelRegistry,
+    routes_path: Option<PathBuf>,
+    runtime: ServerRuntime,
+) -> Result<(), ServerError> {
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
 
     let hot_router = HotRouter::new(router);
-    let mut app_state =
-        http::AppState::new(hot_router.clone(), embedder.clone()).with_runtime(runtime.clone());
+    let embedder = registry.default_embedder();
+    let mut app_state = http::AppState::new(hot_router.clone(), embedder)
+        .with_registry(registry.clone())
+        .with_runtime(runtime.clone());
     app_state.routes_path = routes_path;
     let app = http::build_http_router(app_state);
     let grpc_svc =
-        grpc::EmbedRouteGrpcService::new(hot_router.clone(), embedder).with_runtime(runtime);
+        grpc::EmbedRouteGrpcService::new(hot_router.clone(), registry.default_embedder())
+            .with_registry(registry)
+            .with_runtime(runtime);
     let grpc_health = grpc::GrpcHealthService::new(hot_router);
 
     let http_task = async move {

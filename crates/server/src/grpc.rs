@@ -18,7 +18,7 @@ use tonic::{Request, Response, Status};
 use tower::Service;
 
 use crate::backend::BertEmbedder;
-use crate::{HotRouter, ServerRuntime, verify_bearer};
+use crate::{HotRouter, ModelRegistry, ServerRuntime, verify_bearer};
 
 pub mod pb {
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -545,7 +545,7 @@ impl Service<http::Request<Body>> for GrpcHealthService {
 #[derive(Clone)]
 pub struct EmbedRouteGrpcService {
     router: HotRouter,
-    embedder: Arc<BertEmbedder>,
+    registry: ModelRegistry,
     runtime: ServerRuntime,
 }
 
@@ -553,9 +553,14 @@ impl EmbedRouteGrpcService {
     pub fn new(router: impl Into<HotRouter>, embedder: Arc<BertEmbedder>) -> Self {
         Self {
             router: router.into(),
-            embedder,
+            registry: ModelRegistry::new(embedder),
             runtime: ServerRuntime::default(),
         }
+    }
+
+    pub fn with_registry(mut self, registry: ModelRegistry) -> Self {
+        self.registry = registry;
+        self
     }
 
     pub fn with_runtime(mut self, runtime: ServerRuntime) -> Self {
@@ -613,7 +618,7 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
 
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let router = self.router.clone();
-        let embedder = self.embedder.clone();
+        let registry = self.registry.clone();
         let runtime = self.runtime.clone();
 
         match req.uri().path() {
@@ -621,7 +626,7 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                 if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
                     return Box::pin(async move { Ok(status.into_http()) });
                 }
-                let svc = EmbedRpc { embedder, runtime };
+                let svc = EmbedRpc { registry, runtime };
                 let codec = HybridCodec::<
                     pb::EmbedResponse,
                     pb::EmbedRequest,
@@ -675,7 +680,7 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                 if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
                     return Box::pin(async move { Ok(status.into_http()) });
                 }
-                let svc = RerankRpc { embedder, runtime };
+                let svc = RerankRpc { registry, runtime };
                 let codec = HybridCodec::<
                     pb::RerankResponse,
                     pb::RerankRequest,
@@ -726,7 +731,7 @@ impl Service<Request<WireMsg<GrpcHealthRequest>>> for HealthRpc {
 }
 
 struct EmbedRpc {
-    embedder: Arc<BertEmbedder>,
+    registry: ModelRegistry,
     runtime: ServerRuntime,
 }
 
@@ -740,7 +745,7 @@ impl Service<Request<WireMsg<GrpcEmbedRequest>>> for EmbedRpc {
     }
 
     fn call(&mut self, req: Request<WireMsg<GrpcEmbedRequest>>) -> Self::Future {
-        let embedder = self.embedder.clone();
+        let registry = self.registry.clone();
         let runtime = self.runtime.clone();
         Box::pin(async move {
             let payload = req.into_inner().value;
@@ -749,6 +754,12 @@ impl Service<Request<WireMsg<GrpcEmbedRequest>>> for EmbedRpc {
                     "input must contain at least one string",
                 ));
             }
+            let embedder = registry.resolve(payload.model.as_deref()).ok_or_else(|| {
+                Status::not_found(format!(
+                    "unknown model '{}'",
+                    payload.model.as_deref().unwrap_or("")
+                ))
+            })?;
             let model_dim = embedder.dim();
             if let Some(d) = payload.dimensions
                 && (d == 0 || d > model_dim)
@@ -891,7 +902,7 @@ impl Service<Request<WireMsg<GrpcRouteBatchRequest>>> for RouteBatchRpc {
 }
 
 struct RerankRpc {
-    embedder: Arc<BertEmbedder>,
+    registry: ModelRegistry,
     runtime: ServerRuntime,
 }
 
@@ -905,7 +916,7 @@ impl Service<Request<WireMsg<GrpcRerankRequest>>> for RerankRpc {
     }
 
     fn call(&mut self, req: Request<WireMsg<GrpcRerankRequest>>) -> Self::Future {
-        let embedder = self.embedder.clone();
+        let registry = self.registry.clone();
         let runtime = self.runtime.clone();
         Box::pin(async move {
             let payload = req.into_inner().value;
@@ -914,6 +925,12 @@ impl Service<Request<WireMsg<GrpcRerankRequest>>> for RerankRpc {
                     "query and documents must be non-empty",
                 ));
             }
+            let embedder = registry.resolve(payload.model.as_deref()).ok_or_else(|| {
+                Status::not_found(format!(
+                    "unknown model '{}'",
+                    payload.model.as_deref().unwrap_or("")
+                ))
+            })?;
             let model = payload
                 .model
                 .unwrap_or_else(|| embedder.model_name().to_string());
