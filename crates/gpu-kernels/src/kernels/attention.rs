@@ -11,8 +11,8 @@ pub struct AttentionParams {
     pub num_heads: u32,
     pub head_dim: u32,
     pub is_causal: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    pub num_kv_heads: u32,
+    pub kv_hidden: u32,
     pub _pad2: u32,
 }
 
@@ -36,12 +36,49 @@ pub fn attention_with_causal_gpu(
     num_heads: usize,
     is_causal: bool,
 ) -> Result<Tensor, GpuError> {
+    attention_gqa_with_causal_gpu(
+        ctx,
+        q,
+        k,
+        v,
+        attention_mask,
+        num_heads,
+        num_heads,
+        is_causal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa_with_causal_gpu(
+    ctx: &GpuContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attention_mask: &[u32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    is_causal: bool,
+) -> Result<Tensor, GpuError> {
     let (seq_len_usize, hidden_usize) = q.dims_2d()?;
-    if k.dims_2d()? != (seq_len_usize, hidden_usize)
-        || v.dims_2d()? != (seq_len_usize, hidden_usize)
+    if num_heads == 0 || !hidden_usize.is_multiple_of(num_heads) {
+        return Err(CoreError::InvalidConfig(format!(
+            "hidden_size {hidden_usize} is not divisible by num_heads {num_heads}"
+        ))
+        .into());
+    }
+    let head_dim_usize = hidden_usize / num_heads;
+    if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(CoreError::InvalidConfig(format!(
+            "num_heads {num_heads} is not divisible by num_kv_heads {num_kv_heads}"
+        ))
+        .into());
+    }
+    let kv_hidden_usize = num_kv_heads * head_dim_usize;
+    if k.dims_2d()? != (seq_len_usize, kv_hidden_usize)
+        || v.dims_2d()? != (seq_len_usize, kv_hidden_usize)
     {
         return Err(CoreError::InvalidConfig(
-            "q, k, v must share [seq_len, hidden_size] shape".to_string(),
+            "k, v must share [seq_len, num_kv_heads * head_dim] shape".to_string(),
         )
         .into());
     }
@@ -52,14 +89,6 @@ pub fn attention_with_causal_gpu(
         }
         .into());
     }
-    if num_heads == 0 || !hidden_usize.is_multiple_of(num_heads) {
-        return Err(CoreError::InvalidConfig(format!(
-            "hidden_size {hidden_usize} is not divisible by num_heads {num_heads}"
-        ))
-        .into());
-    }
-
-    let head_dim_usize = hidden_usize / num_heads;
     if head_dim_usize > 256 {
         return Err(CoreError::InvalidConfig(format!(
             "head_dim {head_dim_usize} exceeds WGSL shared scratch limit 256"
@@ -72,6 +101,10 @@ pub fn attention_with_causal_gpu(
     let hidden_size =
         u32::try_from(hidden_usize).map_err(|_| GpuError::LengthOverflow(hidden_usize))?;
     let heads = u32::try_from(num_heads).map_err(|_| GpuError::LengthOverflow(num_heads))?;
+    let kv_heads =
+        u32::try_from(num_kv_heads).map_err(|_| GpuError::LengthOverflow(num_kv_heads))?;
+    let kv_hidden =
+        u32::try_from(kv_hidden_usize).map_err(|_| GpuError::LengthOverflow(kv_hidden_usize))?;
     let head_dim =
         u32::try_from(head_dim_usize).map_err(|_| GpuError::LengthOverflow(head_dim_usize))?;
 
@@ -87,8 +120,8 @@ pub fn attention_with_causal_gpu(
             num_heads: heads,
             head_dim,
             is_causal: u32::from(is_causal),
-            _pad0: 0,
-            _pad1: 0,
+            num_kv_heads: kv_heads,
+            kv_hidden,
             _pad2: 0,
         },
     );

@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use embedroute_core::{CoreError, Tensor, TensorShape};
+use embedroute_core::{CoreError, I4_GROUP_SIZE, Tensor, TensorShape};
 
 use crate::{GpuContext, GpuError, buffer, dispatch};
 
@@ -209,6 +209,55 @@ pub fn matmul_bias_i8_gpu(
         &scale_bias,
         n_usize,
         wgpu::include_wgsl!("../shaders/matmul_bias_i8.wgsl"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_bias_i4_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b_packed: &[u32],
+    scales: &[f32],
+    group_size: usize,
+    k_usize: usize,
+    n_usize: usize,
+    bias: &Tensor,
+) -> Result<Tensor, GpuError> {
+    if group_size != I4_GROUP_SIZE {
+        return Err(CoreError::InvalidConfig(format!(
+            "matmul_bias_i4_gpu requires group_size {I4_GROUP_SIZE}, got {group_size}"
+        ))
+        .into());
+    }
+    let expected_scales = k_usize.div_ceil(group_size) * n_usize;
+    if scales.len() != expected_scales {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: expected_scales,
+            actual: scales.len(),
+        }
+        .into());
+    }
+    let bias_len = bias.dims_1d()?;
+    if bias_len != n_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n_usize,
+            actual: bias_len,
+        }
+        .into());
+    }
+    let mut bias_and_scales = Vec::with_capacity(n_usize + scales.len());
+    bias_and_scales.extend_from_slice(bias.as_slice());
+    bias_and_scales.extend_from_slice(scales);
+    matmul_bias_packed_impl(
+        ctx,
+        a,
+        b_packed,
+        k_usize,
+        n_usize,
+        8,
+        &bias_and_scales,
+        n_usize,
+        wgpu::include_wgsl!("../shaders/matmul_bias_i4.wgsl"),
     )
 }
 

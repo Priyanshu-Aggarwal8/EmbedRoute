@@ -215,9 +215,10 @@ pub fn multi_head_attention_with_causal_cpu(
     is_causal: bool,
 ) -> Result<Tensor, CoreError> {
     let (seq_len, hidden) = q.dims_2d()?;
-    if k.dims_2d()? != (seq_len, hidden) || v.dims_2d()? != (seq_len, hidden) {
+    let (k_seq, kv_hidden) = k.dims_2d()?;
+    if k_seq != seq_len || v.dims_2d()? != (seq_len, kv_hidden) {
         return Err(CoreError::InvalidConfig(
-            "q, k, v must share [seq_len, hidden_size] shape".to_string(),
+            "k and v must share [seq_len, kv_hidden] shape matching q seq_len".to_string(),
         ));
     }
     if attention_mask.len() != seq_len {
@@ -226,13 +227,19 @@ pub fn multi_head_attention_with_causal_cpu(
             right: seq_len,
         });
     }
-    if num_heads == 0 || !hidden.is_multiple_of(num_heads) {
+    if num_heads == 0
+        || !hidden.is_multiple_of(num_heads)
+        || kv_hidden == 0
+        || !hidden.is_multiple_of(kv_hidden)
+    {
         return Err(CoreError::InvalidConfig(format!(
-            "hidden_size {hidden} is not divisible by num_heads {num_heads}"
+            "hidden_size {hidden}, kv_hidden {kv_hidden}, and num_heads {num_heads} incompatible"
         )));
     }
 
     let head_dim = hidden / num_heads;
+    let kv_heads = kv_hidden / head_dim;
+    let kv_group = num_heads / kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
     let q_data = q.as_slice();
     let k_data = k.as_slice();
@@ -241,6 +248,7 @@ pub fn multi_head_attention_with_causal_cpu(
 
     for h in 0..num_heads {
         let head_offset = h * head_dim;
+        let kv_offset = (h / kv_group) * head_dim;
         for qi in 0..seq_len {
             let mut scores = vec![f32::NEG_INFINITY; seq_len];
             let q_row = &q_data[qi * hidden + head_offset..qi * hidden + head_offset + head_dim];
@@ -249,7 +257,7 @@ pub fn multi_head_attention_with_causal_cpu(
                     continue;
                 }
                 let k_row =
-                    &k_data[ki * hidden + head_offset..ki * hidden + head_offset + head_dim];
+                    &k_data[ki * kv_hidden + kv_offset..ki * kv_hidden + kv_offset + head_dim];
                 let dot: f32 = q_row.iter().zip(k_row.iter()).map(|(a, b)| a * b).sum();
                 scores[ki] = dot * scale;
             }
@@ -277,7 +285,7 @@ pub fn multi_head_attention_with_causal_cpu(
                 }
                 let p = prob * inv_sum;
                 let v_row =
-                    &v_data[ki * hidden + head_offset..ki * hidden + head_offset + head_dim];
+                    &v_data[ki * kv_hidden + kv_offset..ki * kv_hidden + kv_offset + head_dim];
                 for (dst, &val) in out_slice.iter_mut().zip(v_row.iter()) {
                     *dst += p * val;
                 }
@@ -483,7 +491,121 @@ pub fn matmul_bias_i8_cpu(
     matmul_bias_cpu(a, &b_tensor, bias)
 }
 
+pub const I4_GROUP_SIZE: usize = 32;
+
+pub fn pack_i4_matrix_row_major(
+    b: &Tensor,
+    group_size: usize,
+) -> Result<(Vec<u32>, Vec<f32>, usize), CoreError> {
+    let (k, n) = b.dims_2d()?;
+    if group_size == 0 {
+        return Err(CoreError::InvalidConfig(
+            "group_size must be non-zero".to_string(),
+        ));
+    }
+    let n_octs = n.div_ceil(8);
+    let num_groups = k.div_ceil(group_size);
+    let data = b.as_slice();
+    let mut scales = vec![0.0_f32; num_groups * n];
+
+    for grp in 0..num_groups {
+        let r_start = grp * group_size;
+        let r_end = (r_start + group_size).min(k);
+        let s_row = &mut scales[grp * n..(grp + 1) * n];
+        for r in r_start..r_end {
+            let row = &data[r * n..(r + 1) * n];
+            for c in 0..n {
+                s_row[c] = s_row[c].max(row[c].abs());
+            }
+        }
+        for s in s_row.iter_mut() {
+            if *s > 0.0 {
+                *s /= 7.0;
+            }
+        }
+    }
+
+    let mut packed = Vec::with_capacity(k * n_octs);
+    for r in 0..k {
+        let grp = r / group_size;
+        let row = &data[r * n..(r + 1) * n];
+        let s_row = &scales[grp * n..(grp + 1) * n];
+        for oct in 0..n_octs {
+            let mut word = 0_u32;
+            for lane in 0..8 {
+                let c = oct * 8 + lane;
+                let q = if c < n && s_row[c] > 0.0 {
+                    (row[c] / s_row[c]).round().clamp(-7.0, 7.0) as i32
+                } else {
+                    0
+                };
+                word |= u32::try_from(q + 8).unwrap_or(8) << (lane * 4);
+            }
+            packed.push(word);
+        }
+    }
+    Ok((packed, scales, n_octs))
+}
+
+pub fn matmul_bias_i4_cpu(
+    a: &Tensor,
+    b_packed: &[u32],
+    scales: &[f32],
+    group_size: usize,
+    k: usize,
+    n: usize,
+    bias: &Tensor,
+) -> Result<Tensor, CoreError> {
+    if group_size == 0 {
+        return Err(CoreError::InvalidConfig(
+            "group_size must be non-zero".to_string(),
+        ));
+    }
+    let num_groups = k.div_ceil(group_size);
+    let expected_scales = num_groups * n;
+    if scales.len() != expected_scales {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: expected_scales,
+            actual: scales.len(),
+        });
+    }
+    let n_octs = n.div_ceil(8);
+    let expected = k * n_octs;
+    if b_packed.len() != expected {
+        return Err(CoreError::ParamLengthMismatch {
+            expected,
+            actual: b_packed.len(),
+        });
+    }
+    let mut b_f32 = Vec::with_capacity(k * n);
+    for r in 0..k {
+        let grp = r / group_size;
+        let row = &b_packed[r * n_octs..(r + 1) * n_octs];
+        let s_row = &scales[grp * n..(grp + 1) * n];
+        for (oct_idx, &word) in row.iter().enumerate() {
+            for lane in 0..8 {
+                let c = oct_idx * 8 + lane;
+                if c < n {
+                    let nibble = ((word >> (lane * 4)) & 0xf) as i32 - 8;
+                    b_f32.push((nibble as f32) * s_row[c]);
+                }
+            }
+        }
+    }
+    let b_tensor = Tensor::new(b_f32, TensorShape::new(vec![k, n])?)?;
+    matmul_bias_cpu(a, &b_tensor, bias)
+}
+
 pub fn rope_cpu(x: &Tensor, head_dim: usize, base_theta: f32) -> Result<Tensor, CoreError> {
+    rope_with_offset_cpu(x, head_dim, base_theta, 0)
+}
+
+pub fn rope_with_offset_cpu(
+    x: &Tensor,
+    head_dim: usize,
+    base_theta: f32,
+    start_pos: usize,
+) -> Result<Tensor, CoreError> {
     let (seq_len, hidden) = x.dims_2d()?;
     if head_dim == 0 || !head_dim.is_multiple_of(2) || !hidden.is_multiple_of(head_dim) {
         return Err(CoreError::InvalidConfig(format!(
@@ -495,9 +617,10 @@ pub fn rope_cpu(x: &Tensor, head_dim: usize, base_theta: f32) -> Result<Tensor, 
     let src = x.as_slice();
     let mut out = vec![0.0_f32; seq_len * hidden];
 
-    for pos in 0..seq_len {
+    for seq_i in 0..seq_len {
+        let pos = start_pos + seq_i;
         for h in 0..num_heads {
-            let base = pos * hidden + h * head_dim;
+            let base = seq_i * hidden + h * head_dim;
             for d in 0..half {
                 let exponent = (2 * d) as f32 / (head_dim as f32);
                 let theta = (pos as f32) * base_theta.powf(-exponent);
@@ -675,5 +798,21 @@ mod tests {
         let q_out = matmul_bias_i8_cpu(&a, &packed, &scales, 3, 3, &bias).unwrap();
         let f_out = matmul_bias_cpu(&a, &b, &bias).unwrap();
         assert!(max_abs_diff(q_out.as_slice(), f_out.as_slice()).unwrap() < 0.05);
+    }
+
+    #[test]
+    fn pack_i4_and_matmul_bias_i4_cpu_approximate_f32() {
+        let a = Tensor::from_slice(&[1.0, -2.0, 0.5, 3.0, -1.0, 4.0], vec![2, 3]).unwrap();
+        let b = Tensor::from_slice(
+            &[0.5, -1.5, 2.0, 0.25, -0.75, 1.0, 3.0, -2.0, 0.5],
+            vec![3, 3],
+        )
+        .unwrap();
+        let bias = Tensor::from_slice(&[0.1, -0.2, 0.3], vec![3]).unwrap();
+        let (packed, scales, n_octs) = pack_i4_matrix_row_major(&b, I4_GROUP_SIZE).unwrap();
+        assert_eq!(n_octs, 1);
+        let q_out = matmul_bias_i4_cpu(&a, &packed, &scales, I4_GROUP_SIZE, 3, 3, &bias).unwrap();
+        let f_out = matmul_bias_cpu(&a, &b, &bias).unwrap();
+        assert!(max_abs_diff(q_out.as_slice(), f_out.as_slice()).unwrap() < 0.85);
     }
 }

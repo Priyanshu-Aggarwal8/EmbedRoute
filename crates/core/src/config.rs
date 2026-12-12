@@ -31,6 +31,7 @@ struct HfRawConfig {
     num_hidden_layers: Option<usize>,
     n_layer: Option<usize>,
     num_attention_heads: Option<usize>,
+    num_key_value_heads: Option<usize>,
     n_head: Option<usize>,
     intermediate_size: Option<usize>,
     n_inner: Option<usize>,
@@ -147,6 +148,7 @@ impl ModelConfig {
                 hidden_size,
                 num_hidden_layers,
                 num_attention_heads,
+                num_kv_heads: raw.num_key_value_heads.unwrap_or(num_attention_heads),
                 intermediate_size,
                 max_seq_len: max_positions.unwrap_or(defaults.max_seq_len),
                 norm_eps: raw
@@ -358,6 +360,7 @@ mod tests {
             "hidden_size": 1024,
             "num_hidden_layers": 24,
             "num_attention_heads": 16,
+            "num_key_value_heads": 2,
             "intermediate_size": 2816,
             "max_position_embeddings": 32768,
             "rms_norm_eps": 1e-6,
@@ -369,6 +372,7 @@ mod tests {
             panic!("expected ModernBertConfig");
         };
         assert!(qwen_cfg.is_causal);
+        assert_eq!(qwen_cfg.num_kv_heads, 2);
         assert_eq!(qwen_cfg.pooling, PoolingStrategy::LastToken);
     }
 }

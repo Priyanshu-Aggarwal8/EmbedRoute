@@ -11,9 +11,10 @@ use embedroute_router::{RouteCandidate, RouteDecision, TextEmbedder};
 use prost::Message;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::body::Body;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::server::NamedService;
+use tonic::server::{NamedService, ServerStreamingService};
 use tonic::{Request, Response, Status};
 use tower::Service;
 
@@ -638,6 +639,22 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                 let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
+            "/embedroute.v1.EmbedRouteService/EmbedStream" => {
+                if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                let svc = EmbedStreamRpc { registry, runtime };
+                let codec = HybridCodec::<
+                    pb::EmbedResponse,
+                    pb::EmbedRequest,
+                    GrpcEmbedResponse,
+                    GrpcEmbedRequest,
+                    GrpcEmbedResponse,
+                    GrpcEmbedRequest,
+                >::new(Into::into, Into::into, |j| j);
+                let mut grpc = tonic::server::Grpc::new(codec);
+                Box::pin(async move { Ok(grpc.server_streaming(svc, req).await) })
+            }
             "/embedroute.v1.EmbedRouteService/Route" => {
                 if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
                     return Box::pin(async move { Ok(status.into_http()) });
@@ -795,6 +812,80 @@ impl Service<Request<WireMsg<GrpcEmbedRequest>>> for EmbedRpc {
             Ok(Response::new(WireMsg {
                 value: GrpcEmbedResponse { model, embeddings },
             }))
+        })
+    }
+}
+
+struct EmbedStreamRpc {
+    registry: ModelRegistry,
+    runtime: ServerRuntime,
+}
+
+impl ServerStreamingService<WireMsg<GrpcEmbedRequest>> for EmbedStreamRpc {
+    type Response = WireMsg<GrpcEmbedResponse>;
+    type ResponseStream = ReceiverStream<Result<Self::Response, Status>>;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Response<Self::ResponseStream>, Status>> + Send>>;
+
+    fn call(&mut self, req: Request<WireMsg<GrpcEmbedRequest>>) -> Self::Future {
+        let registry = self.registry.clone();
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            let payload = req.into_inner().value;
+            if payload.input.is_empty() {
+                return Err(Status::invalid_argument(
+                    "input must contain at least one string",
+                ));
+            }
+            let embedder = registry.resolve(payload.model.as_deref()).ok_or_else(|| {
+                Status::not_found(format!(
+                    "unknown model '{}'",
+                    payload.model.as_deref().unwrap_or("")
+                ))
+            })?;
+            let model_dim = embedder.dim();
+            if let Some(d) = payload.dimensions
+                && (d == 0 || d > model_dim)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "dimensions {d} must be between 1 and model dimension {model_dim}"
+                )));
+            }
+            let dimensions = payload.dimensions;
+            let model = payload
+                .model
+                .unwrap_or_else(|| embedder.model_name().to_string());
+            let _ = &runtime;
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                for chunk in payload.input.chunks(8) {
+                    let emb_clone = embedder.clone();
+                    let owned: Vec<String> = chunk.to_vec();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                        let vectors = emb_clone
+                            .embed_batch(&refs)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        crate::apply_matryoshka(vectors, dimensions, model_dim)
+                            .map_err(Status::invalid_argument)
+                    })
+                    .await;
+                    let item = match res {
+                        Ok(Ok(embeddings)) => Ok(WireMsg {
+                            value: GrpcEmbedResponse {
+                                model: model.clone(),
+                                embeddings,
+                            },
+                        }),
+                        Ok(Err(st)) => Err(st),
+                        Err(e) => Err(Status::internal(e.to_string())),
+                    };
+                    if tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
         })
     }
 }

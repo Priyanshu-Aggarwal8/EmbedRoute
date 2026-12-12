@@ -8,14 +8,17 @@ DEFAULT_MODELS = {
     "bge-small": "BAAI/bge-small-en-v1.5",
     "minilm": "sentence-transformers/all-MiniLM-L6-v2",
     "nomic": "nomic-ai/nomic-embed-text-v1.5",
+    "bge-reranker": "BAAI/bge-reranker-base",
+    "modernbert": "answerdotai/ModernBERT-base",
 }
 
-FILES = ("config.json", "model.safetensors", "vocab.txt")
+REQUIRED_FILES = ("config.json", "model.safetensors")
+TOKENIZER_CANDIDATES = ("tokenizer.json", "vocab.txt")
 
 
 def download_file(url: str, dest: pathlib.Path) -> None:
     print(f"Downloading {url} -> {dest}")
-    req = urllib.request.Request(url, headers={"User-Agent": "EmbedRoute/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "EmbedRoute/3.0"})
     with urllib.request.urlopen(req) as resp, dest.open("wb") as out:
         while True:
             chunk = resp.read(1024 * 1024)
@@ -24,15 +27,34 @@ def download_file(url: str, dest: pathlib.Path) -> None:
             out.write(chunk)
 
 
+def ensure_file(repo_id: str, out_dir: pathlib.Path, filename: str, optional: bool = False) -> pathlib.Path | None:
+    dest = out_dir / filename
+    if dest.exists() and dest.stat().st_size > 0:
+        print(f"Already exists, skipping: {dest}")
+        return dest
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+    try:
+        download_file(url, dest)
+        return dest
+    except urllib.error.HTTPError as err:
+        if optional and err.code == 404:
+            return None
+        print(f"Failed to download {url}: HTTP {err.code}", file=sys.stderr)
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Fetch safetensors, config.json, and vocab.txt from HuggingFace Hub."
+        description="Fetch safetensors, config.json, and tokenizer assets from HuggingFace Hub."
     )
     parser.add_argument(
         "model",
         nargs="?",
         default="bge-small",
-        help="Preset (bge-small, minilm, nomic) or HuggingFace repo id (e.g. BAAI/bge-small-en-v1.5)",
+        help=(
+            "Preset (bge-small, minilm, nomic, bge-reranker, modernbert) "
+            "or HuggingFace repo id (e.g. BAAI/bge-small-en-v1.5)"
+        ),
     )
     parser.add_argument(
         "--out-dir",
@@ -47,21 +69,23 @@ def main() -> int:
     out_dir = args.out_dir or pathlib.Path("models") / folder_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for filename in FILES:
-        dest = out_dir / filename
-        if dest.exists() and dest.stat().st_size > 0:
-            print(f"Already exists, skipping: {dest}")
-            continue
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
-        try:
-            download_file(url, dest)
-        except urllib.error.HTTPError as err:
-            print(f"Failed to download {url}: HTTP {err.code}", file=sys.stderr)
+    for filename in REQUIRED_FILES:
+        if ensure_file(repo_id, out_dir, filename) is None:
             return 1
+
+    tok_path = None
+    for candidate in TOKENIZER_CANDIDATES:
+        tok_path = ensure_file(repo_id, out_dir, candidate, optional=True)
+        if tok_path is not None:
+            break
+
+    if tok_path is None:
+        print("Failed to download tokenizer.json or vocab.txt", file=sys.stderr)
+        return 1
 
     print(f"\nCheckpoint ready in {out_dir}")
     print(f"  EMBEDROUTE_MODEL={out_dir / 'model.safetensors'}")
-    print(f"  EMBEDROUTE_VOCAB={out_dir / 'vocab.txt'}")
+    print(f"  EMBEDROUTE_VOCAB={tok_path}")
     return 0
 
 

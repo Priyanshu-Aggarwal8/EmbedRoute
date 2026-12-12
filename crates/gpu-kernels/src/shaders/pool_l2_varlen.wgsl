@@ -4,7 +4,7 @@ struct Params {
     batch_size: u32,
     hidden_size: u32,
     pooling_mode: u32,
-    _pad: u32,
+    skip_l2_norm: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -58,9 +58,10 @@ fn main(
     }
 
     let inv_norm = inverseSqrt(max(wg_buf[0], 1e-24));
+    let scale = select(inv_norm, 1.0, params.skip_l2_norm != 0u);
     workgroupBarrier();
 
     for (var d: u32 = tid; d < params.hidden_size; d = d + WG_SIZE) {
-        out[out_base + d] = out[out_base + d] * inv_norm;
+        out[out_base + d] = out[out_base + d] * scale;
     }
 }

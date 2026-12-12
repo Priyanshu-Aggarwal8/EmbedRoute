@@ -4,6 +4,7 @@ package embedroute.v1;
 
 service EmbedRouteService {
   rpc Embed (EmbedRequest) returns (EmbedResponse);
+  rpc EmbedStream (EmbedRequest) returns (stream EmbedResponse);
   rpc Route (RouteRequest) returns (RouteResponse);
   rpc RouteBatch (RouteBatchRequest) returns (RouteBatchResponse);
   rpc Rerank (RerankRequest) returns (RerankResponse);

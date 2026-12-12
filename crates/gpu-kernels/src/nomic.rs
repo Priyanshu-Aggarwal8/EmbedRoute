@@ -22,6 +22,10 @@ struct RopeParams {
     hidden_size: u32,
     head_dim: u32,
     base_theta: f32,
+    kv_hidden: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct NomicKernelCache {
@@ -200,6 +204,10 @@ impl NomicScratchCache {
                 hidden_size: 0,
                 head_dim: 0,
                 base_theta: model.config.rope_theta,
+                kv_hidden: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
         );
         let attn_params = buffer::uniform_buffer(
@@ -211,8 +219,8 @@ impl NomicScratchCache {
                 num_heads: 0,
                 head_dim: 0,
                 is_causal: 0,
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: 0,
+                kv_hidden: 0,
                 _pad2: 0,
             },
         );
@@ -224,7 +232,7 @@ impl NomicScratchCache {
                 seq_len: 0,
                 hidden_size: 0,
                 pooling_mode: 0,
-                _pad: 0,
+                skip_l2_norm: 0,
             },
         );
 
@@ -531,13 +539,25 @@ impl GpuNomicModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        run_chunked_batch(batch, |chunk| self.forward_batch_chunk(ctx, chunk))
+        self.forward_batch_with_norm(ctx, batch, true)
+    }
+
+    pub fn forward_batch_with_norm(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+        normalize: bool,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        run_chunked_batch(batch, |chunk| {
+            self.forward_batch_chunk(ctx, chunk, normalize)
+        })
     }
 
     fn forward_batch_chunk(
         &self,
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
+        normalize: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let varlen = pack_varlen_batch(batch, self.config.max_seq_len, self.config.vocab_size)?;
         let total_tokens_usize = varlen.total_tokens;
@@ -607,11 +627,7 @@ impl GpuNomicModel {
                 _pad: 0,
             }),
         );
-        let cols_per_word = if self.precision == WeightPrecision::I8Packed {
-            4
-        } else {
-            2
-        };
+        let cols_per_word = self.precision.cols_per_word();
         let qkv_hidden = hidden * 3;
         ctx.queue.write_buffer(
             &cache.mm_qkv_params,
@@ -661,6 +677,10 @@ impl GpuNomicModel {
                 hidden_size: hidden,
                 head_dim,
                 base_theta: self.config.rope_theta,
+                kv_hidden: hidden,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             }),
         );
         ctx.queue.write_buffer(
@@ -672,8 +692,8 @@ impl GpuNomicModel {
                 num_heads: heads,
                 head_dim,
                 is_causal: 0,
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: heads,
+                kv_hidden: hidden,
                 _pad2: 0,
             }),
         );
@@ -698,7 +718,7 @@ impl GpuNomicModel {
                     PoolingStrategy::Mean => 1,
                     PoolingStrategy::LastToken => 2,
                 },
-                _pad: 0,
+                skip_l2_norm: u32::from(!normalize),
             }),
         );
 

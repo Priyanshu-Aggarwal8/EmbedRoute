@@ -4,8 +4,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use embedroute_core::{
-    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, RerankHead,
-    WordPieceTokenizer,
+    BertConfig, BertWeights, ModernBertConfig, ModernBertWeights, NomicConfig, NomicWeights,
+    PoolingStrategy, RerankHead, Tokenizer, WordPieceTokenizer,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{
@@ -17,7 +17,9 @@ use embedroute_server::grpc::{
     GrpcHealthResponse, GrpcHealthService, GrpcRouteBatchRequest, GrpcRouteBatchResponse,
     GrpcRouteRequest, JsonCodec, pb,
 };
-use embedroute_server::http::{AppState, EmbeddingsResponse, RerankResponse, build_http_router};
+use embedroute_server::http::{
+    AppState, ChatCompletionsResponse, EmbeddingsResponse, RerankResponse, build_http_router,
+};
 use embedroute_server::{ModelRegistry, ServerRuntime, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
@@ -532,6 +534,28 @@ async fn grpc_service_handles_embed_and_route_rpcs() {
     assert_eq!(batch_resp.decisions[0].route, "billing");
     assert_eq!(batch_resp.decisions[1].route, "compute");
 
+    client.ready().await.unwrap();
+    let stream_inputs: Vec<String> = (0..10).map(|i| format!("gpu shader {i}")).collect();
+    let mut stream = client
+        .server_streaming(
+            tonic::Request::new(GrpcEmbedRequest {
+                input: stream_inputs,
+                model: None,
+                dimensions: Some(8),
+            }),
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/EmbedStream"),
+            JsonCodec::<GrpcEmbedRequest, GrpcEmbedResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let mut streamed_vectors = Vec::new();
+    while let Some(chunk) = stream.message().await.unwrap() {
+        streamed_vectors.extend(chunk.embeddings);
+    }
+    assert_eq!(streamed_vectors.len(), 10);
+    assert!(streamed_vectors.iter().all(|v| v.len() == 8));
+
     server_handle.abort();
 }
 
@@ -1040,13 +1064,41 @@ async fn http_rerank_endpoint_supports_cross_encoder_head_and_biencoder_fallback
         BertEmbedder::from_weights(weights.clone(), tokenizer.clone(), 16, "rerank-bi", true)
             .unwrap(),
     );
-    let head = RerankHead::from_linear(vec![0.5_f32; 16], 0.1).unwrap();
+    let head_w: Vec<f32> = (0..16)
+        .map(|i| if i % 2 == 0 { 1.5 } else { -1.5 })
+        .collect();
+    let head = RerankHead::from_linear(head_w, 0.1).unwrap();
     let cross_embedder = Arc::new(
-        BertEmbedder::from_weights(weights, tokenizer, 16, "rerank-cross", true)
+        BertEmbedder::from_weights(weights.clone(), tokenizer.clone(), 16, "rerank-cross", true)
             .unwrap()
-            .with_rerank_head(head),
+            .with_rerank_head(head.clone()),
     );
     assert!(cross_embedder.has_rerank_head());
+
+    let gpu_cross = Arc::new(
+        BertEmbedder::from_weights(weights.clone(), tokenizer.clone(), 16, "rerank-gpu", false)
+            .unwrap()
+            .with_rerank_head(head.clone()),
+    );
+    let pair = tokenizer.encode_pair("gpu shader", "gpu shader", 16);
+    let expected_raw = weights
+        .forward_cpu_with_norm(&pair.input_ids, &pair.attention_mask, false)
+        .unwrap();
+    let expected_normed = weights
+        .forward_cpu_with_norm(&pair.input_ids, &pair.attention_mask, true)
+        .unwrap();
+    let expected_score = head.score_embedding(&expected_raw).unwrap();
+    let normed_score = head.score_embedding(&expected_normed).unwrap();
+    assert!((expected_score - normed_score).abs() > 0.05);
+
+    let cpu_scores = cross_embedder
+        .rerank("gpu shader", &["gpu shader".to_string()], None)
+        .unwrap();
+    let gpu_scores = gpu_cross
+        .rerank("gpu shader", &["gpu shader".to_string()], None)
+        .unwrap();
+    assert!((cpu_scores[0].1 - expected_score).abs() <= 1e-4);
+    assert!((gpu_scores[0].1 - expected_score).abs() <= 1e-4);
 
     let routes = vec![RouteDefinition {
         name: "billing".to_string(),
@@ -1182,4 +1234,359 @@ async fn multi_model_registry_and_ivf_routing_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_chat_completions_supports_paged_decode_streaming_and_rejects_encoders() {
+    let (router, enc_embedder) = test_components();
+    let cfg = ModernBertConfig {
+        vocab_size: 16,
+        hidden_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 64,
+        max_seq_len: 32,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let mut raw_data: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let make = |name: String, shape: Vec<usize>, seed: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.02 + seed)
+            .collect();
+        (name, shape, vals)
+    };
+    let h = cfg.hidden_size;
+    let kv_h = cfg.effective_kv_heads() * (h / cfg.num_attention_heads);
+    let inter = cfg.intermediate_size;
+    raw_data.push(make(
+        "model.embed_tokens.weight".into(),
+        vec![cfg.vocab_size, h],
+        0.01,
+    ));
+    raw_data.push(("model.norm.weight".into(), vec![h], vec![1.0; h]));
+    raw_data.push((
+        "model.layers.0.input_layernorm.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw_data.push(make(
+        "model.layers.0.self_attn.q_proj.weight".into(),
+        vec![h, h],
+        0.01,
+    ));
+    raw_data.push(make(
+        "model.layers.0.self_attn.k_proj.weight".into(),
+        vec![kv_h, h],
+        -0.01,
+    ));
+    raw_data.push(make(
+        "model.layers.0.self_attn.v_proj.weight".into(),
+        vec![kv_h, h],
+        0.005,
+    ));
+    raw_data.push(make(
+        "model.layers.0.self_attn.o_proj.weight".into(),
+        vec![h, h],
+        0.01,
+    ));
+    raw_data.push((
+        "model.layers.0.post_attention_layernorm.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw_data.push(make(
+        "model.layers.0.mlp.gate_proj.weight".into(),
+        vec![inter, h],
+        0.015,
+    ));
+    raw_data.push(make(
+        "model.layers.0.mlp.up_proj.weight".into(),
+        vec![inter, h],
+        -0.015,
+    ));
+    raw_data.push(make(
+        "model.layers.0.mlp.down_proj.weight".into(),
+        vec![h, inter],
+        0.01,
+    ));
+    let byte_vecs: Vec<(String, Vec<usize>, Vec<u8>)> = raw_data
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(|f| f.to_le_bytes()).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &byte_vecs {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    let bytes = serialize(&map, None).unwrap();
+    let weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nuser\nhello\ngpu\nshader\nroute\n";
+    let tok = Arc::new(WordPieceTokenizer::from_vocab_str(vocab).unwrap());
+    let chat_embedder = Arc::new(
+        BertEmbedder::from_modernbert_weights(
+            weights,
+            tok,
+            32,
+            "tiny-causal",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let registry = ModelRegistry::new(enc_embedder.clone());
+    registry.register("tiny-causal", chat_embedder).unwrap();
+    let app = build_http_router(AppState::new(router, enc_embedder).with_registry(registry));
+
+    let rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "tiny-causal",
+                        "messages": [{"role": "user", "content": "hello gpu"}],
+                        "max_tokens": 4,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let ok_body = axum::body::to_bytes(ok_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed: ChatCompletionsResponse = serde_json::from_slice(&ok_body).unwrap();
+    assert_eq!(parsed.object, "chat.completion");
+    assert_eq!(parsed.choices.len(), 1);
+    assert_eq!(parsed.usage.completion_tokens, 4);
+
+    let sse_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "tiny-causal",
+                        "messages": [{"role": "user", "content": "hello gpu"}],
+                        "max_tokens": 3,
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        axum::body::to_bytes(sse_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("chat.completion.chunk"));
+    assert!(sse_text.contains("data: [DONE]"));
+}
+
+#[tokio::test]
+async fn runtime_model_load_unload_lru_eviction_and_otlp_span_export_work() {
+    use tokio::io::AsyncReadExt;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (router, default_embedder) = test_components();
+    let tmp_dir = std::env::temp_dir().join(format!("embedroute_ops_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg = BertConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let model_a = tmp_dir.join("model_a.safetensors");
+    let model_b = tmp_dir.join("model_b.safetensors");
+    let vocab_path = tmp_dir.join("vocab.txt");
+    let cfg_path = tmp_dir.join("config.json");
+    std::fs::write(&model_a, synthetic_bert_bytes(&cfg)).unwrap();
+    std::fs::write(&model_b, synthetic_bert_bytes(&cfg)).unwrap();
+    std::fs::write(&vocab_path, "[PAD]\n[UNK]\n[CLS]\n[SEP]\ngpu\nshader\n").unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"model_type":"bert","vocab_size":16,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":32,"max_position_embeddings":16}"#,
+    )
+    .unwrap();
+
+    let registry = ModelRegistry::with_capacity(default_embedder.clone(), Some(2));
+    let runtime = ServerRuntime {
+        api_key: Some(Arc::from("ops-secret")),
+        ..Default::default()
+    };
+    let app = build_http_router(
+        AppState::new(router, default_embedder)
+            .with_registry(registry.clone())
+            .with_runtime(runtime),
+    );
+
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "hot-a",
+                        "model_path": model_a,
+                        "vocab_path": vocab_path,
+                        "config_path": cfg_path,
+                        "force_cpu": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let load_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("authorization", "Bearer ops-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "hot-a",
+                        "model_path": model_a,
+                        "vocab_path": vocab_path,
+                        "config_path": cfg_path,
+                        "force_cpu": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(load_a.status(), StatusCode::OK);
+    assert_eq!(registry.list(), vec!["hot-a", "synthetic-bert"]);
+
+    let load_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("authorization", "Bearer ops-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "hot-b",
+                        "model_path": model_b,
+                        "vocab_path": vocab_path,
+                        "config_path": cfg_path,
+                        "force_cpu": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(load_b.status(), StatusCode::OK);
+    assert_eq!(registry.list(), vec!["hot-b", "synthetic-bert"]);
+
+    let del_default = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/models/synthetic-bert")
+                .header("authorization", "Bearer ops-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_default.status(), StatusCode::BAD_REQUEST);
+
+    let del_b = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/models/hot-b")
+                .header("authorization", "Bearer ops-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_b.status(), StatusCode::OK);
+    assert_eq!(registry.list(), vec!["synthetic-bert"]);
+
+    let otel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let otel_addr = otel_listener.local_addr().unwrap();
+    let recv_task = tokio::spawn(async move {
+        let (mut socket, _) = otel_listener.accept().await.unwrap();
+        let mut buf = vec![0_u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+    let layer = embedroute_server::otel::spawn_otlp_layer(&format!("http://{otel_addr}")).unwrap();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!("embedroute_test_span");
+        let _enter = span.enter();
+    });
+    let raw_http = tokio::time::timeout(std::time::Duration::from_secs(3), recv_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_http.contains("POST /v1/traces HTTP/1.1"));
+    assert!(raw_http.contains("resourceSpans"));
+    assert!(raw_http.contains("embedroute_test_span"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

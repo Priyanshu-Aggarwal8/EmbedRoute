@@ -6,6 +6,10 @@ struct Params {
     head_dim: u32,
     max_blocks_per_seq: u32,
     page_size: u32,
+    num_kv_heads: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -32,8 +36,10 @@ fn main(
     let hidden = params.num_heads * params.head_dim;
     let q_base = b * hidden + h * params.head_dim;
     let ctx_len = context_lens[b];
-    let page_stride = params.num_heads * params.page_size * params.head_dim;
-    let head_page_offset = h * params.page_size * params.head_dim;
+    let kv_heads = select(params.num_heads, params.num_kv_heads, params.num_kv_heads > 0u);
+    let kv_h = h / (params.num_heads / kv_heads);
+    let page_stride = kv_heads * params.page_size * params.head_dim;
+    let head_page_offset = kv_h * params.page_size * params.head_dim;
     let table_base = b * params.max_blocks_per_seq;
     let scale = inverseSqrt(f32(params.head_dim));
 

@@ -116,6 +116,9 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
         batch_max_tokens: std::env::var("EMBEDROUTE_BATCH_MAX_TOKENS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok()),
+        max_loaded_models: std::env::var("EMBEDROUTE_MAX_LOADED_MODELS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
     }))
 }
 
@@ -151,7 +154,11 @@ fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
     let actual = target.embed(prompt).map_err(|e| e.to_string())?;
     let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
     let diff = max_abs_diff(&expected, &actual).map_err(|e| e.to_string())?;
-    let min_cos = if cfg.precision.eq_ignore_ascii_case("i8")
+    let min_cos = if cfg.precision.eq_ignore_ascii_case("i4")
+        || cfg.precision.eq_ignore_ascii_case("i4_packed")
+    {
+        0.95_f32
+    } else if cfg.precision.eq_ignore_ascii_case("i8")
         || cfg.precision.eq_ignore_ascii_case("i8_packed")
     {
         0.99_f32
@@ -262,18 +269,13 @@ fn run_bench(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
 fn print_usage() {
     println!(
         "embedroute-server [serve | verify | eval-routes | bench [iters] | --help]\n\
-         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8)"
+         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
     );
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    embedroute_server::otel::init_tracing();
 
     let mut args = std::env::args().skip(1);
     let subcmd = args.next();
@@ -339,7 +341,7 @@ async fn main() {
     let http_addr: SocketAddr = cfg.http_addr.parse().expect("valid HTTP address");
     let grpc_addr: SocketAddr = cfg.grpc_addr.parse().expect("valid gRPC address");
     let runtime = ServerRuntime::from_config(&cfg);
-    let registry = ModelRegistry::new(embedder.clone());
+    let registry = ModelRegistry::with_capacity(embedder.clone(), cfg.max_loaded_models);
     if let Some(models_path) = &cfg.models_config_path {
         match registry.register_manifest_file(&cfg, models_path) {
             Ok(extra) => tracing::info!(extra_models = extra, "loaded additional registry models"),

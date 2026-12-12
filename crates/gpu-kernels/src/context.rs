@@ -1,3 +1,5 @@
+use embedroute_core::CoreError;
+
 use crate::GpuError;
 
 pub struct GpuContext {
@@ -9,32 +11,80 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new() -> Result<Self, GpuError> {
-        pollster::block_on(Self::new_async())
+        let selector = std::env::var("EMBEDROUTE_ADAPTER").ok();
+        Self::from_adapter_selector(selector.as_deref())
+    }
+
+    pub fn from_adapter_selector(selector: Option<&str>) -> Result<Self, GpuError> {
+        pollster::block_on(Self::new_async_with_selector(selector))
     }
 
     pub async fn new_async() -> Result<Self, GpuError> {
+        let selector = std::env::var("EMBEDROUTE_ADAPTER").ok();
+        Self::new_async_with_selector(selector.as_deref()).await
+    }
+
+    pub async fn new_async_with_selector(selector: Option<&str>) -> Result<Self, GpuError> {
         let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         let instance = wgpu::Instance::new(desc);
 
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-        {
-            Ok(adapter) => adapter,
-            Err(_) => {
-                instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        compatible_surface: None,
-                        force_fallback_adapter: true,
-                        apply_limit_buckets: false,
+        let trimmed = selector.map(str::trim).filter(|s| !s.is_empty());
+        let adapter = if let Some(sel) = trimmed {
+            let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+            let names: Vec<String> = adapters
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let info = a.get_info();
+                    format!("[{i}] {} ({:?})", info.name, info.backend)
+                })
+                .collect();
+
+            if let Ok(idx) = sel.parse::<usize>() {
+                adapters.into_iter().nth(idx).ok_or_else(|| {
+                    CoreError::InvalidConfig(format!(
+                        "EMBEDROUTE_ADAPTER index {idx} not found; available: {}",
+                        names.join(", ")
+                    ))
+                })?
+            } else {
+                let needle = sel.to_ascii_lowercase();
+                adapters
+                    .into_iter()
+                    .find(|a| {
+                        let info = a.get_info();
+                        let label =
+                            format!("{} {:?}", info.name, info.backend).to_ascii_lowercase();
+                        label.contains(&needle)
                     })
-                    .await?
+                    .ok_or_else(|| {
+                        CoreError::InvalidConfig(format!(
+                            "EMBEDROUTE_ADAPTER '{sel}' matched no GPU; available: {}",
+                            names.join(", ")
+                        ))
+                    })?
+            }
+        } else {
+            match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+            {
+                Ok(adapter) => adapter,
+                Err(_) => {
+                    instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            compatible_surface: None,
+                            force_fallback_adapter: true,
+                            apply_limit_buckets: false,
+                        })
+                        .await?
+                }
             }
         };
 

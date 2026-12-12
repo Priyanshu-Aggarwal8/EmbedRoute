@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use embedroute_core::{
-    BertConfig, BertWeights, CoreError, PoolingStrategy, Tensor, TensorShape,
-    pack_f16_matrix_row_major, pack_i8_matrix_row_major,
+    BertConfig, BertWeights, CoreError, I4_GROUP_SIZE, PoolingStrategy, Tensor, TensorShape,
+    pack_f16_matrix_row_major, pack_i4_matrix_row_major, pack_i8_matrix_row_major,
 };
 
 use crate::{
@@ -19,6 +19,18 @@ pub enum WeightPrecision {
     F16Packed,
     F16Auto,
     I8Packed,
+    I4Packed,
+}
+
+impl WeightPrecision {
+    pub fn cols_per_word(self) -> u32 {
+        match self {
+            WeightPrecision::F32 => 1,
+            WeightPrecision::F16Packed | WeightPrecision::F16Auto => 2,
+            WeightPrecision::I8Packed => 4,
+            WeightPrecision::I4Packed => 8,
+        }
+    }
 }
 
 #[repr(C)]
@@ -54,7 +66,7 @@ pub(crate) struct PoolParams {
     pub seq_len: u32,
     pub hidden_size: u32,
     pub pooling_mode: u32,
-    pub _pad: u32,
+    pub skip_l2_norm: u32,
 }
 
 const MAX_CHUNK_TOKENS: usize = 8192;
@@ -211,6 +223,19 @@ pub(crate) fn upload_linear_and_bias(
                 bytes,
             ))
         }
+        WeightPrecision::I4Packed => {
+            let (packed, scales, _) = pack_i4_matrix_row_major(weight, I4_GROUP_SIZE)?;
+            let bias_slice = bias.as_slice();
+            let mut bias_and_scales = Vec::with_capacity(bias_slice.len() + scales.len());
+            bias_and_scales.extend_from_slice(bias_slice);
+            bias_and_scales.extend_from_slice(&scales);
+            let bytes = std::mem::size_of_val(packed.as_slice());
+            Ok((
+                buffer::storage_read_u32(ctx, w_label, &packed),
+                buffer::storage_read_f32(ctx, b_label, &bias_and_scales),
+                bytes,
+            ))
+        }
     }
 }
 
@@ -226,6 +251,7 @@ pub(crate) fn select_matmul_shader(
         }
         WeightPrecision::F16Auto => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
         WeightPrecision::I8Packed => wgpu::include_wgsl!("shaders/matmul_bias_i8.wgsl"),
+        WeightPrecision::I4Packed => wgpu::include_wgsl!("shaders/matmul_bias_i4.wgsl"),
     }
 }
 
@@ -249,29 +275,31 @@ pub(crate) fn concat_qkv_weights(
     b_k: &Tensor,
     b_v: &Tensor,
 ) -> Result<(Tensor, Tensor), CoreError> {
-    let (k, h) = w_q.dims_2d()?;
-    if w_k.dims_2d()? != (k, h) || w_v.dims_2d()? != (k, h) {
+    let (k, q_h) = w_q.dims_2d()?;
+    let (k_k, kv_h) = w_k.dims_2d()?;
+    if k_k != k || w_v.dims_2d()? != (k, kv_h) || kv_h == 0 || !q_h.is_multiple_of(kv_h) {
         return Err(CoreError::InvalidConfig(
-            "Q, K, V weight matrices must share shape".to_string(),
+            "Q, K, V weight matrices have incompatible GQA dimensions".to_string(),
         ));
     }
+    let total_h = q_h + kv_h * 2;
     let q_s = w_q.as_slice();
     let k_s = w_k.as_slice();
     let v_s = w_v.as_slice();
-    let mut w_data = Vec::with_capacity(k * h * 3);
+    let mut w_data = Vec::with_capacity(k * total_h);
     for r in 0..k {
-        let row = r * h..(r + 1) * h;
-        w_data.extend_from_slice(&q_s[row.clone()]);
-        w_data.extend_from_slice(&k_s[row.clone()]);
-        w_data.extend_from_slice(&v_s[row]);
+        w_data.extend_from_slice(&q_s[r * q_h..(r + 1) * q_h]);
+        let kv_row = r * kv_h..(r + 1) * kv_h;
+        w_data.extend_from_slice(&k_s[kv_row.clone()]);
+        w_data.extend_from_slice(&v_s[kv_row]);
     }
-    let mut b_data = Vec::with_capacity(h * 3);
+    let mut b_data = Vec::with_capacity(total_h);
     b_data.extend_from_slice(b_q.as_slice());
     b_data.extend_from_slice(b_k.as_slice());
     b_data.extend_from_slice(b_v.as_slice());
     Ok((
-        Tensor::new(w_data, TensorShape::new(vec![k, h * 3])?)?,
-        Tensor::new(b_data, TensorShape::new(vec![h * 3])?)?,
+        Tensor::new(w_data, TensorShape::new(vec![k, total_h])?)?,
+        Tensor::new(b_data, TensorShape::new(vec![total_h])?)?,
     ))
 }
 
@@ -438,8 +466,8 @@ impl ScratchCache {
                 num_heads: 0,
                 head_dim: 0,
                 is_causal: 0,
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: 0,
+                kv_hidden: 0,
                 _pad2: 0,
             },
         );
@@ -451,7 +479,7 @@ impl ScratchCache {
                 seq_len: 0,
                 hidden_size: 0,
                 pooling_mode: 0,
-                _pad: 0,
+                skip_l2_norm: 0,
             },
         );
 
@@ -763,13 +791,25 @@ impl GpuBertModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        run_chunked_batch(batch, |chunk| self.forward_batch_chunk(ctx, chunk))
+        self.forward_batch_with_norm(ctx, batch, true)
+    }
+
+    pub fn forward_batch_with_norm(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+        normalize: bool,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        run_chunked_batch(batch, |chunk| {
+            self.forward_batch_chunk(ctx, chunk, normalize)
+        })
     }
 
     fn forward_batch_chunk(
         &self,
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
+        normalize: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let varlen = pack_varlen_batch(
             batch,
@@ -847,11 +887,7 @@ impl GpuBertModel {
                 _pad: 0,
             }),
         );
-        let cols_per_word = if self.precision == WeightPrecision::I8Packed {
-            4
-        } else {
-            2
-        };
+        let cols_per_word = self.precision.cols_per_word();
         ctx.queue.write_buffer(
             &cache.mm_hh_params,
             0,
@@ -891,8 +927,8 @@ impl GpuBertModel {
                 num_heads: heads,
                 head_dim,
                 is_causal: 0,
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: heads,
+                kv_hidden: hidden,
                 _pad2: 0,
             }),
         );
@@ -917,7 +953,7 @@ impl GpuBertModel {
                     PoolingStrategy::Mean => 1,
                     PoolingStrategy::LastToken => 2,
                 },
-                _pad: 0,
+                skip_l2_norm: u32::from(!normalize),
             }),
         );
 

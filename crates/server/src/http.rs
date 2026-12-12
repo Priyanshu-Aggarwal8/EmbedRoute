@@ -5,20 +5,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use embedroute_core::SamplingParams;
 use embedroute_router::{RouteDecision, TextEmbedder};
 use serde::{Deserialize, Serialize};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::backend::BertEmbedder;
 use crate::{
-    HotRouter, ModelRegistry, RoutesManifest, ServerRuntime, apply_matryoshka,
-    build_router_from_manifest, encode_f32_base64, verify_bearer,
+    HotRouter, ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
+    apply_matryoshka, build_embedder_from_spec, build_router_from_manifest, encode_f32_base64,
+    verify_bearer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +33,7 @@ pub struct AppState {
     pub registry: ModelRegistry,
     pub routes_path: Option<PathBuf>,
     pub runtime: ServerRuntime,
+    pub base_config: Option<Arc<ServerConfig>>,
 }
 
 impl AppState {
@@ -41,6 +45,7 @@ impl AppState {
             registry,
             routes_path: None,
             runtime: ServerRuntime::default(),
+            base_config: None,
         }
     }
 
@@ -52,6 +57,11 @@ impl AppState {
 
     pub fn with_runtime(mut self, runtime: ServerRuntime) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    pub fn with_base_config(mut self, cfg: Arc<ServerConfig>) -> Self {
+        self.base_config = Some(cfg);
         self
     }
 }
@@ -194,6 +204,49 @@ pub struct RerankResponse {
     pub usage: UsageStats,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChatCompletionsRequest {
+    pub model: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatChoice {
+    pub index: usize,
+    pub message: ChatMessage,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatCompletionsResponse {
+    pub id: String,
+    pub object: String,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: ChatUsage,
+}
+
 #[derive(Serialize)]
 struct ModelCard {
     id: String,
@@ -225,8 +278,11 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
+        .route("/v1/models/load", post(load_model))
+        .route("/v1/models/{id}", delete(unload_model))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
         .layer(middleware::from_fn_with_state(
@@ -429,6 +485,82 @@ async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
         data,
     };
     Json(serde_json::to_value(body).unwrap_or_default())
+}
+
+async fn load_model(
+    State(state): State<AppState>,
+    Json(spec): Json<ModelEntrySpec>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    if spec.id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "model id must be non-empty".to_string(),
+            }),
+        ));
+    }
+    let base_cfg = state.base_config.clone();
+    let registry = state.registry.clone();
+    let id_clone = spec.id.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let emb = build_embedder_from_spec(base_cfg.as_deref(), &spec)?;
+        let arch = emb.arch_kind();
+        let prec = emb.precision_kind();
+        let dim = emb.dim();
+        registry.register(spec.id, emb)?;
+        Ok::<_, crate::ServerError>((arch, prec, dim, registry.list()))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "status": "loaded",
+        "id": id_clone,
+        "arch": loaded.0,
+        "precision": loaded.1,
+        "dim": loaded.2,
+        "models": loaded.3,
+    })))
+}
+
+async fn unload_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    match state.registry.unregister(&id) {
+        Ok(true) => Ok(Json(serde_json::json!({
+            "status": "unloaded",
+            "id": id,
+            "models": state.registry.list(),
+        }))),
+        Ok(false) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: format!("model '{id}' is not registered"),
+            }),
+        )),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: err.to_string(),
+            }),
+        )),
+    }
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
@@ -815,4 +947,161 @@ async fn route(
             }))
         }
     }
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    Json(req): Json<ChatCompletionsRequest>,
+) -> Result<Response, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    if req.messages.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "messages must contain at least one message".to_string(),
+            }),
+        ));
+    }
+    let embedder = state
+        .registry
+        .resolve(req.model.as_deref())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    error: format!(
+                        "model '{}' is not registered",
+                        req.model.as_deref().unwrap_or_default()
+                    ),
+                }),
+            )
+        })?;
+    if !embedder.supports_chat() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!(
+                    "model '{}' is an encoder and does not support /v1/chat/completions",
+                    embedder.model_name()
+                ),
+            }),
+        ));
+    }
+
+    let model = req
+        .model
+        .unwrap_or_else(|| embedder.model_name().to_string());
+    let prompt = req
+        .messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sampling = SamplingParams {
+        max_tokens: req.max_tokens.unwrap_or(64).clamp(1, 512),
+        temperature: req.temperature.unwrap_or(0.0),
+        top_p: req.top_p.unwrap_or(1.0),
+        seed: 42,
+    };
+    let chat_id = format!("chatcmpl-{}", NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed));
+
+    if req.stream.unwrap_or(false) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let model_stream = model.clone();
+        let id_stream = chat_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = embedder.generate_chat_streaming(&prompt, sampling, None, |delta| {
+                let chunk = serde_json::json!({
+                    "id": id_stream,
+                    "object": "chat.completion.chunk",
+                    "model": model_stream,
+                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}],
+                });
+                let line = format!("data: {chunk}\n\n");
+                tx.blocking_send(Ok(Bytes::from(line))).is_ok()
+            });
+            match res {
+                Ok(_) => {
+                    let done_chunk = serde_json::json!({
+                        "id": id_stream,
+                        "object": "chat.completion.chunk",
+                        "model": model_stream,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    });
+                    let _ = tx.blocking_send(Ok(Bytes::from(format!(
+                        "data: {done_chunk}\n\ndata: [DONE]\n\n"
+                    ))));
+                }
+                Err(err) => {
+                    let err_chunk = serde_json::json!({"error": err.to_string()});
+                    let _ = tx.blocking_send(Ok(Bytes::from(format!(
+                        "data: {err_chunk}\n\ndata: [DONE]\n\n"
+                    ))));
+                }
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Ok(resp);
+    }
+
+    let (text, prompt_tokens, completion_tokens) = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            embedder
+                .generate_chat_streaming(&prompt, sampling, None, |_| true)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    })
+    .await?;
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        endpoint = "/v1/chat/completions",
+        %model,
+        prompt_tokens,
+        completion_tokens,
+        latency_ms,
+        "served chat completion"
+    );
+
+    Ok(Json(ChatCompletionsResponse {
+        id: chat_id,
+        object: "chat.completion".to_string(),
+        model,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatMessage {
+                role: "assistant".to_string(),
+                content: text,
+            },
+            finish_reason: "stop".to_string(),
+        }],
+        usage: ChatUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        },
+    })
+    .into_response())
 }

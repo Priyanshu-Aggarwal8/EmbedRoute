@@ -2,19 +2,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use embedroute_core::{
-    BertConfig, BertWeights, KV_PAGE_SIZE, ModernBertConfig, ModernBertWeights, NomicConfig,
-    NomicWeights, PagedBlockAllocator, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu,
-    matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i8_cpu, matmul_cpu, max_abs_diff,
-    multi_head_attention_cpu, multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major,
-    pack_i8_matrix_row_major, paged_attention_cpu, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu,
-    vec_add_cpu,
+    BertConfig, BertWeights, I4_GROUP_SIZE, KV_PAGE_SIZE, ModernBertConfig, ModernBertWeights,
+    NomicConfig, NomicWeights, PagedBlockAllocator, PoolingStrategy, SamplingParams, Tensor,
+    gelu_cpu, layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i4_cpu,
+    matmul_bias_i8_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,
+    multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major, pack_i4_matrix_row_major,
+    pack_i8_matrix_row_major, paged_attention_cpu, paged_attention_gqa_cpu, reshape_and_cache_cpu,
+    rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel, WeightPrecision,
-    attention_gpu, attention_paged_gpu, attention_with_causal_gpu, gelu_gpu, layer_norm_gpu,
-    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
-    residual_layer_norm_gpu, residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu,
-    swiglu_gpu, vec_add_gpu,
+    GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel,
+    WeightPrecision, attention_gpu, attention_gqa_with_causal_gpu, attention_paged_gpu,
+    attention_paged_gqa_gpu, attention_with_causal_gpu, gelu_gpu, layer_norm_gpu,
+    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i4_gpu,
+    matmul_bias_i8_gpu, matmul_gpu, reshape_and_cache_gpu, residual_layer_norm_gpu,
+    residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -1052,6 +1054,7 @@ fn synthetic_modernbert_safetensors(config: &ModernBertConfig) -> Vec<u8> {
         (name, shape, vals)
     };
     let h = config.hidden_size;
+    let kv_h = config.effective_kv_heads() * (h / config.num_attention_heads);
     let inter = config.intermediate_size;
     raw_data.push(make_weights(
         "model.embed_tokens.weight".to_string(),
@@ -1073,12 +1076,12 @@ fn synthetic_modernbert_safetensors(config: &ModernBertConfig) -> Vec<u8> {
         ));
         raw_data.push(make_weights(
             format!("model.layers.{i}.self_attn.k_proj.weight"),
-            vec![h, h],
+            vec![kv_h, h],
             -s,
         ));
         raw_data.push(make_weights(
             format!("model.layers.{i}.self_attn.v_proj.weight"),
-            vec![h, h],
+            vec![kv_h, h],
             s * 0.5,
         ));
         raw_data.push(make_weights(
@@ -1196,6 +1199,7 @@ fn modernbert_causal_and_bidirectional_match_cpu_golden() {
             hidden_size: 32,
             num_hidden_layers: 2,
             num_attention_heads: 4,
+            num_kv_heads: 4,
             intermediate_size: 64,
             max_seq_len: 16,
             norm_eps: 1e-5,
@@ -1350,6 +1354,7 @@ fn ragged_varlen_skewed_batch_matches_cpu_golden_across_architectures() {
         hidden_size: 32,
         num_hidden_layers: 2,
         num_attention_heads: 4,
+        num_kv_heads: 4,
         intermediate_size: 64,
         max_seq_len: 40,
         norm_eps: 1e-5,
@@ -1365,4 +1370,298 @@ fn ragged_varlen_skewed_batch_matches_cpu_golden_across_architectures() {
     for (c, g) in cpu_m.iter().zip(gpu_m.iter()) {
         assert!(max_abs_diff(c, g).unwrap() <= TOLERANCE);
     }
+}
+
+#[test]
+fn gpu_context_adapter_selector_matches_active_adapter_and_rejects_missing() {
+    let default_ctx = GpuContext::from_adapter_selector(None).unwrap();
+    let backend_name = format!("{:?}", default_ctx.adapter_info.backend);
+    let selected = GpuContext::from_adapter_selector(Some(&backend_name)).unwrap();
+    assert_eq!(
+        selected.adapter_info.backend,
+        default_ctx.adapter_info.backend
+    );
+    assert!(GpuContext::from_adapter_selector(Some("definitely-missing-gpu-9999")).is_err());
+}
+
+#[test]
+fn matmul_bias_i4_packed_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    for (m, k, n) in [(3_usize, 32_usize, 13_usize), (7, 64, 71), (19, 96, 128)] {
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+
+        let a = Tensor::from_slice(&a_data, vec![m, k]).unwrap();
+        let b = Tensor::from_slice(&b_data, vec![k, n]).unwrap();
+        let bias = Tensor::from_slice(&bias_data, vec![n]).unwrap();
+        let (packed, scales, _) = pack_i4_matrix_row_major(&b, I4_GROUP_SIZE).unwrap();
+
+        let expected =
+            matmul_bias_i4_cpu(&a, &packed, &scales, I4_GROUP_SIZE, k, n, &bias).unwrap();
+        let actual =
+            matmul_bias_i4_gpu(&ctx, &a, &packed, &scales, I4_GROUP_SIZE, k, n, &bias).unwrap();
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "matmul_bias_i4 ({m}, {k}, {n}): diff={diff} > {TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn modernbert_gqa_and_i4_match_cpu_golden() {
+    let ctx = shared_ctx();
+    let cfg = ModernBertConfig {
+        vocab_size: 48,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 24,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let bytes = synthetic_modernbert_safetensors(&cfg);
+    let weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+    let gpu_f32 = GpuModernBertModel::from_weights(&ctx, &weights).unwrap();
+    let gpu_i4 =
+        GpuModernBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I4Packed)
+            .unwrap();
+
+    let ids_a = [2_u32, 8, 17, 4, 0, 0];
+    let mask_a = [1_u32, 1, 1, 1, 0, 0];
+    let ids_b = [3_u32, 11, 19, 25, 9, 6];
+    let mask_b = [1_u32, 1, 1, 1, 1, 1];
+    let batch = [(&ids_a[..], &mask_a[..]), (&ids_b[..], &mask_b[..])];
+
+    let cpu = weights.forward_batch_cpu(&batch).unwrap();
+    let out_f32 = gpu_f32.forward_batch(&ctx, &batch).unwrap();
+    let out_i4 = gpu_i4.forward_batch(&ctx, &batch).unwrap();
+
+    for (c, g) in cpu.iter().zip(out_f32.iter()) {
+        let diff = max_abs_diff(c, g).unwrap();
+        assert!(diff <= TOLERANCE, "modernbert GQA F32 diff={diff}");
+    }
+    for (c, q) in cpu.iter().zip(out_i4.iter()) {
+        let cos: f32 = c.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+        assert!(cos > 0.96, "modernbert GQA I4 cos={cos} <= 0.96");
+    }
+
+    let q_t = Tensor::from_slice(&vec![0.1_f32; 5 * 64], vec![5, 64]).unwrap();
+    let k_t = Tensor::from_slice(&vec![0.05_f32; 5 * 32], vec![5, 32]).unwrap();
+    let v_t = Tensor::from_slice(&vec![0.2_f32; 5 * 32], vec![5, 32]).unwrap();
+    let mask = [1_u32, 1, 1, 1, 0];
+    let exp_gqa = multi_head_attention_with_causal_cpu(&q_t, &k_t, &v_t, &mask, 4, true).unwrap();
+    let act_gqa = attention_gqa_with_causal_gpu(&ctx, &q_t, &k_t, &v_t, &mask, 4, 2, true).unwrap();
+    assert!(max_abs_diff(exp_gqa.as_slice(), act_gqa.as_slice()).unwrap() <= TOLERANCE);
+}
+
+#[test]
+fn paged_attention_gqa_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    let num_pages = 6_usize;
+    let num_heads = 4_usize;
+    let num_kv_heads = 2_usize;
+    let head_dim = 16_usize;
+    let q_hidden = num_heads * head_dim;
+    let page_stride = num_kv_heads * KV_PAGE_SIZE * head_dim;
+
+    let mut alloc = PagedBlockAllocator::new(num_pages).unwrap();
+    let _ = alloc.allocate_for_seq(1, 20).unwrap().to_vec();
+    let _ = alloc.fork_prefix(1, 2, 1).unwrap().to_vec();
+    let _ = alloc.allocate_for_seq(2, 18).unwrap().to_vec();
+    let (block_tables, max_blocks) = alloc.block_table_matrix(&[1, 2]).unwrap();
+    let context_lens = [20_u32, 18_u32];
+
+    let k_cache: Vec<f32> = (0..num_pages * page_stride)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let v_cache: Vec<f32> = (0..num_pages * page_stride)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.07)
+        .collect();
+    let q_data: Vec<f32> = (0..2 * q_hidden)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.08)
+        .collect();
+    let q = Tensor::from_slice(&q_data, vec![2, q_hidden]).unwrap();
+
+    let expected = paged_attention_gqa_cpu(
+        &q,
+        &k_cache,
+        &v_cache,
+        &block_tables,
+        &context_lens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        max_blocks,
+        KV_PAGE_SIZE,
+    )
+    .unwrap();
+    let actual = attention_paged_gqa_gpu(
+        &ctx,
+        &q,
+        &k_cache,
+        &v_cache,
+        &block_tables,
+        &context_lens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        max_blocks,
+    )
+    .unwrap();
+    let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "paged_attention_gqa diff={diff}");
+}
+
+#[test]
+fn unnormalized_pooling_preserves_raw_logits_across_models() {
+    let ctx = shared_ctx();
+    let bcfg = BertConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_position_embeddings: 24,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Cls,
+        position_offset: 0,
+    };
+    let bbytes = synthetic_safetensors(&bcfg);
+    let bweights = BertWeights::from_safetensors_bytes(&bbytes, bcfg).unwrap();
+    let bgpu = GpuBertModel::from_weights(&ctx, &bweights).unwrap();
+
+    let ids = [2_u32, 7, 13, 4];
+    let mask = [1_u32, 1, 1, 1];
+    let batch = [(&ids[..], &mask[..])];
+
+    let cpu_raw = bweights.forward_batch_cpu_with_norm(&batch, false).unwrap();
+    let gpu_raw = bgpu.forward_batch_with_norm(&ctx, &batch, false).unwrap();
+    let norm_sq: f32 = cpu_raw[0].iter().map(|v| v * v).sum();
+    assert!(
+        (norm_sq - 1.0).abs() > 0.1,
+        "expected unnormalized norm^2 != 1.0, got {norm_sq}"
+    );
+    assert!(max_abs_diff(&cpu_raw[0], &gpu_raw[0]).unwrap() <= TOLERANCE);
+
+    let mcfg = ModernBertConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 64,
+        max_seq_len: 24,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+        is_causal: false,
+    };
+    let mbytes = synthetic_modernbert_safetensors(&mcfg);
+    let mweights = ModernBertWeights::from_safetensors_bytes(&mbytes, mcfg).unwrap();
+    let mgpu = GpuModernBertModel::from_weights(&ctx, &mweights).unwrap();
+    let m_cpu_raw = mweights.forward_batch_cpu_with_norm(&batch, false).unwrap();
+    let m_gpu_raw = mgpu.forward_batch_with_norm(&ctx, &batch, false).unwrap();
+    assert!(max_abs_diff(&m_cpu_raw[0], &m_gpu_raw[0]).unwrap() <= TOLERANCE);
+}
+
+#[test]
+fn reshape_and_cache_and_causal_paged_decode_match_cpu_golden() {
+    let ctx = shared_ctx();
+    let num_pages = 4_usize;
+    let num_kv_heads = 2_usize;
+    let head_dim = 16_usize;
+    let page_stride = num_kv_heads * KV_PAGE_SIZE * head_dim;
+    let kv_hidden = num_kv_heads * head_dim;
+
+    let num_tokens = 5_usize;
+    let k_src: Vec<f32> = (0..num_tokens * kv_hidden)
+        .map(|i| (i as f32) * 0.1 - 3.0)
+        .collect();
+    let v_src: Vec<f32> = (0..num_tokens * kv_hidden)
+        .map(|i| (i as f32) * -0.08 + 1.5)
+        .collect();
+    let slot_mapping = [3_u32, 17, 15, 32, 48];
+
+    let mut cpu_k = vec![0.0_f32; num_pages * page_stride];
+    let mut cpu_v = vec![0.0_f32; num_pages * page_stride];
+    let mut gpu_k = vec![0.0_f32; num_pages * page_stride];
+    let mut gpu_v = vec![0.0_f32; num_pages * page_stride];
+
+    reshape_and_cache_cpu(
+        &k_src,
+        &v_src,
+        &slot_mapping,
+        num_kv_heads,
+        head_dim,
+        KV_PAGE_SIZE,
+        &mut cpu_k,
+        &mut cpu_v,
+    )
+    .unwrap();
+    reshape_and_cache_gpu(
+        &ctx,
+        &k_src,
+        &v_src,
+        &slot_mapping,
+        num_kv_heads,
+        head_dim,
+        &mut gpu_k,
+        &mut gpu_v,
+    )
+    .unwrap();
+    assert!(max_abs_diff(&cpu_k, &gpu_k).unwrap() <= TOLERANCE);
+    assert!(max_abs_diff(&cpu_v, &gpu_v).unwrap() <= TOLERANCE);
+
+    let cfg = ModernBertConfig {
+        vocab_size: 48,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 128,
+        max_seq_len: 40,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let bytes = synthetic_modernbert_safetensors(&cfg);
+    let weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let decoder = GpuCausalDecoder::from_weights(&ctx, &weights).unwrap();
+
+    let prompt_1: Vec<u32> = (0..18).map(|i| 2 + (i % 40)).collect();
+    let sampling = SamplingParams {
+        max_tokens: 4,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 7,
+    };
+    let cpu_logits = weights.next_token_logits_cpu(&prompt_1).unwrap();
+    let gpu_logits = decoder.next_token_logits_gpu(&ctx, &prompt_1).unwrap();
+    assert!(
+        max_abs_diff(&cpu_logits, &gpu_logits).unwrap() <= TOLERANCE,
+        "logits mismatch between CPU golden and GPU causal decoder"
+    );
+
+    let cpu_gen_1 = weights.generate_cpu(&prompt_1, sampling, None).unwrap();
+    let gpu_gen_1 = decoder.generate(&ctx, &prompt_1, sampling, None).unwrap();
+    assert_eq!(cpu_gen_1, gpu_gen_1);
+
+    let mut prompt_2 = prompt_1[..17].to_vec();
+    prompt_2.push(9);
+    let cpu_gen_2 = weights.generate_cpu(&prompt_2, sampling, None).unwrap();
+    let gpu_gen_2 = decoder.generate(&ctx, &prompt_2, sampling, None).unwrap();
+    assert_eq!(cpu_gen_2, gpu_gen_2);
 }

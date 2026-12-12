@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.0"
+version = "3.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Priyanshu-Aggarwal8/EmbedRoute"
@@ -28,7 +28,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 safetensors = "0.8.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
+tokio-stream = "0.1"
 axum = "0.8.9"
 tonic = "0.14.10"
 tonic-prost = "0.14.10"

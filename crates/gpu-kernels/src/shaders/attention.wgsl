@@ -8,8 +8,8 @@ struct Params {
     num_heads: u32,
     head_dim: u32,
     is_causal: u32,
-    _pad0: u32,
-    _pad1: u32,
+    num_kv_heads: u32,
+    kv_hidden: u32,
     _pad2: u32,
 }
 
@@ -35,6 +35,10 @@ fn main(
     let h = wid.y;
     let tid = lid.x;
     let head_offset = h * params.head_dim;
+    let kv_heads = select(params.num_heads, params.num_kv_heads, params.num_kv_heads > 0u);
+    let kv_stride = select(params.hidden_size, params.kv_hidden, params.kv_hidden > 0u);
+    let kv_h = h / (params.num_heads / kv_heads);
+    let kv_head_offset = kv_h * params.head_dim;
     let token_base = wid.z * params.seq_len;
     let q_base = (token_base + qi) * params.hidden_size + head_offset;
     let scale = inverseSqrt(f32(params.head_dim));
@@ -64,7 +68,7 @@ fn main(
                 let k_tok = token_base + tile_start + tok;
                 wg_kv[tok * STRIDE_D + dl] = select(
                     0.0,
-                    k[k_tok * params.hidden_size + head_offset + d_start + dl],
+                    k[k_tok * kv_stride + kv_head_offset + d_start + dl],
                     mask[k_tok] != 0u,
                 );
             }
@@ -116,7 +120,7 @@ fn main(
             for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
                 let w = wg_scores[j];
                 if (w > 0.0) {
-                    let v_idx = (token_base + tile_start + j) * params.hidden_size + head_offset + d;
+                    let v_idx = (token_base + tile_start + j) * kv_stride + kv_head_offset + d;
                     acc = acc + w * v[v_idx];
                 }
             }

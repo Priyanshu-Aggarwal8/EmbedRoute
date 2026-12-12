@@ -14,6 +14,7 @@ pub struct TokenBatch {
 pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str, max_len: usize) -> TokenBatch;
     fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch;
+    fn decode(&self, ids: &[u32]) -> String;
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,41 @@ impl Tokenizer for WordPieceTokenizer {
             max_len,
         )
     }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let mut inv = HashMap::with_capacity(self.vocab.len());
+        for (tok, &id) in &self.vocab {
+            inv.insert(id, tok.as_str());
+        }
+        let mut out = String::new();
+        for &id in ids {
+            if id == self.cls_id || id == self.sep_id || id == self.pad_id {
+                continue;
+            }
+            let Some(&piece) = inv.get(&id) else {
+                continue;
+            };
+            if let Some(rest) = piece.strip_prefix(&self.subword_prefix) {
+                out.push_str(rest);
+            } else if out.is_empty()
+                || (piece.len() == 1
+                    && piece
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_punctuation()))
+            {
+                out.push_str(piece);
+            } else {
+                out.push(' ');
+                out.push_str(piece);
+            }
+        }
+        out
+    }
+}
+
+fn gpt2_char_to_byte(ch: char) -> Option<u8> {
+    (0_u8..=255).find(|&b| gpt2_byte_to_char(b) == ch)
 }
 
 fn gpt2_byte_to_char(byte: u8) -> char {
@@ -379,6 +415,42 @@ impl Tokenizer for BpeTokenizer {
             max_len,
         )
     }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let mut inv = HashMap::with_capacity(self.vocab.len());
+        for (tok, &id) in &self.vocab {
+            inv.insert(id, tok.as_str());
+        }
+        if !self.byte_level {
+            let mut parts = Vec::new();
+            for &id in ids {
+                if Some(id) == self.bos_id || Some(id) == self.eos_id || id == self.pad_id {
+                    continue;
+                }
+                if let Some(&piece) = inv.get(&id) {
+                    parts.push(piece);
+                }
+            }
+            return parts.join(" ");
+        }
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if Some(id) == self.bos_id || Some(id) == self.eos_id || id == self.pad_id {
+                continue;
+            }
+            if let Some(&piece) = inv.get(&id) {
+                for ch in piece.chars() {
+                    if let Some(b) = gpt2_char_to_byte(ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0_u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +552,23 @@ impl Tokenizer for UnigramTokenizer {
             max_len,
         )
     }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let mut inv = HashMap::with_capacity(self.pieces.len());
+        for (tok, &(id, _)) in &self.pieces {
+            inv.insert(id, tok.as_str());
+        }
+        let mut raw = String::new();
+        for &id in ids {
+            if Some(id) == self.bos_id || Some(id) == self.eos_id || id == self.pad_id {
+                continue;
+            }
+            if let Some(&piece) = inv.get(&id) {
+                raw.push_str(piece);
+            }
+        }
+        raw.replace('\u{2581}', " ").trim_start().to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -503,6 +592,14 @@ impl Tokenizer for AnyTokenizer {
             Self::WordPiece(t) => t.encode_pair(query, document, max_len),
             Self::Bpe(t) => t.encode_pair(query, document, max_len),
             Self::Unigram(t) => t.encode_pair(query, document, max_len),
+        }
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        match self {
+            Self::WordPiece(t) => t.decode(ids),
+            Self::Bpe(t) => t.decode(ids),
+            Self::Unigram(t) => t.decode(ids),
         }
     }
 }
@@ -755,6 +852,7 @@ mod tests {
         let batch = tok.encode("Playing!", 16);
         assert_eq!(batch.input_ids, vec![2, 4, 5, 6, 3]);
         assert_eq!(batch.attention_mask, vec![1, 1, 1, 1, 1]);
+        assert_eq!(tok.decode(&batch.input_ids), "playing!");
 
         let pair = tok.encode_pair("play", "playing", 7);
         assert_eq!(pair.input_ids, vec![2, 4, 3, 4, 5, 3]);
@@ -834,6 +932,10 @@ mod tests {
             }
         }"#;
         let uni = AnyTokenizer::from_tokenizer_json_str(unigram_json).unwrap();
-        assert_eq!(uni.encode("hello world", 16).input_ids, vec![0, 4, 8, 2]);
+        let u_batch = uni.encode("hello world", 16);
+        assert_eq!(u_batch.input_ids, vec![0, 4, 8, 2]);
+        assert_eq!(uni.decode(&u_batch.input_ids), "hello world");
+        assert_eq!(bpe.decode(&batch.input_ids), "gpu");
+        assert_eq!(wp.decode(&wp.encode("Playing", 16).input_ids), "playing");
     }
 }

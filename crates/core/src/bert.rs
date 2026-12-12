@@ -225,6 +225,15 @@ impl BertWeights {
         input_ids: &[u32],
         attention_mask: &[u32],
     ) -> Result<Vec<f32>, CoreError> {
+        self.forward_cpu_with_norm(input_ids, attention_mask, true)
+    }
+
+    pub fn forward_cpu_with_norm(
+        &self,
+        input_ids: &[u32],
+        attention_mask: &[u32],
+        normalize: bool,
+    ) -> Result<Vec<f32>, CoreError> {
         let seq_len = input_ids.len();
         if seq_len == 0 || attention_mask.len() != seq_len {
             return Err(CoreError::LengthMismatch {
@@ -310,12 +319,24 @@ impl BertWeights {
         }
 
         let pooled = pool_cpu(&hidden, attention_mask, self.config.pooling)?;
-        Ok(l2_normalize_cpu(&pooled))
+        if normalize {
+            Ok(l2_normalize_cpu(&pooled))
+        } else {
+            Ok(pooled)
+        }
     }
 
     pub fn forward_batch_cpu(
         &self,
         batch: &[(&[u32], &[u32])],
+    ) -> Result<Vec<Vec<f32>>, CoreError> {
+        self.forward_batch_cpu_with_norm(batch, true)
+    }
+
+    pub fn forward_batch_cpu_with_norm(
+        &self,
+        batch: &[(&[u32], &[u32])],
+        normalize: bool,
     ) -> Result<Vec<Vec<f32>>, CoreError> {
         if batch.is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -324,7 +345,7 @@ impl BertWeights {
         }
         batch
             .iter()
-            .map(|(ids, mask)| self.forward_cpu(ids, mask))
+            .map(|(ids, mask)| self.forward_cpu_with_norm(ids, mask, normalize))
             .collect()
     }
 }

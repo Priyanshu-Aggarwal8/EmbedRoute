@@ -1,6 +1,7 @@
 pub mod bert;
 pub mod buffer;
 pub mod context;
+pub mod decoder;
 pub mod dispatch;
 pub mod error;
 pub mod kernels;
@@ -9,17 +10,23 @@ pub mod nomic;
 
 pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::GpuContext;
+pub use decoder::GpuCausalDecoder;
 pub use error::GpuError;
-pub use kernels::attention::{attention_gpu, attention_with_causal_gpu};
+pub use kernels::attention::{
+    attention_gpu, attention_gqa_with_causal_gpu, attention_with_causal_gpu,
+};
 pub use kernels::cosine::{GpuCosineScorer, cosine_scores_gpu};
 pub use kernels::gelu::gelu_gpu;
 pub use kernels::layer_norm::{
     layer_norm_gpu, residual_layer_norm_gpu, residual_rms_norm_gpu, rms_norm_gpu,
 };
 pub use kernels::matmul::{
-    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
+    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i4_gpu,
+    matmul_bias_i8_gpu, matmul_gpu,
 };
-pub use kernels::paged_attention::attention_paged_gpu;
+pub use kernels::paged_attention::{
+    attention_paged_gpu, attention_paged_gqa_gpu, reshape_and_cache_gpu,
+};
 pub use kernels::rope::rope_gpu;
 pub use kernels::softmax::softmax_gpu;
 pub use kernels::swiglu::swiglu_gpu;

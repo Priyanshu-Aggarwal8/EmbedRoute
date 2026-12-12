@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use embedroute_core::{
-    BertWeights, ModelWeights, ModernBertWeights, NomicWeights, RerankHead, TokenBatch, Tokenizer,
+    BertWeights, ModelWeights, ModernBertWeights, NomicWeights, RerankHead, SamplingParams,
+    TokenBatch, Tokenizer,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel, WeightPrecision,
+    GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel,
+    WeightPrecision,
 };
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
@@ -32,30 +34,49 @@ enum ComputeEngine {
 
 impl ComputeEngine {
     fn run_batch(&self, slices: &[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> {
+        self.run_batch_with_norm(slices, true)
+    }
+
+    fn run_batch_with_norm(
+        &self,
+        slices: &[(&[u32], &[u32])],
+        normalize: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
         match self {
             ComputeEngine::BertGpu(inner) => {
                 let (ctx, model) = &**inner;
-                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+                model
+                    .forward_batch_with_norm(ctx, slices, normalize)
+                    .map_err(|e| e.to_string())
             }
-            ComputeEngine::BertCpu(weights) => {
-                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
-            }
+            ComputeEngine::BertCpu(weights) => weights
+                .forward_batch_cpu_with_norm(slices, normalize)
+                .map_err(|e| e.to_string()),
             ComputeEngine::NomicGpu(inner) => {
                 let (ctx, model) = &**inner;
-                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+                model
+                    .forward_batch_with_norm(ctx, slices, normalize)
+                    .map_err(|e| e.to_string())
             }
-            ComputeEngine::NomicCpu(weights) => {
-                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
-            }
+            ComputeEngine::NomicCpu(weights) => weights
+                .forward_batch_cpu_with_norm(slices, normalize)
+                .map_err(|e| e.to_string()),
             ComputeEngine::ModernBertGpu(inner) => {
                 let (ctx, model) = &**inner;
-                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+                model
+                    .forward_batch_with_norm(ctx, slices, normalize)
+                    .map_err(|e| e.to_string())
             }
-            ComputeEngine::ModernBertCpu(weights) => {
-                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
-            }
+            ComputeEngine::ModernBertCpu(weights) => weights
+                .forward_batch_cpu_with_norm(slices, normalize)
+                .map_err(|e| e.to_string()),
         }
     }
+}
+
+enum CausalEngine {
+    Gpu(Box<(Arc<GpuContext>, GpuCausalDecoder)>),
+    Cpu(Box<ModernBertWeights>),
 }
 
 pub struct BertEmbedder {
@@ -68,6 +89,7 @@ pub struct BertEmbedder {
     adapter_name: String,
     backend_kind: &'static str,
     engine: Arc<ComputeEngine>,
+    decoder: Option<Arc<CausalEngine>>,
     rerank_head: Option<RerankHead>,
     stats: Arc<AtomicEmbedStats>,
     batcher: Option<TokenBatcher>,
@@ -127,6 +149,24 @@ impl BertEmbedder {
         )
     }
 
+    pub fn from_modernbert_weights(
+        weights: ModernBertWeights,
+        tokenizer: Arc<dyn Tokenizer>,
+        max_seq_len: usize,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+    ) -> Result<Self, RouterError> {
+        Self::from_model_weights(
+            ModelWeights::ModernBert(Box::new(weights)),
+            tokenizer,
+            max_seq_len,
+            model_name,
+            precision,
+            force_cpu,
+        )
+    }
+
     pub fn from_model_weights(
         weights: ModelWeights,
         tokenizer: Arc<dyn Tokenizer>,
@@ -144,6 +184,7 @@ impl BertEmbedder {
             WeightPrecision::F16Auto if ctx.supports_shader_f16 => "f16_hw",
             WeightPrecision::F16Auto => "f16_packed",
             WeightPrecision::I8Packed => "i8_packed",
+            WeightPrecision::I4Packed => "i4_packed",
         };
 
         match weights {
@@ -172,6 +213,7 @@ impl BertEmbedder {
                         adapter_name,
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::BertGpu(Box::new((Arc::new(ctx), model)))),
+                        decoder: None,
                         rerank_head: None,
                         stats,
                         batcher: None,
@@ -187,6 +229,7 @@ impl BertEmbedder {
                     adapter_name: "cpu-golden".to_string(),
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::BertCpu(bert)),
+                    decoder: None,
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -212,6 +255,7 @@ impl BertEmbedder {
                         adapter_name,
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::NomicGpu(Box::new((Arc::new(ctx), model)))),
+                        decoder: None,
                         rerank_head: None,
                         stats,
                         batcher: None,
@@ -227,6 +271,7 @@ impl BertEmbedder {
                     adapter_name: "cpu-golden".to_string(),
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::NomicCpu(nomic)),
+                    decoder: None,
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -244,9 +289,21 @@ impl BertEmbedder {
                     && let Ok(model) =
                         GpuModernBertModel::from_weights_with_precision(&ctx, &mb, precision)
                 {
-                    let adapter_name =
-                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
-                    let precision_str = resolve_precision(&ctx);
+                    let ctx_arc = Arc::new(ctx);
+                    let decoder = if mb.config.is_causal {
+                        GpuCausalDecoder::from_weights_with_precision(&ctx_arc, &mb, precision)
+                            .ok()
+                            .map(|dec| {
+                                Arc::new(CausalEngine::Gpu(Box::new((ctx_arc.clone(), dec))))
+                            })
+                    } else {
+                        None
+                    };
+                    let adapter_name = format!(
+                        "{} ({:?})",
+                        ctx_arc.adapter_info.name, ctx_arc.adapter_info.backend
+                    );
+                    let precision_str = resolve_precision(&ctx_arc);
                     return Ok(Self {
                         tokenizer,
                         max_seq_len,
@@ -256,15 +313,18 @@ impl BertEmbedder {
                         model_name,
                         adapter_name,
                         backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((
-                            Arc::new(ctx),
-                            model,
-                        )))),
+                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((ctx_arc, model)))),
+                        decoder,
                         rerank_head: None,
                         stats,
                         batcher: None,
                     });
                 }
+                let decoder = if mb.config.is_causal {
+                    Some(Arc::new(CausalEngine::Cpu(mb.clone())))
+                } else {
+                    None
+                };
                 Ok(Self {
                     tokenizer,
                     max_seq_len,
@@ -275,6 +335,7 @@ impl BertEmbedder {
                     adapter_name: "cpu-golden".to_string(),
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::ModernBertCpu(mb)),
+                    decoder,
                     rerank_head: None,
                     stats,
                     batcher: None,
@@ -401,6 +462,26 @@ impl BertEmbedder {
         Ok(out)
     }
 
+    pub fn embed_tokenized_unnormalized(
+        &self,
+        tokenized: Vec<TokenBatch>,
+    ) -> Result<Vec<Vec<f32>>, RouterError> {
+        if tokenized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slices: Vec<(&[u32], &[u32])> = tokenized
+            .iter()
+            .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
+            .collect();
+        let start = Instant::now();
+        let out = self
+            .engine
+            .run_batch_with_norm(&slices, false)
+            .map_err(RouterError::EmbedFailed)?;
+        self.stats.record(out.len(), start.elapsed());
+        Ok(out)
+    }
+
     pub fn rerank(
         &self,
         query: &str,
@@ -415,12 +496,12 @@ impl BertEmbedder {
                 .iter()
                 .map(|doc| self.tokenizer.encode_pair(query, doc, self.max_seq_len))
                 .collect();
-            let embeddings = self.embed_tokenized(pairs)?;
-            embeddings
+            let raw_pooled = self.embed_tokenized_unnormalized(pairs)?;
+            raw_pooled
                 .iter()
                 .enumerate()
-                .map(|(idx, emb)| {
-                    head.score_embedding(emb)
+                .map(|(idx, pooled)| {
+                    head.score_embedding(pooled)
                         .map(|s| (idx, s))
                         .map_err(|e| RouterError::EmbedFailed(e.to_string()))
                 })
@@ -448,6 +529,74 @@ impl BertEmbedder {
             ranked.truncate(limit);
         }
         Ok(ranked)
+    }
+
+    pub fn supports_chat(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    pub fn generate_chat_streaming<F>(
+        &self,
+        prompt: &str,
+        sampling: SamplingParams,
+        eos_token_id: Option<u32>,
+        mut on_delta: F,
+    ) -> Result<(String, usize, usize), RouterError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let Some(decoder) = &self.decoder else {
+            return Err(RouterError::EmbedFailed(
+                "loaded model is not a causal decoder".to_string(),
+            ));
+        };
+        let batch = self.tokenizer.encode(prompt, self.max_seq_len);
+        let prompt_ids: Vec<u32> = batch
+            .input_ids
+            .into_iter()
+            .zip(batch.attention_mask)
+            .filter(|(_, m)| *m != 0)
+            .map(|(id, _)| id)
+            .collect();
+        let prompt_tokens = prompt_ids.len();
+        let mut gen_ids = Vec::new();
+        let mut prev_text = String::new();
+        let mut emit_token = |id: u32| -> bool {
+            gen_ids.push(id);
+            let next_text = self.tokenizer.decode(&gen_ids);
+            let cont = if next_text.len() >= prev_text.len() && next_text.starts_with(&prev_text) {
+                let delta = &next_text[prev_text.len()..];
+                if delta.is_empty() {
+                    true
+                } else {
+                    on_delta(delta)
+                }
+            } else {
+                on_delta(&next_text)
+            };
+            prev_text = next_text;
+            cont
+        };
+        match &**decoder {
+            CausalEngine::Gpu(inner) => {
+                let (ctx, dec) = &**inner;
+                dec.generate_streaming(ctx, &prompt_ids, sampling, eos_token_id, emit_token)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+            }
+            CausalEngine::Cpu(weights) => {
+                let generated = weights
+                    .generate_cpu(&prompt_ids, sampling, eos_token_id)
+                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
+                for id in generated {
+                    if !emit_token(id) {
+                        break;
+                    }
+                }
+            }
+        }
+        let completion_tokens = gen_ids.len();
+        let full_text = self.tokenizer.decode(&gen_ids);
+        Ok((full_text, prompt_tokens, completion_tokens))
     }
 }
 

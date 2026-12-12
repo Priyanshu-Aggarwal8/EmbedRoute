@@ -2,11 +2,12 @@ pub mod backend;
 pub mod batcher;
 pub mod grpc;
 pub mod http;
+pub mod otel;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use embedroute_core::{
@@ -194,6 +195,8 @@ pub struct ServerConfig {
     pub models_config_path: Option<PathBuf>,
     #[serde(default)]
     pub batch_max_tokens: Option<usize>,
+    #[serde(default)]
+    pub max_loaded_models: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -220,16 +223,36 @@ pub struct ModelEntrySpec {
 pub struct ModelRegistry {
     default_id: Arc<RwLock<String>>,
     models: Arc<RwLock<HashMap<String, Arc<backend::BertEmbedder>>>>,
+    lru_order: Arc<Mutex<VecDeque<String>>>,
+    max_models: Option<usize>,
 }
 
 impl ModelRegistry {
     pub fn new(default_embedder: Arc<backend::BertEmbedder>) -> Self {
+        Self::with_capacity(default_embedder, None)
+    }
+
+    pub fn with_capacity(
+        default_embedder: Arc<backend::BertEmbedder>,
+        max_models: Option<usize>,
+    ) -> Self {
         let id = default_embedder.model_name().to_string();
         let mut map = HashMap::new();
         map.insert(id.clone(), default_embedder);
+        let mut lru = VecDeque::new();
+        lru.push_back(id.clone());
         Self {
             default_id: Arc::new(RwLock::new(id)),
             models: Arc::new(RwLock::new(map)),
+            lru_order: Arc::new(Mutex::new(lru)),
+            max_models: max_models.filter(|&c| c > 0),
+        }
+    }
+
+    fn touch_lru(&self, id: &str) {
+        if let Ok(mut q) = self.lru_order.lock() {
+            q.retain(|existing| existing != id);
+            q.push_back(id.to_string());
         }
     }
 
@@ -238,19 +261,72 @@ impl ModelRegistry {
         id: impl Into<String>,
         embedder: Arc<backend::BertEmbedder>,
     ) -> Result<(), ServerError> {
+        let key = id.into();
         let mut map = self
             .models
             .write()
             .map_err(|_| ServerError::RouterPoisoned)?;
-        map.insert(id.into(), embedder);
+        let default_id = self
+            .default_id
+            .read()
+            .map_err(|_| ServerError::RouterPoisoned)?
+            .clone();
+        map.insert(key.clone(), embedder);
+        let mut q = self
+            .lru_order
+            .lock()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        q.retain(|existing| existing != &key);
+        q.push_back(key.clone());
+        if let Some(cap) = self.max_models {
+            while map.len() > cap {
+                let Some(pos) = q
+                    .iter()
+                    .position(|cand| *cand != default_id && *cand != key)
+                else {
+                    break;
+                };
+                if let Some(evicted) = q.remove(pos) {
+                    map.remove(&evicted);
+                }
+            }
+        }
         Ok(())
+    }
+
+    pub fn unregister(&self, id: &str) -> Result<bool, ServerError> {
+        let default_id = self
+            .default_id
+            .read()
+            .map_err(|_| ServerError::RouterPoisoned)?
+            .clone();
+        if id == default_id {
+            return Err(embedroute_core::CoreError::InvalidConfig(
+                "cannot unload the default active model".to_string(),
+            )
+            .into());
+        }
+        let mut map = self
+            .models
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        let existed = map.remove(id).is_some();
+        if existed && let Ok(mut q) = self.lru_order.lock() {
+            q.retain(|existing| existing != id);
+        }
+        Ok(existed)
     }
 
     pub fn resolve(&self, model: Option<&str>) -> Option<Arc<backend::BertEmbedder>> {
         let map = self.models.read().ok()?;
         let trimmed = model.map(str::trim).filter(|s| !s.is_empty());
         if let Some(id) = trimmed {
-            return map.get(id).cloned();
+            let found = map.get(id).cloned();
+            drop(map);
+            if found.is_some() {
+                self.touch_lru(id);
+            }
+            return found;
         }
         let default_id = self.default_id.read().ok()?;
         map.get(&*default_id)
@@ -281,53 +357,70 @@ impl ModelRegistry {
         let specs: Vec<ModelEntrySpec> = serde_json::from_slice(&raw)?;
         let mut loaded = 0_usize;
         for spec in &specs {
-            let vocab_path = if let Some(p) = &spec.vocab_path {
-                p.clone()
-            } else if spec.model_path.with_file_name("tokenizer.json").is_file() {
-                spec.model_path.with_file_name("tokenizer.json")
-            } else if spec.model_path.with_file_name("vocab.txt").is_file() {
-                spec.model_path.with_file_name("vocab.txt")
-            } else {
-                base.vocab_path.clone()
-            };
-            let entry_cfg = ServerConfig {
-                http_addr: base.http_addr.clone(),
-                grpc_addr: base.grpc_addr.clone(),
-                model_path: spec.model_path.clone(),
-                vocab_path,
-                routes_path: base.routes_path.clone(),
-                config_path: spec.config_path.clone(),
-                arch: spec.arch.clone(),
-                precision: spec
-                    .precision
-                    .clone()
-                    .unwrap_or_else(|| base.precision.clone()),
-                pooling: spec.pooling.or(base.pooling),
-                max_seq_len: spec.max_seq_len.unwrap_or(base.max_seq_len),
-                force_cpu: spec.force_cpu.unwrap_or(base.force_cpu),
-                model_name: spec.id.clone(),
-                batch_max_size: base.batch_max_size,
-                batch_window_ms: base.batch_window_ms,
-                query_prefix: None,
-                document_prefix: None,
-                exact_cache_capacity: None,
-                semantic_cache_capacity: None,
-                semantic_cache_threshold: None,
-                route_index_path: None,
-                max_inflight: None,
-                request_timeout_ms: None,
-                api_key: None,
-                ivf_clusters: None,
-                ivf_nprobe: None,
-                models_config_path: None,
-                batch_max_tokens: base.batch_max_tokens,
-            };
-            let emb = Arc::new(build_embedder_from_config(&entry_cfg)?);
+            let emb = build_embedder_from_spec(Some(base), spec)?;
             self.register(spec.id.clone(), emb)?;
             loaded += 1;
         }
         Ok(loaded)
     }
+}
+
+pub fn build_embedder_from_spec(
+    base: Option<&ServerConfig>,
+    spec: &ModelEntrySpec,
+) -> Result<Arc<backend::BertEmbedder>, ServerError> {
+    let vocab_path = if let Some(p) = &spec.vocab_path {
+        p.clone()
+    } else if spec.model_path.with_file_name("tokenizer.json").is_file() {
+        spec.model_path.with_file_name("tokenizer.json")
+    } else if spec.model_path.with_file_name("vocab.txt").is_file() {
+        spec.model_path.with_file_name("vocab.txt")
+    } else if let Some(b) = base {
+        b.vocab_path.clone()
+    } else {
+        return Err(embedroute_core::CoreError::InvalidConfig(
+            "vocab_path is required when tokenizer.json/vocab.txt is absent".to_string(),
+        )
+        .into());
+    };
+    let entry_cfg = ServerConfig {
+        http_addr: base.map_or_else(|| "0.0.0.0:8080".to_string(), |b| b.http_addr.clone()),
+        grpc_addr: base.map_or_else(|| "0.0.0.0:50051".to_string(), |b| b.grpc_addr.clone()),
+        model_path: spec.model_path.clone(),
+        vocab_path,
+        routes_path: base.map_or_else(PathBuf::new, |b| b.routes_path.clone()),
+        config_path: spec.config_path.clone(),
+        arch: spec.arch.clone(),
+        precision: spec
+            .precision
+            .clone()
+            .unwrap_or_else(|| base.map_or_else(|| "f32".to_string(), |b| b.precision.clone())),
+        pooling: spec.pooling.or_else(|| base.and_then(|b| b.pooling)),
+        max_seq_len: spec
+            .max_seq_len
+            .unwrap_or_else(|| base.map_or(128, |b| b.max_seq_len)),
+        force_cpu: spec
+            .force_cpu
+            .unwrap_or_else(|| base.is_some_and(|b| b.force_cpu)),
+        model_name: spec.id.clone(),
+        batch_max_size: base.map_or(32, |b| b.batch_max_size),
+        batch_window_ms: base.map_or(2, |b| b.batch_window_ms),
+        query_prefix: None,
+        document_prefix: None,
+        exact_cache_capacity: None,
+        semantic_cache_capacity: None,
+        semantic_cache_threshold: None,
+        route_index_path: None,
+        max_inflight: None,
+        request_timeout_ms: None,
+        api_key: None,
+        ivf_clusters: None,
+        ivf_nprobe: None,
+        models_config_path: None,
+        batch_max_tokens: base.and_then(|b| b.batch_max_tokens),
+        max_loaded_models: None,
+    };
+    Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,11 +472,13 @@ pub fn parse_weight_precision(raw: &str) -> Result<WeightPrecision, ServerError>
         Ok(WeightPrecision::F16Packed)
     } else if raw.eq_ignore_ascii_case("i8") || raw.eq_ignore_ascii_case("i8_packed") {
         Ok(WeightPrecision::I8Packed)
+    } else if raw.eq_ignore_ascii_case("i4") || raw.eq_ignore_ascii_case("i4_packed") {
+        Ok(WeightPrecision::I4Packed)
     } else if raw.eq_ignore_ascii_case("f32") || raw.is_empty() {
         Ok(WeightPrecision::F32)
     } else {
         Err(embedroute_core::CoreError::InvalidConfig(format!(
-            "unsupported precision '{raw}', expected 'f32', 'f16', 'f16_hw', or 'i8'"
+            "unsupported precision '{raw}', expected 'f32', 'f16', 'f16_hw', 'i8', or 'i4'"
         ))
         .into())
     }

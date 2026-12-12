@@ -138,10 +138,42 @@ pub fn paged_attention_cpu(
     max_blocks_per_seq: usize,
     page_size: usize,
 ) -> Result<Tensor, CoreError> {
+    paged_attention_gqa_cpu(
+        q,
+        k_cache,
+        v_cache,
+        block_tables,
+        context_lens,
+        num_heads,
+        num_heads,
+        head_dim,
+        max_blocks_per_seq,
+        page_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paged_attention_gqa_cpu(
+    q: &Tensor,
+    k_cache: &[f32],
+    v_cache: &[f32],
+    block_tables: &[u32],
+    context_lens: &[u32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    max_blocks_per_seq: usize,
+    page_size: usize,
+) -> Result<Tensor, CoreError> {
     let (batch_size, hidden_size) = q.dims_2d()?;
-    if num_heads == 0 || head_dim == 0 || hidden_size != num_heads * head_dim {
+    if num_heads == 0
+        || num_kv_heads == 0
+        || !num_heads.is_multiple_of(num_kv_heads)
+        || head_dim == 0
+        || hidden_size != num_heads * head_dim
+    {
         return Err(CoreError::InvalidConfig(
-            "invalid num_heads/head_dim for paged_attention_cpu".to_string(),
+            "invalid num_heads/num_kv_heads/head_dim for paged_attention_gqa_cpu".to_string(),
         ));
     }
     if context_lens.len() != batch_size {
@@ -156,13 +188,14 @@ pub fn paged_attention_cpu(
             right: batch_size * max_blocks_per_seq,
         });
     }
-    let page_stride = num_heads * page_size * head_dim;
+    let page_stride = num_kv_heads * page_size * head_dim;
     if k_cache.len() != v_cache.len() || !k_cache.len().is_multiple_of(page_stride) {
         return Err(CoreError::InvalidConfig(
             "k_cache and v_cache sizes must align cleanly to page_stride".to_string(),
         ));
     }
     let num_pages = k_cache.len() / page_stride;
+    let kv_group = num_heads / num_kv_heads;
 
     let q_slice = q.as_slice();
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -175,6 +208,7 @@ pub fn paged_attention_cpu(
         }
         let table = &block_tables[b * max_blocks_per_seq..(b + 1) * max_blocks_per_seq];
         for h in 0..num_heads {
+            let kv_h = h / kv_group;
             let q_row =
                 &q_slice[b * hidden_size + h * head_dim..b * hidden_size + (h + 1) * head_dim];
             let mut scores = Vec::with_capacity(ctx_len);
@@ -189,7 +223,7 @@ pub fn paged_attention_cpu(
                         "physical page {phys_blk} out of bounds ({num_pages})"
                     )));
                 }
-                let kv_base = phys_blk * page_stride + (h * page_size + page_off) * head_dim;
+                let kv_base = phys_blk * page_stride + (kv_h * page_size + page_off) * head_dim;
                 let k_row = &k_cache[kv_base..kv_base + head_dim];
                 let dot: f32 = q_row.iter().zip(k_row.iter()).map(|(a, x)| a * x).sum();
                 let s = dot * scale;
@@ -218,6 +252,59 @@ pub fn paged_attention_cpu(
     }
 
     Tensor::new(out, TensorShape::new(vec![batch_size, hidden_size])?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reshape_and_cache_cpu(
+    k_src: &[f32],
+    v_src: &[f32],
+    slot_mapping: &[u32],
+    num_kv_heads: usize,
+    head_dim: usize,
+    page_size: usize,
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+) -> Result<(), CoreError> {
+    let num_tokens = slot_mapping.len();
+    let kv_hidden = num_kv_heads * head_dim;
+    if kv_hidden == 0 || page_size == 0 {
+        return Err(CoreError::InvalidConfig(
+            "num_kv_heads, head_dim, and page_size must be non-zero".to_string(),
+        ));
+    }
+    let expected_src = num_tokens * kv_hidden;
+    if k_src.len() != expected_src || v_src.len() != expected_src {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: expected_src,
+            actual: k_src.len().min(v_src.len()),
+        });
+    }
+    let page_stride = num_kv_heads * page_size * head_dim;
+    if k_cache.len() != v_cache.len() || !k_cache.len().is_multiple_of(page_stride) {
+        return Err(CoreError::InvalidConfig(
+            "k_cache and v_cache sizes must align cleanly to page_stride".to_string(),
+        ));
+    }
+    let total_slots = (k_cache.len() / page_stride) * page_size;
+    for (tok, &slot_u32) in slot_mapping.iter().enumerate() {
+        let slot = slot_u32 as usize;
+        if slot >= total_slots {
+            return Err(CoreError::InvalidConfig(format!(
+                "kv slot {slot} exceeds total cache slots {total_slots}"
+            )));
+        }
+        let phys_blk = slot / page_size;
+        let page_off = slot % page_size;
+        for kv_h in 0..num_kv_heads {
+            let src_base = tok * kv_hidden + kv_h * head_dim;
+            let dst_base = phys_blk * page_stride + (kv_h * page_size + page_off) * head_dim;
+            k_cache[dst_base..dst_base + head_dim]
+                .copy_from_slice(&k_src[src_base..src_base + head_dim]);
+            v_cache[dst_base..dst_base + head_dim]
+                .copy_from_slice(&v_src[src_base..src_base + head_dim]);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

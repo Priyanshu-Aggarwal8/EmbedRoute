@@ -17,11 +17,15 @@ const WG_64: u32 = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct RopeParams {
-    seq_len: u32,
-    hidden_size: u32,
-    head_dim: u32,
-    base_theta: f32,
+pub(crate) struct RopeParams {
+    pub seq_len: u32,
+    pub hidden_size: u32,
+    pub head_dim: u32,
+    pub base_theta: f32,
+    pub kv_hidden: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 struct ModernKernelCache {
@@ -76,19 +80,19 @@ impl ModernKernelCache {
     }
 }
 
-struct GpuModernLayerWeights {
-    attn_norm_w: wgpu::Buffer,
-    w_qkv: wgpu::Buffer,
-    b_qkv: wgpu::Buffer,
-    w_o: wgpu::Buffer,
-    b_o: wgpu::Buffer,
-    ffn_norm_w: wgpu::Buffer,
-    w_gate: wgpu::Buffer,
-    b_gate: wgpu::Buffer,
-    w_up: wgpu::Buffer,
-    b_up: wgpu::Buffer,
-    w_down: wgpu::Buffer,
-    b_down: wgpu::Buffer,
+pub(crate) struct GpuModernLayerWeights {
+    pub attn_norm_w: wgpu::Buffer,
+    pub w_qkv: wgpu::Buffer,
+    pub b_qkv: wgpu::Buffer,
+    pub w_o: wgpu::Buffer,
+    pub b_o: wgpu::Buffer,
+    pub ffn_norm_w: wgpu::Buffer,
+    pub w_gate: wgpu::Buffer,
+    pub b_gate: wgpu::Buffer,
+    pub w_up: wgpu::Buffer,
+    pub b_up: wgpu::Buffer,
+    pub w_down: wgpu::Buffer,
+    pub b_down: wgpu::Buffer,
 }
 
 struct ModernLayerBindGroups {
@@ -140,11 +144,16 @@ impl ModernScratchCache {
         capacity_batch: usize,
     ) -> Self {
         let hidden = model.config.hidden_size;
+        let kv_heads = model.config.effective_kv_heads();
+        let head_dim = hidden / model.config.num_attention_heads;
+        let kv_hidden = kv_heads * head_dim;
         let inter = model.config.intermediate_size;
         let u32_bytes = (capacity_tokens.max(1) * std::mem::size_of::<u32>()) as u64;
         let cu_bytes = ((capacity_batch + 1) * std::mem::size_of::<u32>()) as u64;
         let hidden_bytes = (capacity_tokens.max(1) * hidden * std::mem::size_of::<f32>()) as u64;
-        let qkv_bytes = (capacity_tokens.max(1) * hidden * 3 * std::mem::size_of::<f32>()) as u64;
+        let kv_bytes = (capacity_tokens.max(1) * kv_hidden * std::mem::size_of::<f32>()) as u64;
+        let qkv_bytes =
+            (capacity_tokens.max(1) * (hidden + 2 * kv_hidden) * std::mem::size_of::<f32>()) as u64;
         let inter_bytes = (capacity_tokens.max(1) * inter * std::mem::size_of::<f32>()) as u64;
         let pooled_bytes = (capacity_batch * hidden * std::mem::size_of::<f32>()) as u64;
 
@@ -157,8 +166,8 @@ impl ModernScratchCache {
         let norm_buf = buffer::storage_rw_buffer(ctx, "mb-norm", hidden_bytes);
         let qkv_buf = buffer::storage_rw_buffer(ctx, "mb-qkv", qkv_bytes);
         let q_rot = buffer::storage_rw_buffer(ctx, "mb-q-rot", hidden_bytes);
-        let k_rot = buffer::storage_rw_buffer(ctx, "mb-k-rot", hidden_bytes);
-        let v_buf = buffer::storage_rw_buffer(ctx, "mb-v", hidden_bytes);
+        let k_rot = buffer::storage_rw_buffer(ctx, "mb-k-rot", kv_bytes);
+        let v_buf = buffer::storage_rw_buffer(ctx, "mb-v", kv_bytes);
         let attn_buf = buffer::storage_rw_buffer(ctx, "mb-attn", hidden_bytes);
         let proj_buf = buffer::storage_rw_buffer(ctx, "mb-proj", hidden_bytes);
         let gate_buf = buffer::storage_rw_buffer(ctx, "mb-gate", inter_bytes);
@@ -202,6 +211,10 @@ impl ModernScratchCache {
                 hidden_size: 0,
                 head_dim: 0,
                 base_theta: model.config.rope_theta,
+                kv_hidden: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
         );
         let attn_params = buffer::uniform_buffer(
@@ -213,8 +226,8 @@ impl ModernScratchCache {
                 num_heads: 0,
                 head_dim: 0,
                 is_causal: 0,
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: 0,
+                kv_hidden: 0,
                 _pad2: 0,
             },
         );
@@ -227,7 +240,7 @@ impl ModernScratchCache {
                 seq_len: 0,
                 hidden_size: 0,
                 pooling_mode: 0,
-                _pad: 0,
+                skip_l2_norm: 0,
             },
         );
 
@@ -505,13 +518,25 @@ impl GpuModernBertModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        run_chunked_batch(batch, |chunk| self.forward_batch_chunk(ctx, chunk))
+        self.forward_batch_with_norm(ctx, batch, true)
+    }
+
+    pub fn forward_batch_with_norm(
+        &self,
+        ctx: &GpuContext,
+        batch: &[(&[u32], &[u32])],
+        normalize: bool,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        run_chunked_batch(batch, |chunk| {
+            self.forward_batch_chunk(ctx, chunk, normalize)
+        })
     }
 
     fn forward_batch_chunk(
         &self,
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
+        normalize: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let varlen = pack_varlen_batch(batch, self.config.max_seq_len, self.config.vocab_size)?;
         let total_tokens_usize = varlen.total_tokens;
@@ -521,12 +546,15 @@ impl GpuModernBertModel {
             .map_err(|_| GpuError::LengthOverflow(varlen.batch_size))?;
         let hidden = u32::try_from(self.config.hidden_size)
             .map_err(|_| GpuError::LengthOverflow(self.config.hidden_size))?;
-        let qkv_hidden = hidden * 3;
         let inter = u32::try_from(self.config.intermediate_size)
             .map_err(|_| GpuError::LengthOverflow(self.config.intermediate_size))?;
         let heads = u32::try_from(self.config.num_attention_heads)
             .map_err(|_| GpuError::LengthOverflow(self.config.num_attention_heads))?;
+        let kv_heads = u32::try_from(self.config.effective_kv_heads())
+            .map_err(|_| GpuError::LengthOverflow(self.config.effective_kv_heads()))?;
         let head_dim = hidden / heads;
+        let kv_hidden = kv_heads * head_dim;
+        let qkv_hidden = hidden + 2 * kv_hidden;
         let pooled_bytes =
             (varlen.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
 
@@ -581,11 +609,7 @@ impl GpuModernBertModel {
                 _pad: 0,
             }),
         );
-        let cols_per_word = if self.precision == WeightPrecision::I8Packed {
-            4
-        } else {
-            2
-        };
+        let cols_per_word = self.precision.cols_per_word();
         ctx.queue.write_buffer(
             &cache.mm_qkv_params,
             0,
@@ -634,6 +658,10 @@ impl GpuModernBertModel {
                 hidden_size: hidden,
                 head_dim,
                 base_theta: self.config.rope_theta,
+                kv_hidden,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             }),
         );
         ctx.queue.write_buffer(
@@ -645,8 +673,8 @@ impl GpuModernBertModel {
                 num_heads: heads,
                 head_dim,
                 is_causal: u32::from(self.config.is_causal),
-                _pad0: 0,
-                _pad1: 0,
+                num_kv_heads: kv_heads,
+                kv_hidden,
                 _pad2: 0,
             }),
         );
@@ -681,7 +709,7 @@ impl GpuModernBertModel {
                     PoolingStrategy::Mean => 1,
                     PoolingStrategy::LastToken => 2,
                 },
-                _pad: 0,
+                skip_l2_norm: u32::from(!normalize),
             }),
         );
 
