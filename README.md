@@ -51,20 +51,13 @@ EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transform
 ## Architecture
 
 ```text
-HTTP /v1/* (Axum) or gRPC (Tonic)
-  ├──► Request ID + Bearer Auth + Semaphore/Timeout Guard (429 / 504)
-  ├──► /v1/route ──► L1 Exact Cache (~200 ns)
-  │                    │ miss
-  │                    ▼
-  │               TokenBatcher ──► Pure-Rust Tokenizer (WordPiece | BPE | Unigram)
-  │                                  │
-  │                                  ▼
-  │                            wgpu Encoder (F32 | F16Packed | SHADER_F16 | I8Packed)
-  │                                  │
-  │                                  ▼
-  │                            L1.5 Semantic Cache ──► L2 Cosine Matrix (CPU / GPU)
-  │                                                       ▲
-  └──► /v1/embeddings ──► TokenBatcher ──► wgpu Encoder ──┴──► Matryoshka + Float/Base64
+HTTP /v1/* (Axum) or gRPC (Tonic / EmbedStream)
+  ├──► Request ID + Bearer Auth + Semaphore/Timeout Guard (429 / 504) + Async OTLP Spans
+  ├──► /v1/models/{load,id} ──► LRU ModelRegistry (Pin Adapter via EMBEDROUTE_ADAPTER)
+  ├──► /v1/route ──► L1 Exact (~200 ns) ──► L1.5 Semantic ──► L2 Flat / IVF (EMRTIDX2)
+  ├──► /v1/embeddings ──► TokenBatcher ──► Varlen wgpu Engine (F32|F16|I8|I4) ──► Matryoshka/Base64
+  ├──► /v1/rerank ──► Raw-Logit Pooler (skip_l2_norm) ──► RerankHead Classifier
+  └──► /v1/chat/completions ──► GpuCausalDecoder (GQA + reshape_and_cache + PagedAttention SSE)
 ```
 
 ### Workspace Crates
@@ -81,20 +74,26 @@ HTTP /v1/* (Axum) or gRPC (Tonic)
 
 ## 5-Minute Quickstart
 
-### 1. Build & Fetch a Model
+### 1. Prebuilt Binary or Source Build
 
-Requires Rust `1.88+` and a Vulkan, Metal, DX12, or software Mesa Lavapipe adapter.
+Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v3.0.0), or build from source with Rust `1.88+`:
 
 ```bash
-# Download BGE-small (or pass: minilm, nomic, or any HuggingFace repo id)
+# Download a HuggingFace model (presets: bge-small, minilm, nomic, bge-reranker, modernbert)
 python examples/fetch_model.py bge-small
 
-# Start the dual HTTP (8080) + gRPC (50051) server with 4x compressed Int8 weights
+# Start dual HTTP (8080) + gRPC (50051) server with 8x compressed group-wise INT4 (or i8 / f16 / f32)
 export EMBEDROUTE_MODEL=models/bge-small-en-v1.5/model.safetensors
 export EMBEDROUTE_VOCAB=models/bge-small-en-v1.5/vocab.txt
 export EMBEDROUTE_ROUTES=examples/routes.json
-export EMBEDROUTE_PRECISION=i8
+export EMBEDROUTE_PRECISION=i4
 cargo run -p embedroute-server --release -- serve
+```
+
+Benchmark HTTP batch throughput across batch sizes `1`, `8`, and `32` against any running server:
+
+```bash
+python examples/bench_compare.py --url http://127.0.0.1:8080 --iters 30
 ```
 
 ### 2. Docker
@@ -149,6 +148,20 @@ curl -s http://localhost:8080/v1/route \
     { "route": "auth_security", "score": 0.5255 }
   ]
 }
+```
+
+Stream completions from causal `GQA` checkpoints (`qwen2`/`llama`/`mistral`) with `PagedAttention` KV reuse, or score document relevance with `/v1/rerank`:
+
+```bash
+# Unnormalized Cross-Encoder / bi-encoder reranking
+curl -s http://localhost:8080/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{"query":"What is PagedAttention?","documents":["Cake recipe","Non-contiguous KV cache paging"],"top_n":1}'
+
+# Streaming OpenAI chat completions (SSE) backed by reshape_and_cache + attention_paged
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Explain Vulkan compute shaders."}],"max_tokens":64,"stream":true}'
 ```
 
 ---
@@ -218,6 +231,7 @@ Measured via `cargo bench -p embedroute-benches --bench kernels` on an entry-lev
 | `768`-dim `6L` (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
 | `768`-dim `6L` (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
 | **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `556.57 ms` | **`17.53 ms`** | **`31.8x`** |
+| **`384`-dim `6L` real `bge-small-en-v1.5` (`i4_packed` `8x` compressed)** | `cos = 0.9826` vs CPU | **`17.95 ms` (`p50`) / `65.6 vec/s`** | `100%` route accuracy |
 | Shared-KV FlashAttention (`seq512`, `768`-dim) | `159.12 ms` | `36.86 ms` | `4.32x` |
 | Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |

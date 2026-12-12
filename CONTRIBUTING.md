@@ -11,15 +11,16 @@ Thank you for helping build EmbedRoute.
 
 ## Verification gates
 
-Run all three gates before opening a pull request:
+Run all four verification gates before opening a pull request:
 
 ```bash
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-naga crates/gpu-kernels/src/shaders/*.wgsl
+cargo test -p embedroute-gpu --test naga_validation
 cargo test --workspace
 ```
 
-When targeting specific shader backends locally, validate translation to SPIR-V, MSL, and HLSL:
+When targeting specific shader backends locally with `naga-cli`, validate translation of all `25` shaders to SPIR-V, MSL, and HLSL:
 
 ```bash
 for shader in crates/gpu-kernels/src/shaders/*.wgsl; do
