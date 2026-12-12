@@ -50,6 +50,7 @@ jobs:
       - name: Run workspace tests on Vulkan
         env:
           WGPU_BACKEND: vulkan
+          RUST_TEST_THREADS: 1
         run: cargo test --workspace
 
   test-macos-metal:
