@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use embedroute_core::{
-    BertConfig, BertWeights, CoreError, PoolingStrategy, Tensor, pack_f16_matrix_row_major,
-    pack_i8_matrix_row_major,
+    BertConfig, BertWeights, CoreError, PoolingStrategy, Tensor, TensorShape,
+    pack_f16_matrix_row_major, pack_i8_matrix_row_major,
 };
 
 use crate::{
@@ -206,12 +206,58 @@ pub(crate) fn select_matmul_shader(
     }
 }
 
+pub(crate) fn select_attention_shader(
+    ctx: &GpuContext,
+    precision: WeightPrecision,
+) -> wgpu::ShaderModuleDescriptor<'static> {
+    match precision {
+        WeightPrecision::F16Auto if ctx.supports_shader_f16 => {
+            wgpu::include_wgsl!("shaders/attention_hw_f16.wgsl")
+        }
+        _ => wgpu::include_wgsl!("shaders/attention.wgsl"),
+    }
+}
+
+pub(crate) fn concat_qkv_weights(
+    w_q: &Tensor,
+    w_k: &Tensor,
+    w_v: &Tensor,
+    b_q: &Tensor,
+    b_k: &Tensor,
+    b_v: &Tensor,
+) -> Result<(Tensor, Tensor), CoreError> {
+    let (k, h) = w_q.dims_2d()?;
+    if w_k.dims_2d()? != (k, h) || w_v.dims_2d()? != (k, h) {
+        return Err(CoreError::InvalidConfig(
+            "Q, K, V weight matrices must share shape".to_string(),
+        ));
+    }
+    let q_s = w_q.as_slice();
+    let k_s = w_k.as_slice();
+    let v_s = w_v.as_slice();
+    let mut w_data = Vec::with_capacity(k * h * 3);
+    for r in 0..k {
+        let row = r * h..(r + 1) * h;
+        w_data.extend_from_slice(&q_s[row.clone()]);
+        w_data.extend_from_slice(&k_s[row.clone()]);
+        w_data.extend_from_slice(&v_s[row]);
+    }
+    let mut b_data = Vec::with_capacity(h * 3);
+    b_data.extend_from_slice(b_q.as_slice());
+    b_data.extend_from_slice(b_k.as_slice());
+    b_data.extend_from_slice(b_v.as_slice());
+    Ok((
+        Tensor::new(w_data, TensorShape::new(vec![k, h * 3])?)?,
+        Tensor::new(b_data, TensorShape::new(vec![h * 3])?)?,
+    ))
+}
+
 struct KernelCache {
     embed_lookup: CompiledKernel,
     layer_norm: CompiledKernel,
+    res_layer_norm: CompiledKernel,
     matmul_bias: CompiledKernel,
     attention: CompiledKernel,
-    vec_add: CompiledKernel,
     gelu: CompiledKernel,
     pool_l2: CompiledKernel,
 }
@@ -219,6 +265,7 @@ struct KernelCache {
 impl KernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
+        let attn_shader = select_attention_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
@@ -230,17 +277,13 @@ impl KernelCache {
                 "layer-norm",
                 wgpu::include_wgsl!("shaders/layer_norm.wgsl"),
             ),
+            res_layer_norm: CompiledKernel::new(
+                ctx,
+                "res-layer-norm",
+                wgpu::include_wgsl!("shaders/residual_layer_norm.wgsl"),
+            ),
             matmul_bias: CompiledKernel::new(ctx, "matmul-bias", matmul_shader),
-            attention: CompiledKernel::new(
-                ctx,
-                "attention",
-                wgpu::include_wgsl!("shaders/attention.wgsl"),
-            ),
-            vec_add: CompiledKernel::new(
-                ctx,
-                "vec-add",
-                wgpu::include_wgsl!("shaders/vec_add.wgsl"),
-            ),
+            attention: CompiledKernel::new(ctx, "attention", attn_shader),
             gelu: CompiledKernel::new(ctx, "gelu", wgpu::include_wgsl!("shaders/gelu.wgsl")),
             pool_l2: CompiledKernel::new(
                 ctx,
@@ -276,13 +319,11 @@ struct LayerBindGroups {
     v: wgpu::BindGroup,
     attn: wgpu::BindGroup,
     attn_o: wgpu::BindGroup,
-    attn_res: wgpu::BindGroup,
-    attn_ln: wgpu::BindGroup,
+    attn_res_ln: wgpu::BindGroup,
     ffn_w1: wgpu::BindGroup,
     ffn_gelu: wgpu::BindGroup,
     ffn_w2: wgpu::BindGroup,
-    ffn_res: wgpu::BindGroup,
-    ffn_ln: wgpu::BindGroup,
+    ffn_res_ln: wgpu::BindGroup,
 }
 
 struct ScratchCache {
@@ -298,7 +339,6 @@ struct ScratchCache {
     mm_hi_params: wgpu::Buffer,
     mm_ih_params: wgpu::Buffer,
     attn_params: wgpu::Buffer,
-    vec_h_params: wgpu::Buffer,
     gelu_params: wgpu::Buffer,
     pool_params: wgpu::Buffer,
     embed_bg: wgpu::BindGroup,
@@ -371,7 +411,6 @@ impl ScratchCache {
                 head_dim: 0,
             },
         );
-        let vec_h_params = buffer::uniform_buffer(ctx, "vec-h-params", &zero_pair);
         let gelu_params = buffer::uniform_buffer(ctx, "gelu-params", &zero_pair);
         let pool_params = buffer::uniform_buffer(
             ctx,
@@ -437,26 +476,22 @@ impl ScratchCache {
                     "attn-o",
                     &[&mm_hh_params, &attn_buf, &layer.w_o, &layer.b_o, &proj_buf],
                 ),
-                attn_res: model.kernels.vec_add.bind(
+                attn_res_ln: model.kernels.res_layer_norm.bind(
                     ctx,
-                    "attn-res",
-                    &[&vec_h_params, &hidden_a, &proj_buf, &hidden_b],
-                ),
-                attn_ln: model.kernels.layer_norm.bind(
-                    ctx,
-                    "attn-ln",
+                    "attn-res-ln",
                     &[
                         &ln_params,
-                        &hidden_b,
+                        &hidden_a,
+                        &proj_buf,
                         &layer.attn_ln_gamma,
                         &layer.attn_ln_beta,
-                        &hidden_a,
+                        &hidden_b,
                     ],
                 ),
                 ffn_w1: model.kernels.matmul_bias.bind(
                     ctx,
                     "ffn-w1",
-                    &[&mm_hi_params, &hidden_a, &layer.w_1, &layer.b_1, &ffn_a],
+                    &[&mm_hi_params, &hidden_b, &layer.w_1, &layer.b_1, &ffn_a],
                 ),
                 ffn_gelu: model
                     .kernels
@@ -467,17 +502,13 @@ impl ScratchCache {
                     "ffn-w2",
                     &[&mm_ih_params, &ffn_b, &layer.w_2, &layer.b_2, &proj_buf],
                 ),
-                ffn_res: model.kernels.vec_add.bind(
+                ffn_res_ln: model.kernels.res_layer_norm.bind(
                     ctx,
-                    "ffn-res",
-                    &[&vec_h_params, &hidden_a, &proj_buf, &hidden_b],
-                ),
-                ffn_ln: model.kernels.layer_norm.bind(
-                    ctx,
-                    "ffn-ln",
+                    "ffn-res-ln",
                     &[
                         &ln_params,
                         &hidden_b,
+                        &proj_buf,
                         &layer.ffn_ln_gamma,
                         &layer.ffn_ln_beta,
                         &hidden_a,
@@ -505,7 +536,6 @@ impl ScratchCache {
             mm_hi_params,
             mm_ih_params,
             attn_params,
-            vec_h_params,
             gelu_params,
             pool_params,
             embed_bg,
@@ -815,16 +845,6 @@ impl GpuBertModel {
             }),
         );
         ctx.queue.write_buffer(
-            &cache.vec_h_params,
-            0,
-            bytemuck::bytes_of(&U32PairParams {
-                a: total_tokens * hidden,
-                b: 0,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-        );
-        ctx.queue.write_buffer(
             &cache.gelu_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
@@ -849,7 +869,6 @@ impl GpuBertModel {
         );
 
         let wg_emb = [(seq_len * hidden).div_ceil(WG_64), batch_len, 1];
-        let wg_h = [(total_tokens * hidden).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_mm_hh = [
             hidden.div_ceil(TILE_SIZE),
@@ -905,13 +924,10 @@ impl GpuBertModel {
             self.kernels
                 .matmul_bias
                 .encode_bound(&mut encoder, "attn-o", &bgs.attn_o, wg_mm_hh);
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "attn-res", &bgs.attn_res, wg_h);
-            self.kernels.layer_norm.encode_bound(
+            self.kernels.res_layer_norm.encode_bound(
                 &mut encoder,
-                "attn-ln",
-                &bgs.attn_ln,
+                "attn-res-ln",
+                &bgs.attn_res_ln,
                 [total_tokens, 1, 1],
             );
             self.kernels
@@ -923,13 +939,10 @@ impl GpuBertModel {
             self.kernels
                 .matmul_bias
                 .encode_bound(&mut encoder, "ffn-w2", &bgs.ffn_w2, wg_mm_ih);
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "ffn-res", &bgs.ffn_res, wg_h);
-            self.kernels.layer_norm.encode_bound(
+            self.kernels.res_layer_norm.encode_bound(
                 &mut encoder,
-                "ffn-ln",
-                &bgs.ffn_ln,
+                "ffn-res-ln",
+                &bgs.ffn_res_ln,
                 [total_tokens, 1, 1],
             );
         }

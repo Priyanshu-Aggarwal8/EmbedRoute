@@ -2,6 +2,10 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [1.1.0] - 2026-12-12
+- **Native Binary Protobuf gRPC Codec:** Added `prost` Protobuf wire messages matching `proto/embedroute.proto` and a streaming `HybridCodec` in `embedroute-server` supporting both binary `application/grpc+proto` clients and JSON `application/grpc` clients simultaneously across `Embed`, `Route`, `RouteBatch`, and `/grpc.health.v1.Health/Check`.
+- **WGSL Kernel Fusion & FP16 Workgroup Attention:** Added `residual_layer_norm.wgsl` (fusing residual add + LayerNorm across BERT & Nomic transformer blocks), `split_qkv.wgsl` and `split_qkv_rope.wgsl` (fusing Nomic `Wqkv` split + RoPE), and `attention_hw_f16.wgsl` (`enable f16;` KV workgroup staging for `F16Auto`), expanding the shader suite to `21` `naga`-validated WGSL kernels.
+
 ## [1.0.0] - 2026-12-12
 - **OpenAI `/v1/embeddings` Encoding Parity:** Added `encoding_format: "float" | "base64"` with pure-Rust IEEE-754 little-endian Base64 serialization alongside Matryoshka `dimensions`.
 - **Production HTTP & gRPC Hardening:** Added `GET /readyz`, `/grpc.health.v1.Health/Check`, `x-request-id` assignment/echo middleware, optional `EMBEDROUTE_API_KEY` bearer authentication on `/v1/*` and gRPC `EmbedRouteService/*`, bounded concurrency (`EMBEDROUTE_MAX_INFLIGHT` -> `429` / `RESOURCE_EXHAUSTED`), and configurable inference timeouts (`EMBEDROUTE_REQUEST_TIMEOUT_MS` -> `504` / `DEADLINE_EXCEEDED`).

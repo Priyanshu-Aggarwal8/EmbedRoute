@@ -14,13 +14,14 @@ use embedroute_server::backend::BertEmbedder;
 use embedroute_server::grpc::{
     EmbedRouteGrpcService, GrpcEmbedRequest, GrpcEmbedResponse, GrpcHealthRequest,
     GrpcHealthResponse, GrpcHealthService, GrpcRouteBatchRequest, GrpcRouteBatchResponse,
-    GrpcRouteRequest, JsonCodec,
+    GrpcRouteRequest, JsonCodec, pb,
 };
 use embedroute_server::http::{AppState, EmbeddingsResponse, build_http_router};
 use embedroute_server::{ServerRuntime, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tonic::transport::{Endpoint, Server as TonicServer, server::TcpIncoming};
+use tonic_prost::ProstCodec;
 use tower::ServiceExt;
 
 fn serialize_tensors(raw: Vec<(String, Vec<usize>, Vec<f32>)>) -> Vec<u8> {
@@ -908,6 +909,80 @@ async fn readyz_base64_request_id_bearer_auth_backpressure_and_grpc_health_work(
         .unwrap()
         .into_inner();
     assert_eq!(authed_resp.route, "billing");
+
+    client.ready().await.unwrap();
+    let pb_health: pb::HealthCheckResponse = client
+        .unary(
+            tonic::Request::new(pb::HealthCheckRequest::default()),
+            PathAndQuery::from_static("/grpc.health.v1.Health/Check"),
+            ProstCodec::<pb::HealthCheckRequest, pb::HealthCheckResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pb_health.status, 1);
+
+    client.ready().await.unwrap();
+    let mut pb_embed_req = tonic::Request::new(pb::EmbedRequest {
+        input: vec!["billing invoice".to_string()],
+        model: String::new(),
+        dimensions: Some(8),
+    });
+    pb_embed_req
+        .metadata_mut()
+        .insert("authorization", "Bearer test-secret".parse().unwrap());
+    let pb_embed: pb::EmbedResponse = client
+        .unary(
+            pb_embed_req,
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Embed"),
+            ProstCodec::<pb::EmbedRequest, pb::EmbedResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pb_embed.embeddings.len(), 1);
+    assert_eq!(pb_embed.embeddings[0].values.len(), 8);
+
+    client.ready().await.unwrap();
+    let mut pb_route_req = tonic::Request::new(pb::RouteRequest {
+        input: "billing invoice".to_string(),
+        top_k: 2,
+    });
+    pb_route_req
+        .metadata_mut()
+        .insert("authorization", "Bearer test-secret".parse().unwrap());
+    let pb_route: pb::RouteResponse = client
+        .unary(
+            pb_route_req,
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Route"),
+            ProstCodec::<pb::RouteRequest, pb::RouteResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pb_route.route, "billing");
+    assert_eq!(pb_route.top_k.len(), 2);
+
+    client.ready().await.unwrap();
+    let mut pb_batch_req = tonic::Request::new(pb::RouteBatchRequest {
+        input: vec!["billing invoice".to_string(), "gpu shader".to_string()],
+        top_k: 2,
+    });
+    pb_batch_req
+        .metadata_mut()
+        .insert("authorization", "Bearer test-secret".parse().unwrap());
+    let pb_batch: pb::RouteBatchResponse = client
+        .unary(
+            pb_batch_req,
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/RouteBatch"),
+            ProstCodec::<pb::RouteBatchRequest, pb::RouteBatchResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pb_batch.decisions.len(), 2);
+    assert_eq!(pb_batch.decisions[0].route, "billing");
+    assert_eq!(pb_batch.decisions[1].route, "compute");
 
     server_handle.abort();
 }

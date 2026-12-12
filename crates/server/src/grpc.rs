@@ -3,10 +3,12 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, BufMut};
-use embedroute_router::{RouteDecision, TextEmbedder};
+use embedroute_router::{RouteCandidate, RouteDecision, TextEmbedder};
+use prost::Message;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tonic::body::Body;
@@ -17,6 +19,90 @@ use tower::Service;
 
 use crate::backend::BertEmbedder;
 use crate::{HotRouter, ServerRuntime, verify_bearer};
+
+pub mod pb {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct EmbedRequest {
+        #[prost(string, repeated, tag = "1")]
+        pub input: Vec<String>,
+        #[prost(string, tag = "2")]
+        pub model: String,
+        #[prost(uint32, optional, tag = "3")]
+        pub dimensions: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct EmbeddingVector {
+        #[prost(float, repeated, tag = "1")]
+        pub values: Vec<f32>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct EmbedResponse {
+        #[prost(string, tag = "1")]
+        pub model: String,
+        #[prost(message, repeated, tag = "2")]
+        pub embeddings: Vec<EmbeddingVector>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RouteRequest {
+        #[prost(string, tag = "1")]
+        pub input: String,
+        #[prost(uint32, tag = "2")]
+        pub top_k: u32,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RouteCandidate {
+        #[prost(string, tag = "1")]
+        pub route: String,
+        #[prost(float, tag = "2")]
+        pub score: f32,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RouteResponse {
+        #[prost(bool, tag = "1")]
+        pub matched: bool,
+        #[prost(string, tag = "2")]
+        pub route: String,
+        #[prost(float, tag = "3")]
+        pub score: f32,
+        #[prost(bool, tag = "4")]
+        pub cache_hit: bool,
+        #[prost(double, tag = "5")]
+        pub latency_ms: f64,
+        #[prost(message, repeated, tag = "6")]
+        pub top_k: Vec<RouteCandidate>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RouteBatchRequest {
+        #[prost(string, repeated, tag = "1")]
+        pub input: Vec<String>,
+        #[prost(uint32, tag = "2")]
+        pub top_k: u32,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RouteBatchResponse {
+        #[prost(message, repeated, tag = "1")]
+        pub decisions: Vec<RouteResponse>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct HealthCheckRequest {
+        #[prost(string, tag = "1")]
+        pub service: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct HealthCheckResponse {
+        #[prost(int32, tag = "1")]
+        pub status: i32,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct GrpcEmbedRequest {
@@ -60,6 +146,65 @@ pub struct GrpcHealthRequest {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct GrpcHealthResponse {
     pub status: String,
+}
+
+impl From<pb::EmbedRequest> for GrpcEmbedRequest {
+    fn from(v: pb::EmbedRequest) -> Self {
+        Self {
+            input: v.input,
+            model: (!v.model.is_empty()).then_some(v.model),
+            dimensions: v.dimensions.map(|d| d as usize),
+        }
+    }
+}
+
+impl From<GrpcEmbedResponse> for pb::EmbedResponse {
+    fn from(v: GrpcEmbedResponse) -> Self {
+        Self {
+            model: v.model,
+            embeddings: v
+                .embeddings
+                .into_iter()
+                .map(|values| pb::EmbeddingVector { values })
+                .collect(),
+        }
+    }
+}
+
+impl From<pb::RouteRequest> for GrpcRouteRequest {
+    fn from(v: pb::RouteRequest) -> Self {
+        Self {
+            input: v.input,
+            top_k: (v.top_k > 0).then_some(v.top_k as usize),
+        }
+    }
+}
+
+fn decision_to_pb(d: RouteDecision) -> pb::RouteResponse {
+    pb::RouteResponse {
+        matched: d.matched,
+        route: d.route,
+        score: d.score,
+        cache_hit: d.cache_hit,
+        latency_ms: d.latency_ms,
+        top_k: d
+            .top_k
+            .into_iter()
+            .map(|c: RouteCandidate| pb::RouteCandidate {
+                route: c.route,
+                score: c.score,
+            })
+            .collect(),
+    }
+}
+
+impl From<pb::RouteBatchRequest> for GrpcRouteBatchRequest {
+    fn from(v: pb::RouteBatchRequest) -> Self {
+        Self {
+            input: v.input,
+            top_k: (v.top_k > 0).then_some(v.top_k as usize),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -126,6 +271,133 @@ where
     }
 }
 
+struct WireMsg<T> {
+    value: T,
+}
+
+struct HybridCodec<PEnc, PDec, JEnc, JDec, EncItem, DecItem> {
+    is_json: Arc<AtomicBool>,
+    to_pb: fn(EncItem) -> PEnc,
+    from_pb: fn(PDec) -> DecItem,
+    from_json: fn(JDec) -> DecItem,
+    _pd: PhantomData<fn() -> (JEnc, EncItem)>,
+}
+
+impl<PEnc, PDec, JEnc, JDec, EncItem, DecItem>
+    HybridCodec<PEnc, PDec, JEnc, JDec, EncItem, DecItem>
+{
+    fn new(
+        to_pb: fn(EncItem) -> PEnc,
+        from_pb: fn(PDec) -> DecItem,
+        from_json: fn(JDec) -> DecItem,
+    ) -> Self {
+        Self {
+            is_json: Arc::new(AtomicBool::new(false)),
+            to_pb,
+            from_pb,
+            from_json,
+            _pd: PhantomData,
+        }
+    }
+}
+
+struct HybridEncoder<PEnc, JEnc, EncItem> {
+    is_json: Arc<AtomicBool>,
+    to_pb: fn(EncItem) -> PEnc,
+    _pd: PhantomData<fn() -> JEnc>,
+}
+
+struct HybridDecoder<PDec, JDec, DecItem> {
+    is_json: Arc<AtomicBool>,
+    from_pb: fn(PDec) -> DecItem,
+    from_json: fn(JDec) -> DecItem,
+}
+
+impl<PEnc, JEnc, EncItem> Encoder for HybridEncoder<PEnc, JEnc, EncItem>
+where
+    PEnc: Message,
+    EncItem: Serialize,
+{
+    type Item = WireMsg<EncItem>;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        if self.is_json.load(Ordering::Relaxed) {
+            serde_json::to_writer(dst.writer(), &item.value)
+                .map_err(|e| Status::internal(format!("json encode failed: {e}")))
+        } else {
+            let pb_msg = (self.to_pb)(item.value);
+            pb_msg
+                .encode(dst)
+                .map_err(|e| Status::internal(format!("protobuf encode failed: {e}")))
+        }
+    }
+}
+
+impl<PDec, JDec, DecItem> Decoder for HybridDecoder<PDec, JDec, DecItem>
+where
+    PDec: Message + Default,
+    JDec: DeserializeOwned,
+{
+    type Item = WireMsg<DecItem>;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let first_non_ws = src
+            .chunk()
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace());
+        if first_non_ws == Some(b'{') {
+            self.is_json.store(true, Ordering::Relaxed);
+            let parsed: JDec = serde_json::from_reader(src.reader())
+                .map_err(|e| Status::internal(format!("json decode failed: {e}")))?;
+            Ok(Some(WireMsg {
+                value: (self.from_json)(parsed),
+            }))
+        } else {
+            self.is_json.store(false, Ordering::Relaxed);
+            let parsed = PDec::decode(src)
+                .map_err(|e| Status::internal(format!("protobuf decode failed: {e}")))?;
+            Ok(Some(WireMsg {
+                value: (self.from_pb)(parsed),
+            }))
+        }
+    }
+}
+
+impl<PEnc, PDec, JEnc, JDec, EncItem, DecItem> Codec
+    for HybridCodec<PEnc, PDec, JEnc, JDec, EncItem, DecItem>
+where
+    PEnc: Message + Send + 'static,
+    PDec: Message + Default + Send + 'static,
+    JEnc: Send + 'static,
+    JDec: DeserializeOwned + Send + 'static,
+    EncItem: Serialize + Send + 'static,
+    DecItem: Send + 'static,
+{
+    type Encode = WireMsg<EncItem>;
+    type Decode = WireMsg<DecItem>;
+    type Encoder = HybridEncoder<PEnc, JEnc, EncItem>;
+    type Decoder = HybridDecoder<PDec, JDec, DecItem>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        HybridEncoder {
+            is_json: self.is_json.clone(),
+            to_pb: self.to_pb,
+            _pd: PhantomData,
+        }
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        HybridDecoder {
+            is_json: self.is_json.clone(),
+            from_pb: self.from_pb,
+            from_json: self.from_json,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GrpcHealthService {
     router: HotRouter,
@@ -157,10 +429,21 @@ impl Service<http::Request<Body>> for GrpcHealthService {
         match req.uri().path() {
             "/grpc.health.v1.Health/Check" => {
                 let svc = HealthRpc { router };
-                let mut grpc = tonic::server::Grpc::new(JsonCodec::<
+                let codec = HybridCodec::<
+                    pb::HealthCheckResponse,
+                    pb::HealthCheckRequest,
                     GrpcHealthResponse,
                     GrpcHealthRequest,
-                >::default());
+                    GrpcHealthResponse,
+                    GrpcHealthRequest,
+                >::new(
+                    |r| pb::HealthCheckResponse {
+                        status: if r.status == "SERVING" { 1 } else { 2 },
+                    },
+                    |p| GrpcHealthRequest { service: p.service },
+                    |j| j,
+                );
+                let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             _ => Box::pin(async move {
@@ -252,10 +535,15 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                     return Box::pin(async move { Ok(status.into_http()) });
                 }
                 let svc = EmbedRpc { embedder, runtime };
-                let mut grpc = tonic::server::Grpc::new(JsonCodec::<
+                let codec = HybridCodec::<
+                    pb::EmbedResponse,
+                    pb::EmbedRequest,
                     GrpcEmbedResponse,
                     GrpcEmbedRequest,
-                >::default());
+                    GrpcEmbedResponse,
+                    GrpcEmbedRequest,
+                >::new(Into::into, Into::into, |j| j);
+                let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             "/embedroute.v1.EmbedRouteService/Route" => {
@@ -263,9 +551,15 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                     return Box::pin(async move { Ok(status.into_http()) });
                 }
                 let svc = RouteRpc { router, runtime };
-                let mut grpc = tonic::server::Grpc::new(
-                    JsonCodec::<RouteDecision, GrpcRouteRequest>::default(),
-                );
+                let codec = HybridCodec::<
+                    pb::RouteResponse,
+                    pb::RouteRequest,
+                    RouteDecision,
+                    GrpcRouteRequest,
+                    RouteDecision,
+                    GrpcRouteRequest,
+                >::new(decision_to_pb, Into::into, |j| j);
+                let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             "/embedroute.v1.EmbedRouteService/RouteBatch" => {
@@ -273,10 +567,21 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                     return Box::pin(async move { Ok(status.into_http()) });
                 }
                 let svc = RouteBatchRpc { router, runtime };
-                let mut grpc = tonic::server::Grpc::new(JsonCodec::<
+                let codec = HybridCodec::<
+                    pb::RouteBatchResponse,
+                    pb::RouteBatchRequest,
                     GrpcRouteBatchResponse,
                     GrpcRouteBatchRequest,
-                >::default());
+                    GrpcRouteBatchResponse,
+                    GrpcRouteBatchRequest,
+                >::new(
+                    |r| pb::RouteBatchResponse {
+                        decisions: r.decisions.into_iter().map(decision_to_pb).collect(),
+                    },
+                    Into::into,
+                    |j| j,
+                );
+                let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
             _ => Box::pin(async move {
@@ -292,8 +597,8 @@ struct HealthRpc {
     router: HotRouter,
 }
 
-impl Service<Request<GrpcHealthRequest>> for HealthRpc {
-    type Response = Response<GrpcHealthResponse>;
+impl Service<Request<WireMsg<GrpcHealthRequest>>> for HealthRpc {
+    type Response = Response<WireMsg<GrpcHealthResponse>>;
     type Error = Status;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -301,15 +606,17 @@ impl Service<Request<GrpcHealthRequest>> for HealthRpc {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, _req: Request<GrpcHealthRequest>) -> Self::Future {
+    fn call(&mut self, _req: Request<WireMsg<GrpcHealthRequest>>) -> Self::Future {
         let status = if self.router.current().is_ok() {
             "SERVING"
         } else {
             "NOT_SERVING"
         };
         Box::pin(async move {
-            Ok(Response::new(GrpcHealthResponse {
-                status: status.to_string(),
+            Ok(Response::new(WireMsg {
+                value: GrpcHealthResponse {
+                    status: status.to_string(),
+                },
             }))
         })
     }
@@ -320,8 +627,8 @@ struct EmbedRpc {
     runtime: ServerRuntime,
 }
 
-impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
-    type Response = Response<GrpcEmbedResponse>;
+impl Service<Request<WireMsg<GrpcEmbedRequest>>> for EmbedRpc {
+    type Response = Response<WireMsg<GrpcEmbedResponse>>;
     type Error = Status;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -329,11 +636,11 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: Request<GrpcEmbedRequest>) -> Self::Future {
+    fn call(&mut self, req: Request<WireMsg<GrpcEmbedRequest>>) -> Self::Future {
         let embedder = self.embedder.clone();
         let runtime = self.runtime.clone();
         Box::pin(async move {
-            let payload = req.into_inner();
+            let payload = req.into_inner().value;
             if payload.input.is_empty() {
                 return Err(Status::invalid_argument(
                     "input must contain at least one string",
@@ -371,7 +678,9 @@ impl Service<Request<GrpcEmbedRequest>> for EmbedRpc {
                 "served grpc embeddings"
             );
 
-            Ok(Response::new(GrpcEmbedResponse { model, embeddings }))
+            Ok(Response::new(WireMsg {
+                value: GrpcEmbedResponse { model, embeddings },
+            }))
         })
     }
 }
@@ -381,8 +690,8 @@ struct RouteRpc {
     runtime: ServerRuntime,
 }
 
-impl Service<Request<GrpcRouteRequest>> for RouteRpc {
-    type Response = Response<RouteDecision>;
+impl Service<Request<WireMsg<GrpcRouteRequest>>> for RouteRpc {
+    type Response = Response<WireMsg<RouteDecision>>;
     type Error = Status;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -390,11 +699,11 @@ impl Service<Request<GrpcRouteRequest>> for RouteRpc {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: Request<GrpcRouteRequest>) -> Self::Future {
+    fn call(&mut self, req: Request<WireMsg<GrpcRouteRequest>>) -> Self::Future {
         let router_handle = self.router.clone();
         let runtime = self.runtime.clone();
         Box::pin(async move {
-            let payload = req.into_inner();
+            let payload = req.into_inner().value;
             let router = router_handle
                 .current()
                 .map_err(|e| Status::internal(e.to_string()))?;
@@ -419,7 +728,7 @@ impl Service<Request<GrpcRouteRequest>> for RouteRpc {
                 "served grpc route"
             );
 
-            Ok(Response::new(decision))
+            Ok(Response::new(WireMsg { value: decision }))
         })
     }
 }
@@ -429,8 +738,8 @@ struct RouteBatchRpc {
     runtime: ServerRuntime,
 }
 
-impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
-    type Response = Response<GrpcRouteBatchResponse>;
+impl Service<Request<WireMsg<GrpcRouteBatchRequest>>> for RouteBatchRpc {
+    type Response = Response<WireMsg<GrpcRouteBatchResponse>>;
     type Error = Status;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -438,11 +747,11 @@ impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: Request<GrpcRouteBatchRequest>) -> Self::Future {
+    fn call(&mut self, req: Request<WireMsg<GrpcRouteBatchRequest>>) -> Self::Future {
         let router_handle = self.router.clone();
         let runtime = self.runtime.clone();
         Box::pin(async move {
-            let payload = req.into_inner();
+            let payload = req.into_inner().value;
             if payload.input.is_empty() {
                 return Err(Status::invalid_argument(
                     "input must contain at least one string",
@@ -471,7 +780,9 @@ impl Service<Request<GrpcRouteBatchRequest>> for RouteBatchRpc {
                 "served grpc route batch"
             );
 
-            Ok(Response::new(GrpcRouteBatchResponse { decisions }))
+            Ok(Response::new(WireMsg {
+                value: GrpcRouteBatchResponse { decisions },
+            }))
         })
     }
 }

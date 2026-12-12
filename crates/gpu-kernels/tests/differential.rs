@@ -10,7 +10,8 @@ use embedroute_core::{
 use embedroute_gpu::{
     GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision, attention_gpu,
     gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
-    matmul_bias_i8_gpu, matmul_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
+    matmul_bias_i8_gpu, matmul_gpu, residual_layer_norm_gpu, rope_gpu, softmax_gpu, swiglu_gpu,
+    vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -1002,4 +1003,34 @@ fn bert_and_nomic_i8_packed_compress_weights_and_preserve_cosine_similarity() {
         cos_nomic > 0.995,
         "expected nomic i8 cosine similarity > 0.995, got {cos_nomic}"
     );
+}
+
+#[test]
+fn residual_layer_norm_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    for (rows, cols) in [(3_usize, 16_usize), (17, 384), (8, 768)] {
+        let a_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let b_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+            .collect();
+        let gamma_data: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 5) as f32) * 0.1).collect();
+        let beta_data: Vec<f32> = (0..cols).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+
+        let sum = vec_add_cpu(&a_data, &b_data).unwrap();
+        let sum_t = Tensor::from_slice(&sum, vec![rows, cols]).unwrap();
+        let a_t = Tensor::from_slice(&a_data, vec![rows, cols]).unwrap();
+        let b_t = Tensor::from_slice(&b_data, vec![rows, cols]).unwrap();
+        let gamma = Tensor::from_slice(&gamma_data, vec![cols]).unwrap();
+        let beta = Tensor::from_slice(&beta_data, vec![cols]).unwrap();
+
+        let expected = layer_norm_cpu(&sum_t, &gamma, &beta, 1e-12).unwrap();
+        let actual = residual_layer_norm_gpu(&ctx, &a_t, &b_t, &gamma, &beta, 1e-12).unwrap();
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= TOLERANCE,
+            "residual_layer_norm ({rows}, {cols}): diff={diff} > {TOLERANCE}"
+        );
+    }
 }

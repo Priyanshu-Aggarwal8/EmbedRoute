@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, and **Nomic** encoders across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v1.1.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,7 +24,7 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v1.0.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v1.1.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe |
 | **Tokenizer runtime** | C++ `tokenizers` / Oniguruma bindings | Pure-Rust `WordPiece`, `BPE`, and `Unigram` Viterbi |
@@ -41,7 +41,7 @@ EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transform
 - **Zero-C++ HuggingFace Loaders:** Reads `.safetensors` (`F32`, `BF16`, `F16`), auto-detects `config.json`, and loads `vocab.txt` or HuggingFace `tokenizer.json` without native C++ dependencies.
 - **OpenAI API & gRPC Dual Transport:**
   - HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions` + `encoding_format: "float" | "base64"`), `POST /v1/route` (`top_k` + batching), `POST /v1/routes/reload` (hot-swap manifests with `HotRouter` without re-uploading GPU weights), `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`.
-  - HTTP/2 gRPC (`tonic`): `/embedroute.v1.EmbedRouteService/Embed`, `/Route`, `/RouteBatch`, and `/grpc.health.v1.Health/Check`.
+  - HTTP/2 gRPC (`tonic`): Binary Protobuf (`prost`) & JSON dual-codec support on `/embedroute.v1.EmbedRouteService/Embed`, `/Route`, `/RouteBatch`, and `/grpc.health.v1.Health/Check`.
 - **Enterprise Hardening Built In:** `x-request-id` correlation headers, constant-time `EMBEDROUTE_API_KEY` Bearer authentication, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED` backpressure), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXCEEDED`), persistent `EMRTIDX1` binary route index snapshotting (`EMBEDROUTE_ROUTE_INDEX`), and Unix `SIGTERM` / `Ctrl+C` graceful drain.
 
 ---
@@ -70,7 +70,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic)
 | Crate | Purpose |
 | --- | --- |
 | `embedroute-core` ([crates/core](crates/core)) | Contiguous `Tensor` storage, WordPiece/BPE/Unigram tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders, Q8/F16 packers, and CPU golden ops |
-| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `17` portable WGSL shaders (KV-tiled FlashAttention, `I8Packed`, `F16Auto`, RoPE, SwiGLU, cosine scoring), batched `GpuBertModel`/`GpuNomicModel`, and `naga` validation |
+| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `21` portable WGSL shaders (KV-tiled FlashAttention, `SHADER_F16` attention, fused residual+LayerNorm & `split_qkv_rope`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), batched `GpuBertModel`/`GpuNomicModel`, and `naga` validation |
 | `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, query/document prefixes, and `EMRTIDX1` persistent binary route indexes |
 | `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, `TokenBatcher`, `HotRouter`, Prometheus metrics, auth/backpressure guards, and CLI subcommands |
 | `embedroute-benches` ([benches](benches)) | `criterion` benchmarks comparing CPU golden references vs `wgpu` and router lookups |
@@ -226,7 +226,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Validate all `17` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
+Validate all `21` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
 
 ```bash
 cargo install naga-cli --locked --version 31.0.1

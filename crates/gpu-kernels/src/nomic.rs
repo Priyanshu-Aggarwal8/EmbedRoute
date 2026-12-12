@@ -5,7 +5,8 @@ use embedroute_core::{CoreError, NomicConfig, NomicWeights, PoolingStrategy};
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, PoolParams, U32PairParams, WeightPrecision,
-    pack_padded_batch, run_chunked_batch, select_matmul_shader, upload_linear_and_bias,
+    concat_qkv_weights, pack_padded_batch, run_chunked_batch, select_attention_shader,
+    select_matmul_shader, upload_linear_and_bias,
 };
 use crate::{
     GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
@@ -26,10 +27,10 @@ struct RopeParams {
 struct NomicKernelCache {
     embed_lookup: CompiledKernel,
     layer_norm: CompiledKernel,
+    res_layer_norm: CompiledKernel,
     matmul_bias: CompiledKernel,
-    rope: CompiledKernel,
+    split_qkv_rope: CompiledKernel,
     attention: CompiledKernel,
-    vec_add: CompiledKernel,
     swiglu: CompiledKernel,
     pool_l2: CompiledKernel,
 }
@@ -37,6 +38,7 @@ struct NomicKernelCache {
 impl NomicKernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
+        let attn_shader = select_attention_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
@@ -48,18 +50,18 @@ impl NomicKernelCache {
                 "nomic-ln",
                 wgpu::include_wgsl!("shaders/layer_norm.wgsl"),
             ),
+            res_layer_norm: CompiledKernel::new(
+                ctx,
+                "nomic-res-ln",
+                wgpu::include_wgsl!("shaders/residual_layer_norm.wgsl"),
+            ),
             matmul_bias: CompiledKernel::new(ctx, "nomic-matmul-bias", matmul_shader),
-            rope: CompiledKernel::new(ctx, "nomic-rope", wgpu::include_wgsl!("shaders/rope.wgsl")),
-            attention: CompiledKernel::new(
+            split_qkv_rope: CompiledKernel::new(
                 ctx,
-                "nomic-attn",
-                wgpu::include_wgsl!("shaders/attention.wgsl"),
+                "nomic-split-qkv-rope",
+                wgpu::include_wgsl!("shaders/split_qkv_rope.wgsl"),
             ),
-            vec_add: CompiledKernel::new(
-                ctx,
-                "nomic-vec-add",
-                wgpu::include_wgsl!("shaders/vec_add.wgsl"),
-            ),
+            attention: CompiledKernel::new(ctx, "nomic-attn", attn_shader),
             swiglu: CompiledKernel::new(
                 ctx,
                 "nomic-swiglu",
@@ -75,12 +77,8 @@ impl NomicKernelCache {
 }
 
 struct GpuNomicLayerWeights {
-    w_q: wgpu::Buffer,
-    b_q: wgpu::Buffer,
-    w_k: wgpu::Buffer,
-    b_k: wgpu::Buffer,
-    w_v: wgpu::Buffer,
-    b_v: wgpu::Buffer,
+    w_qkv: wgpu::Buffer,
+    b_qkv: wgpu::Buffer,
     w_o: wgpu::Buffer,
     b_o: wgpu::Buffer,
     attn_ln_gamma: wgpu::Buffer,
@@ -96,21 +94,16 @@ struct GpuNomicLayerWeights {
 }
 
 struct NomicLayerBindGroups {
-    q_proj: wgpu::BindGroup,
-    k_proj: wgpu::BindGroup,
-    q_rope: wgpu::BindGroup,
-    k_rope: wgpu::BindGroup,
-    v_proj: wgpu::BindGroup,
+    qkv: wgpu::BindGroup,
+    split_qkv_rope: wgpu::BindGroup,
     attn: wgpu::BindGroup,
     attn_o: wgpu::BindGroup,
-    attn_res: wgpu::BindGroup,
-    attn_ln: wgpu::BindGroup,
+    attn_res_ln: wgpu::BindGroup,
     ffn_gate: wgpu::BindGroup,
     ffn_up: wgpu::BindGroup,
     ffn_swiglu: wgpu::BindGroup,
     ffn_down: wgpu::BindGroup,
-    ffn_res: wgpu::BindGroup,
-    ffn_ln: wgpu::BindGroup,
+    ffn_res_ln: wgpu::BindGroup,
 }
 
 struct NomicScratchCache {
@@ -122,12 +115,12 @@ struct NomicScratchCache {
     staging_buf: wgpu::Buffer,
     emb_params: wgpu::Buffer,
     ln_params: wgpu::Buffer,
+    mm_qkv_params: wgpu::Buffer,
     mm_hh_params: wgpu::Buffer,
     mm_hi_params: wgpu::Buffer,
     mm_ih_params: wgpu::Buffer,
     rope_params: wgpu::Buffer,
     attn_params: wgpu::Buffer,
-    vec_h_params: wgpu::Buffer,
     swiglu_params: wgpu::Buffer,
     pool_params: wgpu::Buffer,
     embed_bg: wgpu::BindGroup,
@@ -147,6 +140,7 @@ impl NomicScratchCache {
         let inter = model.config.intermediate_size;
         let u32_bytes = (capacity_tokens * std::mem::size_of::<u32>()) as u64;
         let hidden_bytes = (capacity_tokens * hidden * std::mem::size_of::<f32>()) as u64;
+        let qkv_bytes = (capacity_tokens * hidden * 3 * std::mem::size_of::<f32>()) as u64;
         let inter_bytes = (capacity_tokens * inter * std::mem::size_of::<f32>()) as u64;
         let pooled_bytes = (capacity_batch * hidden * std::mem::size_of::<f32>()) as u64;
 
@@ -154,8 +148,7 @@ impl NomicScratchCache {
         let mask_buf = buffer::storage_dst_buffer(ctx, "nomic-mask", u32_bytes);
         let hidden_a = buffer::storage_rw_buffer(ctx, "nomic-ha", hidden_bytes);
         let hidden_b = buffer::storage_rw_buffer(ctx, "nomic-hb", hidden_bytes);
-        let q_raw = buffer::storage_rw_buffer(ctx, "nomic-q-raw", hidden_bytes);
-        let k_raw = buffer::storage_rw_buffer(ctx, "nomic-k-raw", hidden_bytes);
+        let qkv_buf = buffer::storage_rw_buffer(ctx, "nomic-qkv", qkv_bytes);
         let q_rot = buffer::storage_rw_buffer(ctx, "nomic-q-rot", hidden_bytes);
         let k_rot = buffer::storage_rw_buffer(ctx, "nomic-k-rot", hidden_bytes);
         let v_buf = buffer::storage_rw_buffer(ctx, "nomic-v", hidden_bytes);
@@ -190,6 +183,7 @@ impl NomicScratchCache {
                 _pad: 0,
             },
         );
+        let mm_qkv_params = buffer::uniform_buffer(ctx, "nomic-mm-qkv", &zero_mm);
         let mm_hh_params = buffer::uniform_buffer(ctx, "nomic-mm-hh", &zero_mm);
         let mm_hi_params = buffer::uniform_buffer(ctx, "nomic-mm-hi", &zero_mm);
         let mm_ih_params = buffer::uniform_buffer(ctx, "nomic-mm-ih", &zero_mm);
@@ -213,7 +207,6 @@ impl NomicScratchCache {
                 head_dim: 0,
             },
         );
-        let vec_h_params = buffer::uniform_buffer(ctx, "nomic-vec-p", &zero_pair);
         let swiglu_params = buffer::uniform_buffer(ctx, "nomic-swiglu-p", &zero_pair);
         let pool_params = buffer::uniform_buffer(
             ctx,
@@ -253,30 +246,21 @@ impl NomicScratchCache {
             .layers
             .iter()
             .map(|layer| NomicLayerBindGroups {
-                q_proj: model.kernels.matmul_bias.bind(
+                qkv: model.kernels.matmul_bias.bind(
                     ctx,
-                    "nomic-q-proj",
-                    &[&mm_hh_params, &hidden_a, &layer.w_q, &layer.b_q, &q_raw],
+                    "nomic-qkv",
+                    &[
+                        &mm_qkv_params,
+                        &hidden_a,
+                        &layer.w_qkv,
+                        &layer.b_qkv,
+                        &qkv_buf,
+                    ],
                 ),
-                k_proj: model.kernels.matmul_bias.bind(
+                split_qkv_rope: model.kernels.split_qkv_rope.bind(
                     ctx,
-                    "nomic-k-proj",
-                    &[&mm_hh_params, &hidden_a, &layer.w_k, &layer.b_k, &k_raw],
-                ),
-                q_rope: model.kernels.rope.bind(
-                    ctx,
-                    "nomic-q-rope",
-                    &[&rope_params, &q_raw, &q_rot],
-                ),
-                k_rope: model.kernels.rope.bind(
-                    ctx,
-                    "nomic-k-rope",
-                    &[&rope_params, &k_raw, &k_rot],
-                ),
-                v_proj: model.kernels.matmul_bias.bind(
-                    ctx,
-                    "nomic-v-proj",
-                    &[&mm_hh_params, &hidden_a, &layer.w_v, &layer.b_v, &v_buf],
+                    "nomic-split-qkv-rope",
+                    &[&rope_params, &qkv_buf, &q_rot, &k_rot, &v_buf],
                 ),
                 attn: model.kernels.attention.bind(
                     ctx,
@@ -288,20 +272,16 @@ impl NomicScratchCache {
                     "nomic-o",
                     &[&mm_hh_params, &attn_buf, &layer.w_o, &layer.b_o, &proj_buf],
                 ),
-                attn_res: model.kernels.vec_add.bind(
+                attn_res_ln: model.kernels.res_layer_norm.bind(
                     ctx,
-                    "nomic-attn-res",
-                    &[&vec_h_params, &hidden_a, &proj_buf, &hidden_b],
-                ),
-                attn_ln: model.kernels.layer_norm.bind(
-                    ctx,
-                    "nomic-attn-ln",
+                    "nomic-attn-res-ln",
                     &[
                         &ln_params,
-                        &hidden_b,
+                        &hidden_a,
+                        &proj_buf,
                         &layer.attn_ln_gamma,
                         &layer.attn_ln_beta,
-                        &hidden_a,
+                        &hidden_b,
                     ],
                 ),
                 ffn_gate: model.kernels.matmul_bias.bind(
@@ -309,7 +289,7 @@ impl NomicScratchCache {
                     "nomic-gate",
                     &[
                         &mm_hi_params,
-                        &hidden_a,
+                        &hidden_b,
                         &layer.w_gate,
                         &layer.b_gate,
                         &gate_buf,
@@ -318,7 +298,7 @@ impl NomicScratchCache {
                 ffn_up: model.kernels.matmul_bias.bind(
                     ctx,
                     "nomic-up",
-                    &[&mm_hi_params, &hidden_a, &layer.w_up, &layer.b_up, &up_buf],
+                    &[&mm_hi_params, &hidden_b, &layer.w_up, &layer.b_up, &up_buf],
                 ),
                 ffn_swiglu: model.kernels.swiglu.bind(
                     ctx,
@@ -336,17 +316,13 @@ impl NomicScratchCache {
                         &proj_buf,
                     ],
                 ),
-                ffn_res: model.kernels.vec_add.bind(
+                ffn_res_ln: model.kernels.res_layer_norm.bind(
                     ctx,
-                    "nomic-ffn-res",
-                    &[&vec_h_params, &hidden_a, &proj_buf, &hidden_b],
-                ),
-                ffn_ln: model.kernels.layer_norm.bind(
-                    ctx,
-                    "nomic-ffn-ln",
+                    "nomic-ffn-res-ln",
                     &[
                         &ln_params,
                         &hidden_b,
+                        &proj_buf,
                         &layer.ffn_ln_gamma,
                         &layer.ffn_ln_beta,
                         &hidden_a,
@@ -370,12 +346,12 @@ impl NomicScratchCache {
             staging_buf,
             emb_params,
             ln_params,
+            mm_qkv_params,
             mm_hh_params,
             mm_hi_params,
             mm_ih_params,
             rope_params,
             attn_params,
-            vec_h_params,
             swiglu_params,
             pool_params,
             embed_bg,
@@ -429,28 +405,14 @@ impl GpuNomicModel {
 
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (i, l) in weights.layers.iter().enumerate() {
-            let (w_q, b_q, _) = upload_linear_and_bias(
+            let (raw_w_qkv, raw_b_qkv) =
+                concat_qkv_weights(&l.w_q, &l.w_k, &l.w_v, &l.b_q, &l.b_k, &l.b_v)?;
+            let (w_qkv, b_qkv, _) = upload_linear_and_bias(
                 ctx,
-                &format!("nl{i}-wq"),
-                &format!("nl{i}-bq"),
-                &l.w_q,
-                &l.b_q,
-                precision,
-            )?;
-            let (w_k, b_k, _) = upload_linear_and_bias(
-                ctx,
-                &format!("nl{i}-wk"),
-                &format!("nl{i}-bk"),
-                &l.w_k,
-                &l.b_k,
-                precision,
-            )?;
-            let (w_v, b_v, _) = upload_linear_and_bias(
-                ctx,
-                &format!("nl{i}-wv"),
-                &format!("nl{i}-bv"),
-                &l.w_v,
-                &l.b_v,
+                &format!("nl{i}-wqkv"),
+                &format!("nl{i}-bqkv"),
+                &raw_w_qkv,
+                &raw_b_qkv,
                 precision,
             )?;
             let (w_o, b_o, _) = upload_linear_and_bias(
@@ -487,12 +449,8 @@ impl GpuNomicModel {
             )?;
 
             layers.push(GpuNomicLayerWeights {
-                w_q,
-                b_q,
-                w_k,
-                b_k,
-                w_v,
-                b_v,
+                w_qkv,
+                b_qkv,
                 w_o,
                 b_o,
                 attn_ln_gamma: buffer::storage_read_f32(
@@ -630,6 +588,17 @@ impl GpuNomicModel {
         } else {
             2
         };
+        let qkv_hidden = hidden * 3;
+        ctx.queue.write_buffer(
+            &cache.mm_qkv_params,
+            0,
+            bytemuck::bytes_of(&MatmulParams {
+                m: total_tokens,
+                n: qkv_hidden,
+                k: hidden,
+                n_pairs: qkv_hidden.div_ceil(cols_per_word),
+            }),
+        );
         ctx.queue.write_buffer(
             &cache.mm_hh_params,
             0,
@@ -681,16 +650,6 @@ impl GpuNomicModel {
             }),
         );
         ctx.queue.write_buffer(
-            &cache.vec_h_params,
-            0,
-            bytemuck::bytes_of(&U32PairParams {
-                a: total_tokens * hidden,
-                b: 0,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-        );
-        ctx.queue.write_buffer(
             &cache.swiglu_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
@@ -715,9 +674,13 @@ impl GpuNomicModel {
         );
 
         let wg_emb = [(seq_len * hidden).div_ceil(WG_64), batch_len, 1];
-        let wg_h = [(total_tokens * hidden).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
-        let wg_rope = [(seq_len * (hidden / 2)).div_ceil(WG_64), batch_len, 1];
+        let wg_split_rope = [(hidden / 2).div_ceil(WG_64), seq_len, batch_len];
+        let wg_mm_qkv = [
+            qkv_hidden.div_ceil(TILE_SIZE),
+            total_tokens.div_ceil(TILE_SIZE),
+            1,
+        ];
         let wg_mm_hh = [
             hidden.div_ceil(TILE_SIZE),
             total_tokens.div_ceil(TILE_SIZE),
@@ -756,19 +719,13 @@ impl GpuNomicModel {
         for bgs in &cache.layer_bgs {
             self.kernels
                 .matmul_bias
-                .encode_bound(&mut encoder, "q-proj", &bgs.q_proj, wg_mm_hh);
-            self.kernels
-                .matmul_bias
-                .encode_bound(&mut encoder, "k-proj", &bgs.k_proj, wg_mm_hh);
-            self.kernels
-                .rope
-                .encode_bound(&mut encoder, "q-rope", &bgs.q_rope, wg_rope);
-            self.kernels
-                .rope
-                .encode_bound(&mut encoder, "k-rope", &bgs.k_rope, wg_rope);
-            self.kernels
-                .matmul_bias
-                .encode_bound(&mut encoder, "v-proj", &bgs.v_proj, wg_mm_hh);
+                .encode_bound(&mut encoder, "qkv-proj", &bgs.qkv, wg_mm_qkv);
+            self.kernels.split_qkv_rope.encode_bound(
+                &mut encoder,
+                "split-qkv-rope",
+                &bgs.split_qkv_rope,
+                wg_split_rope,
+            );
             self.kernels.attention.encode_bound(
                 &mut encoder,
                 "attn",
@@ -778,13 +735,10 @@ impl GpuNomicModel {
             self.kernels
                 .matmul_bias
                 .encode_bound(&mut encoder, "attn-o", &bgs.attn_o, wg_mm_hh);
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "attn-res", &bgs.attn_res, wg_h);
-            self.kernels.layer_norm.encode_bound(
+            self.kernels.res_layer_norm.encode_bound(
                 &mut encoder,
-                "attn-ln",
-                &bgs.attn_ln,
+                "attn-res-ln",
+                &bgs.attn_res_ln,
                 [total_tokens, 1, 1],
             );
             self.kernels.matmul_bias.encode_bound(
@@ -805,13 +759,10 @@ impl GpuNomicModel {
                 &bgs.ffn_down,
                 wg_mm_ih,
             );
-            self.kernels
-                .vec_add
-                .encode_bound(&mut encoder, "ffn-res", &bgs.ffn_res, wg_h);
-            self.kernels.layer_norm.encode_bound(
+            self.kernels.res_layer_norm.encode_bound(
                 &mut encoder,
-                "ffn-ln",
-                &bgs.ffn_ln,
+                "ffn-res-ln",
+                &bgs.ffn_res_ln,
                 [total_tokens, 1, 1],
             );
         }

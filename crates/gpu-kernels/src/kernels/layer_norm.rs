@@ -68,3 +68,68 @@ pub fn layer_norm_gpu(
     let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
     Ok(Tensor::new(data, x.shape().clone())?)
 }
+
+pub fn residual_layer_norm_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b: &Tensor,
+    gamma: &Tensor,
+    beta: &Tensor,
+    eps: f32,
+) -> Result<Tensor, GpuError> {
+    let (rows_usize, cols_usize) = a.dims_2d()?;
+    if b.dims_2d()? != (rows_usize, cols_usize) {
+        return Err(CoreError::InvalidConfig(
+            "residual_layer_norm inputs must share [rows, cols] shape".to_string(),
+        )
+        .into());
+    }
+    let gamma_len = gamma.dims_1d()?;
+    let beta_len = beta.dims_1d()?;
+    if gamma_len != cols_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols_usize,
+            actual: gamma_len,
+        }
+        .into());
+    }
+    if beta_len != cols_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols_usize,
+            actual: beta_len,
+        }
+        .into());
+    }
+
+    let rows = u32::try_from(rows_usize).map_err(|_| GpuError::LengthOverflow(rows_usize))?;
+    let cols = u32::try_from(cols_usize).map_err(|_| GpuError::LengthOverflow(cols_usize))?;
+    let slice = a.as_slice();
+    let byte_len = std::mem::size_of_val(slice) as u64;
+
+    let params_buf = buffer::uniform_buffer(
+        ctx,
+        "res-ln-params",
+        &LayerNormParams {
+            rows,
+            cols,
+            eps,
+            _pad: 0,
+        },
+    );
+    let a_buf = buffer::storage_read_f32(ctx, "res-ln-a", slice);
+    let b_buf = buffer::storage_read_f32(ctx, "res-ln-b", b.as_slice());
+    let gamma_buf = buffer::storage_read_f32(ctx, "res-ln-gamma", gamma.as_slice());
+    let beta_buf = buffer::storage_read_f32(ctx, "res-ln-beta", beta.as_slice());
+    let out_buf = buffer::storage_rw_buffer(ctx, "res-ln-out", byte_len);
+
+    dispatch::dispatch_compute(
+        ctx,
+        "residual-layer-norm",
+        wgpu::include_wgsl!("../shaders/residual_layer_norm.wgsl"),
+        &[&params_buf, &a_buf, &b_buf, &gamma_buf, &beta_buf, &out_buf],
+        [rows, 1, 1],
+    );
+
+    let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
+    Ok(Tensor::new(data, a.shape().clone())?)
+}

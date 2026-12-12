@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Priyanshu-Aggarwal8/EmbedRoute"
@@ -31,6 +31,8 @@ safetensors = "0.8.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 axum = "0.8.9"
 tonic = "0.14.10"
+tonic-prost = "0.14.10"
+prost = "0.14.6"
 bytes = "1"
 http = "1"
 tower = { version = "0.5", features = ["util"] }
