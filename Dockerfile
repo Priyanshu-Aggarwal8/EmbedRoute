@@ -1,11 +1,11 @@
-FROM rust:1.88-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.loc[k] ./
 COPY crates ./crates
 COPY benches ./benches
 
-RUN cargo build --release -p embedroute-server
+RUN cargo build --release -p embedroute-server --bin embedroute-server
 
 FROM debian:bookworm-slim
 
