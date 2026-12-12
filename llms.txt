@@ -18,7 +18,7 @@ EmbedRoute replaces Python/CUDA embedding microservices with a single dependency
   - Pure-Rust `.safetensors` decoding (`F32`, `BF16`, `F16`) + HuggingFace `config.json` auto-detection
   - Pure-Rust `WordPiece` (`vocab.txt` & `tokenizer.json`), byte-level `BPE`, and SentencePiece `Unigram` Viterbi with `encode` + `encode_pair`
 - **Portable WGSL GPU Kernels & Quantization (`embedroute-gpu`):**
-  - `23` compute shaders validated via `naga` to SPIR-V, MSL, and HLSL (including `rms_norm`, `residual_rms_norm`, causal & `SHADER_F16` attention, `LastToken` pooling, and fused `residual_layer_norm`/`split_qkv_rope`)
+  - `30` compute shaders validated via `naga` to SPIR-V, MSL, and HLSL (including ragged `cu_seqlens` varlen FlashAttention & pooling, vLLM-style `PagedAttention` (`attention_paged.wgsl`) with `PagedBlockAllocator`, `rms_norm`, causal & `SHADER_F16` attention, and fused `residual_layer_norm`/`split_qkv_rope`)
   - Cooperative shared-memory KV-tiled FlashAttention (`seq512`: `36.86 ms` GPU vs `159.12 ms` CPU on `MX450`)
   - Four precision tiers via `EMBEDROUTE_PRECISION`: `f32`, `f16` (packed `u32`, `2x` VRAM compression), `f16_hw` (`SHADER_F16` FP16 workgroup tiles), and `i8` (symmetric per-column Q8, `4x` weight VRAM compression, `17.53 ms` vs `556.57 ms` CPU on `768d` `6L`, `31.8x` speedup)
 - **Multi-Tier & Clustered Semantic Router (`embedroute-router`):**
@@ -27,7 +27,7 @@ EmbedRoute replaces Python/CUDA embedding microservices with a single dependency
   - Query/document instruction prefixes (`EMBEDROUTE_QUERY_PREFIX`, `EMBEDROUTE_DOC_PREFIX`)
 - **Production Dual HTTP + gRPC Server & Multi-Model Registry (`embedroute-server`):**
   - `ModelRegistry` (`EMBEDROUTE_MODELS_CONFIG`) serving multiple loaded encoder/reranker models concurrently via `GET /v1/models` and per-request `"model"` dispatch
-  - Two-stage pipelined `TokenBatcher` overlapping off-thread CPU tokenization (`tokenization` thread) with GPU execution
+  - Two-stage pipelined & token-budgeted `TokenBatcher` (`EMBEDROUTE_BATCH_MAX_TOKENS`) overlapping off-thread CPU tokenization with bounded-token GPU execution
   - HTTP (`axum`): `POST /v1/embeddings` (OpenAI-compatible `dimensions` Matryoshka truncation + `encoding_format: "float" | "base64"`), `POST /v1/rerank` (Cross-Encoder & bi-encoder scoring with `top_n` + `return_documents`), `POST /v1/route` (single or batch + `top_k`), `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics` (Prometheus), `GET /healthz`, `GET /readyz`
   - gRPC (`tonic` HTTP/2): Binary Protobuf (`prost`) & JSON `HybridCodec` on `/embedroute.v1.EmbedRouteService/Embed`, `/Route`, `/RouteBatch`, `/Rerank`, `/grpc.health.v1.Health/Check`
   - Security & resilience: `x-request-id` correlation headers, optional constant-time `EMBEDROUTE_API_KEY` Bearer auth, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXCEEDED`), Unix `SIGTERM` + `Ctrl+C` drain
@@ -38,7 +38,7 @@ EmbedRoute replaces Python/CUDA embedding microservices with a single dependency
 - [README](README.md): Quickstart, OpenAI SDK examples, Docker, configuration, and benchmarks
 - [ARCHITECTURE](ARCHITECTURE.md): Crate boundaries, buffer invariants, and data flow
 - [GLOSSARY](GLOSSARY.md): Domain terminology and tensor definitions
-- [ROADMAP](ROADMAP.md): Completed `v0.1.0`–`v2.0.0` milestones
+- [ROADMAP](ROADMAP.md): Completed `v0.1.0`–`v2.1.0` milestones
 - [CHANGELOG](CHANGELOG.md): Release history
 - [SECURITY](SECURITY.md): Security reporting and production hardening checklist
 - [gRPC Schema](proto/embedroute.proto): RPC and message definitions

@@ -4,6 +4,7 @@ pub mod error;
 pub mod modernbert;
 pub mod nomic;
 pub mod ops;
+pub mod paged_kv;
 pub mod tensor;
 pub mod tokenizer;
 
@@ -19,6 +20,7 @@ pub use ops::{
     pack_i8_matrix_row_major, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, transpose_2d_cpu,
     vec_add_cpu,
 };
+pub use paged_kv::{KV_PAGE_SIZE, PagedBlockAllocator, paged_attention_cpu};
 pub use tensor::{Tensor, TensorShape};
 pub use tokenizer::{
     AnyTokenizer, BpeTokenizer, TokenBatch, Tokenizer, UnigramTokenizer, WordPieceTokenizer,

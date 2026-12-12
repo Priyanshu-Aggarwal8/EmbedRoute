@@ -57,6 +57,33 @@ pub struct TokenBatcher {
 }
 
 impl TokenBatcher {
+    pub fn with_token_budget<F>(
+        max_batch_items: usize,
+        max_batch_tokens: usize,
+        window: Duration,
+        stats: Arc<AtomicEmbedStats>,
+        dispatch_fn: F,
+    ) -> Self
+    where
+        F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<BatchJob>();
+        let worker = Self::spawn_gpu_worker(
+            max_batch_items,
+            max_batch_tokens,
+            window,
+            stats,
+            rx,
+            dispatch_fn,
+        );
+        Self {
+            tx: Some(tx),
+            raw_tx: None,
+            worker: Mutex::new(Some(worker)),
+            tok_worker: Mutex::new(None),
+        }
+    }
+
     pub fn new<F>(
         max_batch_items: usize,
         window: Duration,
@@ -66,14 +93,7 @@ impl TokenBatcher {
     where
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<BatchJob>();
-        let worker = Self::spawn_gpu_worker(max_batch_items, window, stats, rx, dispatch_fn);
-        Self {
-            tx: Some(tx),
-            raw_tx: None,
-            worker: Mutex::new(Some(worker)),
-            tok_worker: Mutex::new(None),
-        }
+        Self::with_token_budget(max_batch_items, usize::MAX, window, stats, dispatch_fn)
     }
 
     pub fn with_tokenizer<F>(
@@ -87,8 +107,38 @@ impl TokenBatcher {
     where
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
+        Self::with_tokenizer_and_budget(
+            max_batch_items,
+            usize::MAX,
+            window,
+            stats,
+            tokenizer,
+            max_seq_len,
+            dispatch_fn,
+        )
+    }
+
+    pub fn with_tokenizer_and_budget<F>(
+        max_batch_items: usize,
+        max_batch_tokens: usize,
+        window: Duration,
+        stats: Arc<AtomicEmbedStats>,
+        tokenizer: Arc<dyn Tokenizer>,
+        max_seq_len: usize,
+        dispatch_fn: F,
+    ) -> Self
+    where
+        F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<BatchJob>();
-        let worker = Self::spawn_gpu_worker(max_batch_items, window, stats, rx, dispatch_fn);
+        let worker = Self::spawn_gpu_worker(
+            max_batch_items,
+            max_batch_tokens,
+            window,
+            stats,
+            rx,
+            dispatch_fn,
+        );
         let (raw_tx, raw_rx) = mpsc::channel::<RawBatchJob>();
         let gpu_tx = tx.clone();
         let tok_worker = thread::spawn(move || {
@@ -117,8 +167,16 @@ impl TokenBatcher {
         }
     }
 
+    fn job_tokens(job: &BatchJob) -> usize {
+        job.tokens
+            .iter()
+            .map(|b| b.attention_mask.iter().filter(|&&m| m != 0).count().max(1))
+            .sum::<usize>()
+    }
+
     fn spawn_gpu_worker<F>(
         max_batch_items: usize,
+        max_batch_tokens: usize,
         window: Duration,
         stats: Arc<AtomicEmbedStats>,
         rx: mpsc::Receiver<BatchJob>,
@@ -128,17 +186,35 @@ impl TokenBatcher {
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
         let cap = max_batch_items.max(1);
+        let tok_cap = max_batch_tokens.max(1);
         thread::spawn(move || {
-            while let Ok(first) = rx.recv() {
+            let mut deferred: Option<BatchJob> = None;
+            loop {
+                let first = match deferred.take() {
+                    Some(job) => job,
+                    None => match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
+                let mut total_tokens = Self::job_tokens(&first);
+                let mut total_items = first.tokens.len();
                 let mut group = vec![first];
-                let mut total_items = group[0].tokens.len();
 
-                if total_items < cap {
+                if total_items < cap && total_tokens < tok_cap {
                     let deadline = Instant::now() + window;
-                    while total_items < cap {
+                    while total_items < cap && total_tokens < tok_cap {
                         match rx.try_recv() {
                             Ok(job) => {
+                                let jt = Self::job_tokens(&job);
+                                if total_items + job.tokens.len() > cap
+                                    || total_tokens.saturating_add(jt) > tok_cap
+                                {
+                                    deferred = Some(job);
+                                    break;
+                                }
                                 total_items += job.tokens.len();
+                                total_tokens += jt;
                                 group.push(job);
                             }
                             Err(mpsc::TryRecvError::Empty) => {
@@ -154,7 +230,15 @@ impl TokenBatcher {
                                 }
                                 match rx.recv_timeout(rem) {
                                     Ok(job) => {
+                                        let jt = Self::job_tokens(&job);
+                                        if total_items + job.tokens.len() > cap
+                                            || total_tokens.saturating_add(jt) > tok_cap
+                                        {
+                                            deferred = Some(job);
+                                            break;
+                                        }
                                         total_items += job.tokens.len();
+                                        total_tokens += jt;
                                         group.push(job);
                                     }
                                     Err(_) => break,
@@ -323,5 +407,42 @@ mod tests {
             .submit_texts(vec!["gpu".to_string(), "gpu shader".to_string()])
             .unwrap();
         assert_eq!(out, vec![vec![3.0], vec![4.0]]);
+    }
+
+    #[test]
+    fn continuous_batcher_respects_max_token_budget_and_defers_overflow() {
+        let stats = Arc::new(AtomicEmbedStats::default());
+        let batcher = Arc::new(TokenBatcher::with_token_budget(
+            16,
+            5,
+            Duration::from_millis(30),
+            stats.clone(),
+            |slices| {
+                Ok(slices
+                    .iter()
+                    .map(|(ids, _)| vec![ids.len() as f32])
+                    .collect())
+            },
+        ));
+
+        let b1 = batcher.clone();
+        let b2 = batcher.clone();
+        let h1 = thread::spawn(move || {
+            b1.submit(vec![TokenBatch {
+                input_ids: vec![1, 2, 3],
+                attention_mask: vec![1, 1, 1],
+            }])
+            .unwrap()
+        });
+        let h2 = thread::spawn(move || {
+            b2.submit(vec![TokenBatch {
+                input_ids: vec![4, 5, 6, 7],
+                attention_mask: vec![1, 1, 1, 1],
+            }])
+            .unwrap()
+        });
+        assert_eq!(h1.join().unwrap(), vec![vec![3.0]]);
+        assert_eq!(h2.join().unwrap(), vec![vec![4.0]]);
+        assert_eq!(stats.snapshot().batches_total, 2);
     }
 }

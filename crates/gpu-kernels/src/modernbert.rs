@@ -5,8 +5,8 @@ use embedroute_core::{CoreError, ModernBertConfig, ModernBertWeights, PoolingStr
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, PoolParams, U32PairParams, WeightPrecision,
-    concat_qkv_weights, pack_padded_batch, run_chunked_batch, select_attention_shader,
-    select_matmul_shader, upload_linear_and_bias,
+    concat_qkv_weights, pack_varlen_batch, run_chunked_batch, select_matmul_shader,
+    select_varlen_attention_shader, upload_linear_and_bias,
 };
 use crate::{
     GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
@@ -38,12 +38,12 @@ struct ModernKernelCache {
 impl ModernKernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
-        let attn_shader = select_attention_shader(ctx, precision);
+        let attn_shader = select_varlen_attention_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
-                "mb-embed-lookup",
-                wgpu::include_wgsl!("shaders/nomic_embed_lookup.wgsl"),
+                "mb-embed-lookup-varlen",
+                wgpu::include_wgsl!("shaders/nomic_embed_lookup_varlen.wgsl"),
             ),
             rms_norm: CompiledKernel::new(
                 ctx,
@@ -53,10 +53,10 @@ impl ModernKernelCache {
             matmul_bias: CompiledKernel::new(ctx, "mb-matmul-bias", matmul_shader),
             split_qkv_rope: CompiledKernel::new(
                 ctx,
-                "mb-split-qkv-rope",
-                wgpu::include_wgsl!("shaders/split_qkv_rope.wgsl"),
+                "mb-split-qkv-rope-varlen",
+                wgpu::include_wgsl!("shaders/split_qkv_rope_varlen.wgsl"),
             ),
-            attention: CompiledKernel::new(ctx, "mb-attn", attn_shader),
+            attention: CompiledKernel::new(ctx, "mb-attn-varlen", attn_shader),
             vec_add: CompiledKernel::new(
                 ctx,
                 "mb-vec-add",
@@ -69,8 +69,8 @@ impl ModernKernelCache {
             ),
             pool_l2: CompiledKernel::new(
                 ctx,
-                "mb-pool-l2",
-                wgpu::include_wgsl!("shaders/pool_l2.wgsl"),
+                "mb-pool-l2-varlen",
+                wgpu::include_wgsl!("shaders/pool_l2_varlen.wgsl"),
             ),
         }
     }
@@ -110,7 +110,9 @@ struct ModernScratchCache {
     capacity_tokens: usize,
     capacity_batch: usize,
     ids_buf: wgpu::Buffer,
-    mask_buf: wgpu::Buffer,
+    pos_buf: wgpu::Buffer,
+    seq_idx_buf: wgpu::Buffer,
+    cu_seqlens_buf: wgpu::Buffer,
     pooled_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     emb_params: wgpu::Buffer,
@@ -139,14 +141,17 @@ impl ModernScratchCache {
     ) -> Self {
         let hidden = model.config.hidden_size;
         let inter = model.config.intermediate_size;
-        let u32_bytes = (capacity_tokens * std::mem::size_of::<u32>()) as u64;
-        let hidden_bytes = (capacity_tokens * hidden * std::mem::size_of::<f32>()) as u64;
-        let qkv_bytes = (capacity_tokens * hidden * 3 * std::mem::size_of::<f32>()) as u64;
-        let inter_bytes = (capacity_tokens * inter * std::mem::size_of::<f32>()) as u64;
+        let u32_bytes = (capacity_tokens.max(1) * std::mem::size_of::<u32>()) as u64;
+        let cu_bytes = ((capacity_batch + 1) * std::mem::size_of::<u32>()) as u64;
+        let hidden_bytes = (capacity_tokens.max(1) * hidden * std::mem::size_of::<f32>()) as u64;
+        let qkv_bytes = (capacity_tokens.max(1) * hidden * 3 * std::mem::size_of::<f32>()) as u64;
+        let inter_bytes = (capacity_tokens.max(1) * inter * std::mem::size_of::<f32>()) as u64;
         let pooled_bytes = (capacity_batch * hidden * std::mem::size_of::<f32>()) as u64;
 
         let ids_buf = buffer::storage_dst_buffer(ctx, "mb-ids", u32_bytes);
-        let mask_buf = buffer::storage_dst_buffer(ctx, "mb-mask", u32_bytes);
+        let pos_buf = buffer::storage_dst_buffer(ctx, "mb-pos", u32_bytes);
+        let seq_idx_buf = buffer::storage_dst_buffer(ctx, "mb-seq", u32_bytes);
+        let cu_seqlens_buf = buffer::storage_dst_buffer(ctx, "mb-cu", cu_bytes);
         let hidden_a = buffer::storage_rw_buffer(ctx, "mb-ha", hidden_bytes);
         let hidden_b = buffer::storage_rw_buffer(ctx, "mb-hb", hidden_bytes);
         let norm_buf = buffer::storage_rw_buffer(ctx, "mb-norm", hidden_bytes);
@@ -261,12 +266,20 @@ impl ModernScratchCache {
                 split_qkv_rope: model.kernels.split_qkv_rope.bind(
                     ctx,
                     "mb-split-qkv-rope",
-                    &[&rope_params, &qkv_buf, &q_rot, &k_rot, &v_buf],
+                    &[&rope_params, &pos_buf, &qkv_buf, &q_rot, &k_rot, &v_buf],
                 ),
                 attn: model.kernels.attention.bind(
                     ctx,
                     "mb-attn",
-                    &[&attn_params, &q_rot, &k_rot, &v_buf, &mask_buf, &attn_buf],
+                    &[
+                        &attn_params,
+                        &q_rot,
+                        &k_rot,
+                        &v_buf,
+                        &cu_seqlens_buf,
+                        &seq_idx_buf,
+                        &attn_buf,
+                    ],
                 ),
                 attn_o: model.kernels.matmul_bias.bind(
                     ctx,
@@ -331,14 +344,16 @@ impl ModernScratchCache {
         let pool_bg = model.kernels.pool_l2.bind(
             ctx,
             "mb-pool",
-            &[&pool_params, &hidden_b, &mask_buf, &pooled_buf],
+            &[&pool_params, &hidden_b, &cu_seqlens_buf, &pooled_buf],
         );
 
         Self {
             capacity_tokens,
             capacity_batch,
             ids_buf,
-            mask_buf,
+            pos_buf,
+            seq_idx_buf,
+            cu_seqlens_buf,
             pooled_buf,
             staging_buf,
             emb_params,
@@ -498,14 +513,12 @@ impl GpuModernBertModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        let padded = pack_padded_batch(batch, self.config.max_seq_len, self.config.vocab_size)?;
-        let total_tokens_usize = padded.batch_size * padded.max_seq;
+        let varlen = pack_varlen_batch(batch, self.config.max_seq_len, self.config.vocab_size)?;
+        let total_tokens_usize = varlen.total_tokens;
         let total_tokens = u32::try_from(total_tokens_usize)
             .map_err(|_| GpuError::LengthOverflow(total_tokens_usize))?;
-        let batch_len = u32::try_from(padded.batch_size)
-            .map_err(|_| GpuError::LengthOverflow(padded.batch_size))?;
-        let seq_len =
-            u32::try_from(padded.max_seq).map_err(|_| GpuError::LengthOverflow(padded.max_seq))?;
+        let batch_len = u32::try_from(varlen.batch_size)
+            .map_err(|_| GpuError::LengthOverflow(varlen.batch_size))?;
         let hidden = u32::try_from(self.config.hidden_size)
             .map_err(|_| GpuError::LengthOverflow(self.config.hidden_size))?;
         let qkv_hidden = hidden * 3;
@@ -515,11 +528,11 @@ impl GpuModernBertModel {
             .map_err(|_| GpuError::LengthOverflow(self.config.num_attention_heads))?;
         let head_dim = hidden / heads;
         let pooled_bytes =
-            (padded.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
+            (varlen.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
 
         let mut guard = self.scratch.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let needs_alloc = guard.as_ref().is_none_or(|cache| {
-            cache.capacity_tokens < total_tokens_usize || cache.capacity_batch < padded.batch_size
+            cache.capacity_tokens < total_tokens_usize || cache.capacity_batch < varlen.batch_size
         });
         if needs_alloc {
             let cap_tokens = guard
@@ -529,23 +542,30 @@ impl GpuModernBertModel {
             let cap_batch = guard
                 .as_ref()
                 .map_or(0, |c| c.capacity_batch)
-                .max(padded.batch_size.next_power_of_two());
+                .max(varlen.batch_size.next_power_of_two());
             *guard = Some(ModernScratchCache::new(ctx, self, cap_tokens, cap_batch));
         }
         let cache = guard.as_ref().expect("scratch initialized");
 
         ctx.queue
-            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(&padded.padded_ids));
+            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(&varlen.ids));
+        ctx.queue
+            .write_buffer(&cache.pos_buf, 0, bytemuck::cast_slice(&varlen.token_pos));
         ctx.queue.write_buffer(
-            &cache.mask_buf,
+            &cache.seq_idx_buf,
             0,
-            bytemuck::cast_slice(&padded.padded_mask),
+            bytemuck::cast_slice(&varlen.token_seq_idx),
+        );
+        ctx.queue.write_buffer(
+            &cache.cu_seqlens_buf,
+            0,
+            bytemuck::cast_slice(&varlen.cu_seqlens),
         );
         ctx.queue.write_buffer(
             &cache.emb_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
-                a: seq_len,
+                a: total_tokens,
                 b: hidden,
                 _pad0: 0,
                 _pad1: 0,
@@ -610,7 +630,7 @@ impl GpuModernBertModel {
             &cache.rope_params,
             0,
             bytemuck::bytes_of(&RopeParams {
-                seq_len,
+                seq_len: total_tokens,
                 hidden_size: hidden,
                 head_dim,
                 base_theta: self.config.rope_theta,
@@ -620,7 +640,7 @@ impl GpuModernBertModel {
             &cache.attn_params,
             0,
             bytemuck::bytes_of(&AttentionParams {
-                seq_len,
+                seq_len: total_tokens,
                 hidden_size: hidden,
                 num_heads: heads,
                 head_dim,
@@ -654,7 +674,7 @@ impl GpuModernBertModel {
             &cache.pool_params,
             0,
             bytemuck::bytes_of(&PoolParams {
-                seq_len,
+                seq_len: batch_len,
                 hidden_size: hidden,
                 pooling_mode: match self.config.pooling {
                     PoolingStrategy::Cls => 0,
@@ -665,10 +685,10 @@ impl GpuModernBertModel {
             }),
         );
 
-        let wg_emb = [(seq_len * hidden).div_ceil(WG_64), batch_len, 1];
+        let wg_emb = [hidden.div_ceil(WG_64), total_tokens, 1];
         let wg_h = [(total_tokens * hidden).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
-        let wg_split_rope = [(hidden / 2).div_ceil(WG_64), seq_len, batch_len];
+        let wg_split_rope = [(hidden / 2).div_ceil(WG_64), total_tokens, 1];
         let wg_mm_qkv = [
             qkv_hidden.div_ceil(TILE_SIZE),
             total_tokens.div_ceil(TILE_SIZE),
@@ -720,7 +740,7 @@ impl GpuModernBertModel {
                 &mut encoder,
                 "mb-attn",
                 &bgs.attn,
-                [seq_len, heads, batch_len],
+                [total_tokens, heads, 1],
             );
             self.kernels
                 .matmul_bias

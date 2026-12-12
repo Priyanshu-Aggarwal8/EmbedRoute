@@ -192,6 +192,8 @@ pub struct ServerConfig {
     pub ivf_nprobe: Option<usize>,
     #[serde(default)]
     pub models_config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub batch_max_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -318,6 +320,7 @@ impl ModelRegistry {
                 ivf_clusters: None,
                 ivf_nprobe: None,
                 models_config_path: None,
+                batch_max_tokens: base.batch_max_tokens,
             };
             let emb = Arc::new(build_embedder_from_config(&entry_cfg)?);
             self.register(spec.id.clone(), emb)?;
@@ -528,7 +531,11 @@ fn build_embedder_with_weights(
         precision,
         cfg.force_cpu,
     )?
-    .with_micro_batching(cfg.batch_max_size, cfg.batch_window_ms);
+    .with_continuous_batching(
+        cfg.batch_max_size,
+        cfg.batch_max_tokens.unwrap_or(4096),
+        cfg.batch_window_ms,
+    );
     if let Ok(Some(head)) = RerankHead::from_safetensors_file(&cfg.model_path, raw_embedder.dim()) {
         raw_embedder = raw_embedder.with_rerank_head(head);
     }

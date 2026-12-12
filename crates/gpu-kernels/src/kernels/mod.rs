@@ -3,6 +3,7 @@ pub mod cosine;
 pub mod gelu;
 pub mod layer_norm;
 pub mod matmul;
+pub mod paged_attention;
 pub mod rope;
 pub mod softmax;
 pub mod swiglu;

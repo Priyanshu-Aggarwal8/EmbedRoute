@@ -113,6 +113,9 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .ok()
             .and_then(|v| v.parse::<usize>().ok()),
         models_config_path: std::env::var_os("EMBEDROUTE_MODELS_CONFIG").map(PathBuf::from),
+        batch_max_tokens: std::env::var("EMBEDROUTE_BATCH_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
     }))
 }
 

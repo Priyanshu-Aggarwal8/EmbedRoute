@@ -19,6 +19,7 @@ pub use kernels::layer_norm::{
 pub use kernels::matmul::{
     matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
 };
+pub use kernels::paged_attention::attention_paged_gpu;
 pub use kernels::rope::rope_gpu;
 pub use kernels::softmax::softmax_gpu;
 pub use kernels::swiglu::swiglu_gpu;

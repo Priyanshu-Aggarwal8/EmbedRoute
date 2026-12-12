@@ -2,6 +2,11 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [2.1.0] - 2026-12-12
+- **Ragged `cu_seqlens` Sequence Unpadding (TEI / vLLM Prefill Standard):** Replaced rectangular sequence zero-padding with contiguous unpadded token packing (`pack_varlen_batch`) and `cu_seqlens` varlen WGSL kernels (`embed_lookup_varlen.wgsl`, `nomic_embed_lookup_varlen.wgsl`, `split_qkv_rope_varlen.wgsl`, `attention_varlen.wgsl`, `attention_hw_f16_varlen.wgsl`, `pool_l2_varlen.wgsl`) across BERT, Nomic, and ModernBERT (`18.96 ms` on skewed `1x128 + 7x8` `384d` `6L` batch).
+- **Token-Budgeted Continuous Batching (`max_batch_tokens`):** Upgraded `TokenBatcher` to enforce a strict `EMBEDROUTE_BATCH_MAX_TOKENS` token budget (`4096` default) alongside `max_batch_items` with deferred job queuing.
+- **vLLM-Style PagedAttention Block Pool & WGSL Kernel:** Added `PagedBlockAllocator` (`KV_PAGE_SIZE = 16`, shared-prefix Copy-on-Write refcounting) + `paged_attention_cpu` + `attention_paged.wgsl` (`attention_paged_gpu`), expanding the `naga`-validated shader suite to `30` WGSL kernels.
+
 ## [2.0.0] - 2026-12-12
 - **Clustered IVF Route Indexing & `EMRTIDX2` Persistence:** Added deterministic two-level spherical K-Means (`IvfIndex`) coarse-to-fine pruning (`RouterConfig.ivf_clusters` / `ivf_nprobe`, `EMBEDROUTE_IVF_CLUSTERS` / `EMBEDROUTE_IVF_NPROBE`) plus `EMRTIDX2` binary snapshots capturing centroids and cluster buckets—cutting `4,096`-utterance `384`-dim lookup from `1.15 ms` to `169.04 µs` (`6.82x` speedup).
 - **Multi-Model Hot `ModelRegistry`:** Added `ModelRegistry` (`EMBEDROUTE_MODELS_CONFIG` JSON manifests), multi-model `GET /v1/models` enumeration, and per-request `"model"` routing (`404` / `NOT_FOUND` on unknown IDs) across `/v1/embeddings`, `/v1/rerank`, and gRPC `Embed`/`Rerank`.

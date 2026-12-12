@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use embedroute_core::{
-    BertConfig, BertWeights, ModernBertConfig, ModernBertWeights, NomicConfig, NomicWeights,
-    PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu,
-    matmul_bias_i8_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,
-    multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major, pack_i8_matrix_row_major,
-    rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
+    BertConfig, BertWeights, KV_PAGE_SIZE, ModernBertConfig, ModernBertWeights, NomicConfig,
+    NomicWeights, PagedBlockAllocator, PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu,
+    matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i8_cpu, matmul_cpu, max_abs_diff,
+    multi_head_attention_cpu, multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major,
+    pack_i8_matrix_row_major, paged_attention_cpu, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu,
+    vec_add_cpu,
 };
 use embedroute_gpu::{
     GpuBertModel, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel, WeightPrecision,
-    attention_gpu, attention_with_causal_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu,
-    matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
+    attention_gpu, attention_paged_gpu, attention_with_causal_gpu, gelu_gpu, layer_norm_gpu,
+    matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
     residual_layer_norm_gpu, residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu,
     swiglu_gpu, vec_add_gpu,
 };
@@ -1225,5 +1226,143 @@ fn modernbert_causal_and_bidirectional_match_cpu_golden() {
                 "modernbert (causal={is_causal}, pooling={pooling:?}) diff={diff}"
             );
         }
+    }
+}
+
+#[test]
+fn paged_attention_non_contiguous_blocks_and_prefix_sharing_match_cpu_golden() {
+    let ctx = shared_ctx();
+    let num_pages = 8_usize;
+    let num_heads = 4_usize;
+    let head_dim = 16_usize;
+    let hidden = num_heads * head_dim;
+    let page_stride = num_heads * KV_PAGE_SIZE * head_dim;
+
+    let mut alloc = PagedBlockAllocator::new(num_pages).unwrap();
+    let t0 = alloc.allocate_for_seq(10, 25).unwrap().to_vec();
+    let _shared = alloc.fork_prefix(10, 20, 1).unwrap().to_vec();
+    let t1 = alloc.allocate_for_seq(20, 19).unwrap().to_vec();
+    assert_eq!(t0[0], t1[0]);
+    assert_ne!(t0[1], t1[1]);
+
+    let (block_tables, max_blocks) = alloc.block_table_matrix(&[10, 20]).unwrap();
+    let context_lens = [25_u32, 19_u32];
+
+    let mut k_cache = vec![0.0_f32; num_pages * page_stride];
+    let mut v_cache = vec![0.0_f32; num_pages * page_stride];
+    for i in 0..k_cache.len() {
+        k_cache[i] = ((i % 29) as f32 - 14.0) * 0.05;
+        v_cache[i] = ((i % 19) as f32 - 9.0) * 0.07;
+    }
+    let q_data: Vec<f32> = (0..2 * hidden)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.08)
+        .collect();
+    let q = Tensor::from_slice(&q_data, vec![2, hidden]).unwrap();
+
+    let expected = paged_attention_cpu(
+        &q,
+        &k_cache,
+        &v_cache,
+        &block_tables,
+        &context_lens,
+        num_heads,
+        head_dim,
+        max_blocks,
+        KV_PAGE_SIZE,
+    )
+    .unwrap();
+    let actual = attention_paged_gpu(
+        &ctx,
+        &q,
+        &k_cache,
+        &v_cache,
+        &block_tables,
+        &context_lens,
+        num_heads,
+        head_dim,
+        max_blocks,
+    )
+    .unwrap();
+    let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "paged_attention diff={diff}");
+}
+
+#[test]
+fn ragged_varlen_skewed_batch_matches_cpu_golden_across_architectures() {
+    let ctx = shared_ctx();
+    let bcfg = BertConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_position_embeddings: 40,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let bbytes = synthetic_safetensors(&bcfg);
+    let bweights = BertWeights::from_safetensors_bytes(&bbytes, bcfg).unwrap();
+    let bgpu = GpuBertModel::from_weights(&ctx, &bweights).unwrap();
+
+    let long_ids: Vec<u32> = (0..32).map(|i| 2 + (i % 40)).collect();
+    let long_mask = vec![1_u32; 32];
+    let short_a = [3_u32, 7, 11, 0, 0];
+    let short_a_m = [1_u32, 1, 1, 0, 0];
+    let short_b = [5_u32, 9];
+    let short_b_m = [1_u32, 1];
+    let batch = [
+        (long_ids.as_slice(), long_mask.as_slice()),
+        (&short_a, &short_a_m),
+        (&short_b, &short_b_m),
+    ];
+
+    let cpu_b = bweights.forward_batch_cpu(&batch).unwrap();
+    let gpu_b = bgpu.forward_batch(&ctx, &batch).unwrap();
+    for (c, g) in cpu_b.iter().zip(gpu_b.iter()) {
+        assert!(max_abs_diff(c, g).unwrap() <= TOLERANCE);
+    }
+
+    let ncfg = NomicConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_seq_len: 40,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::Mean,
+    };
+    let nbytes = synthetic_nomic_safetensors(&ncfg);
+    let nweights = NomicWeights::from_safetensors_bytes(&nbytes, ncfg).unwrap();
+    let ngpu = GpuNomicModel::from_weights(&ctx, &nweights).unwrap();
+    let cpu_n = nweights.forward_batch_cpu(&batch).unwrap();
+    let gpu_n = ngpu.forward_batch(&ctx, &batch).unwrap();
+    for (c, g) in cpu_n.iter().zip(gpu_n.iter()) {
+        assert!(max_abs_diff(c, g).unwrap() <= TOLERANCE);
+    }
+
+    let mcfg = ModernBertConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        max_seq_len: 40,
+        norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        pooling: PoolingStrategy::LastToken,
+        is_causal: true,
+    };
+    let mbytes = synthetic_modernbert_safetensors(&mcfg);
+    let mweights = ModernBertWeights::from_safetensors_bytes(&mbytes, mcfg).unwrap();
+    let mgpu = GpuModernBertModel::from_weights(&ctx, &mweights).unwrap();
+    let cpu_m = mweights.forward_batch_cpu(&batch).unwrap();
+    let gpu_m = mgpu.forward_batch(&ctx, &batch).unwrap();
+    for (c, g) in cpu_m.iter().zip(gpu_m.iter()) {
+        assert!(max_abs_diff(c, g).unwrap() <= TOLERANCE);
     }
 }

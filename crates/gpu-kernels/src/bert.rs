@@ -60,25 +60,33 @@ pub(crate) struct PoolParams {
 const MAX_CHUNK_TOKENS: usize = 8192;
 pub(crate) const MAX_WG_1D: u32 = 65_535;
 
-pub(crate) struct PaddedBatch {
-    pub padded_ids: Vec<u32>,
-    pub padded_mask: Vec<u32>,
+pub(crate) struct VarlenBatch {
+    pub ids: Vec<u32>,
+    pub token_pos: Vec<u32>,
+    pub token_seq_idx: Vec<u32>,
+    pub cu_seqlens: Vec<u32>,
     pub batch_size: usize,
-    pub max_seq: usize,
+    pub total_tokens: usize,
 }
 
-pub(crate) fn pack_padded_batch(
+pub(crate) fn pack_varlen_batch(
     batch: &[(&[u32], &[u32])],
     max_seq_limit: usize,
     vocab_size: usize,
-) -> Result<PaddedBatch, GpuError> {
+) -> Result<VarlenBatch, GpuError> {
     if batch.is_empty() {
         return Err(
             CoreError::InvalidConfig("batch must contain at least one item".to_string()).into(),
         );
     }
-    let mut max_seq = 0_usize;
-    for &(ids, mask) in batch {
+    let batch_size = batch.len();
+    let mut ids_out = Vec::new();
+    let mut token_pos = Vec::new();
+    let mut token_seq_idx = Vec::new();
+    let mut cu_seqlens = Vec::with_capacity(batch_size + 1);
+    cu_seqlens.push(0);
+
+    for (b, &(ids, mask)) in batch.iter().enumerate() {
         if ids.is_empty() || mask.len() != ids.len() {
             return Err(CoreError::LengthMismatch {
                 left: ids.len(),
@@ -93,30 +101,40 @@ pub(crate) fn pack_padded_batch(
             ))
             .into());
         }
-        for &tok in ids {
+        let seq_u32 = u32::try_from(b).map_err(|_| GpuError::LengthOverflow(b))?;
+        let mut active = 0_usize;
+        for (t, (&tok, &m)) in ids.iter().zip(mask.iter()).enumerate() {
             if (tok as usize) >= vocab_size {
                 return Err(CoreError::InvalidConfig(format!(
                     "token id {tok} exceeds vocab_size {vocab_size}"
                 ))
                 .into());
             }
+            if m != 0 {
+                ids_out.push(tok);
+                token_pos.push(u32::try_from(t).map_err(|_| GpuError::LengthOverflow(t))?);
+                token_seq_idx.push(seq_u32);
+                active += 1;
+            }
         }
-        max_seq = max_seq.max(ids.len());
+        if active == 0 {
+            ids_out.push(ids[0]);
+            token_pos.push(0);
+            token_seq_idx.push(seq_u32);
+        }
+        let end =
+            u32::try_from(ids_out.len()).map_err(|_| GpuError::LengthOverflow(ids_out.len()))?;
+        cu_seqlens.push(end);
     }
-    let batch_size = batch.len();
-    let total = batch_size * max_seq;
-    let mut padded_ids = vec![0_u32; total];
-    let mut padded_mask = vec![0_u32; total];
-    for (b, &(ids, mask)) in batch.iter().enumerate() {
-        let base = b * max_seq;
-        padded_ids[base..base + ids.len()].copy_from_slice(ids);
-        padded_mask[base..base + mask.len()].copy_from_slice(mask);
-    }
-    Ok(PaddedBatch {
-        padded_ids,
-        padded_mask,
+
+    let total_tokens = ids_out.len();
+    Ok(VarlenBatch {
+        ids: ids_out,
+        token_pos,
+        token_seq_idx,
+        cu_seqlens,
         batch_size,
-        max_seq,
+        total_tokens,
     })
 }
 
@@ -132,16 +150,21 @@ where
             CoreError::InvalidConfig("batch must contain at least one item".to_string()).into(),
         );
     }
-    let max_seq = batch
-        .iter()
-        .map(|(ids, _)| ids.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let items_per_chunk = (MAX_CHUNK_TOKENS / max_seq).max(1);
     let mut out = Vec::with_capacity(batch.len());
-    for chunk in batch.chunks(items_per_chunk) {
-        out.extend(run_chunk(chunk)?);
+    let mut start = 0_usize;
+    while start < batch.len() {
+        let mut acc_tokens = 0_usize;
+        let mut end = start;
+        while end < batch.len() {
+            let item_tokens = batch[end].1.iter().filter(|&&m| m != 0).count().max(1);
+            if end > start && acc_tokens + item_tokens > MAX_CHUNK_TOKENS {
+                break;
+            }
+            acc_tokens += item_tokens;
+            end += 1;
+        }
+        out.extend(run_chunk(&batch[start..end])?);
+        start = end;
     }
     Ok(out)
 }
@@ -206,15 +229,15 @@ pub(crate) fn select_matmul_shader(
     }
 }
 
-pub(crate) fn select_attention_shader(
+pub(crate) fn select_varlen_attention_shader(
     ctx: &GpuContext,
     precision: WeightPrecision,
 ) -> wgpu::ShaderModuleDescriptor<'static> {
     match precision {
         WeightPrecision::F16Auto if ctx.supports_shader_f16 => {
-            wgpu::include_wgsl!("shaders/attention_hw_f16.wgsl")
+            wgpu::include_wgsl!("shaders/attention_hw_f16_varlen.wgsl")
         }
-        _ => wgpu::include_wgsl!("shaders/attention.wgsl"),
+        _ => wgpu::include_wgsl!("shaders/attention_varlen.wgsl"),
     }
 }
 
@@ -265,12 +288,12 @@ struct KernelCache {
 impl KernelCache {
     fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
-        let attn_shader = select_attention_shader(ctx, precision);
+        let attn_shader = select_varlen_attention_shader(ctx, precision);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
-                "embed-lookup",
-                wgpu::include_wgsl!("shaders/embed_lookup.wgsl"),
+                "embed-lookup-varlen",
+                wgpu::include_wgsl!("shaders/embed_lookup_varlen.wgsl"),
             ),
             layer_norm: CompiledKernel::new(
                 ctx,
@@ -283,12 +306,12 @@ impl KernelCache {
                 wgpu::include_wgsl!("shaders/residual_layer_norm.wgsl"),
             ),
             matmul_bias: CompiledKernel::new(ctx, "matmul-bias", matmul_shader),
-            attention: CompiledKernel::new(ctx, "attention", attn_shader),
+            attention: CompiledKernel::new(ctx, "attention-varlen", attn_shader),
             gelu: CompiledKernel::new(ctx, "gelu", wgpu::include_wgsl!("shaders/gelu.wgsl")),
             pool_l2: CompiledKernel::new(
                 ctx,
-                "pool-l2",
-                wgpu::include_wgsl!("shaders/pool_l2.wgsl"),
+                "pool-l2-varlen",
+                wgpu::include_wgsl!("shaders/pool_l2_varlen.wgsl"),
             ),
         }
     }
@@ -330,7 +353,9 @@ struct ScratchCache {
     capacity_tokens: usize,
     capacity_batch: usize,
     ids_buf: wgpu::Buffer,
-    mask_buf: wgpu::Buffer,
+    pos_buf: wgpu::Buffer,
+    seq_idx_buf: wgpu::Buffer,
+    cu_seqlens_buf: wgpu::Buffer,
     pooled_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     emb_params: wgpu::Buffer,
@@ -356,13 +381,16 @@ impl ScratchCache {
     ) -> Self {
         let hidden = model.config.hidden_size;
         let inter = model.config.intermediate_size;
-        let u32_bytes = (capacity_tokens * std::mem::size_of::<u32>()) as u64;
-        let hidden_bytes = (capacity_tokens * hidden * std::mem::size_of::<f32>()) as u64;
-        let inter_bytes = (capacity_tokens * inter * std::mem::size_of::<f32>()) as u64;
+        let u32_bytes = (capacity_tokens.max(1) * std::mem::size_of::<u32>()) as u64;
+        let cu_bytes = ((capacity_batch + 1) * std::mem::size_of::<u32>()) as u64;
+        let hidden_bytes = (capacity_tokens.max(1) * hidden * std::mem::size_of::<f32>()) as u64;
+        let inter_bytes = (capacity_tokens.max(1) * inter * std::mem::size_of::<f32>()) as u64;
         let pooled_bytes = (capacity_batch * hidden * std::mem::size_of::<f32>()) as u64;
 
         let ids_buf = buffer::storage_dst_buffer(ctx, "input-ids", u32_bytes);
-        let mask_buf = buffer::storage_dst_buffer(ctx, "attn-mask", u32_bytes);
+        let pos_buf = buffer::storage_dst_buffer(ctx, "token-pos", u32_bytes);
+        let seq_idx_buf = buffer::storage_dst_buffer(ctx, "token-seq", u32_bytes);
+        let cu_seqlens_buf = buffer::storage_dst_buffer(ctx, "cu-seqlens", cu_bytes);
         let hidden_a = buffer::storage_rw_buffer(ctx, "hidden-a", hidden_bytes);
         let hidden_b = buffer::storage_rw_buffer(ctx, "hidden-b", hidden_bytes);
         let q_buf = buffer::storage_rw_buffer(ctx, "q-buf", hidden_bytes);
@@ -433,6 +461,7 @@ impl ScratchCache {
             &[
                 &emb_params,
                 &ids_buf,
+                &pos_buf,
                 &model.word_embeddings,
                 &model.position_embeddings,
                 &model.token_type_embeddings,
@@ -473,7 +502,15 @@ impl ScratchCache {
                 attn: model.kernels.attention.bind(
                     ctx,
                     "attn",
-                    &[&attn_params, &q_buf, &k_buf, &v_buf, &mask_buf, &attn_buf],
+                    &[
+                        &attn_params,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        &cu_seqlens_buf,
+                        &seq_idx_buf,
+                        &attn_buf,
+                    ],
                 ),
                 attn_o: model.kernels.matmul_bias.bind(
                     ctx,
@@ -524,14 +561,16 @@ impl ScratchCache {
         let pool_bg = model.kernels.pool_l2.bind(
             ctx,
             "pool-l2",
-            &[&pool_params, &hidden_a, &mask_buf, &pooled_buf],
+            &[&pool_params, &hidden_a, &cu_seqlens_buf, &pooled_buf],
         );
 
         Self {
             capacity_tokens,
             capacity_batch,
             ids_buf,
-            mask_buf,
+            pos_buf,
+            seq_idx_buf,
+            cu_seqlens_buf,
             pooled_buf,
             staging_buf,
             emb_params,
@@ -732,19 +771,17 @@ impl GpuBertModel {
         ctx: &GpuContext,
         batch: &[(&[u32], &[u32])],
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        let padded = pack_padded_batch(
+        let varlen = pack_varlen_batch(
             batch,
             self.config
                 .max_position_embeddings
                 .saturating_sub(self.config.position_offset),
             self.config.vocab_size,
         )?;
-        let total_tokens_usize = padded.batch_size * padded.max_seq;
+        let total_tokens_usize = varlen.total_tokens;
 
-        let batch_len = u32::try_from(padded.batch_size)
-            .map_err(|_| GpuError::LengthOverflow(padded.batch_size))?;
-        let seq_len =
-            u32::try_from(padded.max_seq).map_err(|_| GpuError::LengthOverflow(padded.max_seq))?;
+        let batch_len = u32::try_from(varlen.batch_size)
+            .map_err(|_| GpuError::LengthOverflow(varlen.batch_size))?;
         let total_tokens = u32::try_from(total_tokens_usize)
             .map_err(|_| GpuError::LengthOverflow(total_tokens_usize))?;
         let hidden = u32::try_from(self.config.hidden_size)
@@ -755,11 +792,11 @@ impl GpuBertModel {
             .map_err(|_| GpuError::LengthOverflow(self.config.num_attention_heads))?;
         let head_dim = hidden / heads;
         let pooled_bytes =
-            (padded.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
+            (varlen.batch_size * self.config.hidden_size * std::mem::size_of::<f32>()) as u64;
 
         let mut guard = self.scratch.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let needs_alloc = guard.as_ref().is_none_or(|cache| {
-            cache.capacity_tokens < total_tokens_usize || cache.capacity_batch < padded.batch_size
+            cache.capacity_tokens < total_tokens_usize || cache.capacity_batch < varlen.batch_size
         });
         if needs_alloc {
             let cap_tokens = guard
@@ -769,17 +806,24 @@ impl GpuBertModel {
             let cap_batch = guard
                 .as_ref()
                 .map_or(0, |c| c.capacity_batch)
-                .max(padded.batch_size.next_power_of_two());
+                .max(varlen.batch_size.next_power_of_two());
             *guard = Some(ScratchCache::new(ctx, self, cap_tokens, cap_batch));
         }
         let cache = guard.as_ref().expect("scratch initialized");
 
         ctx.queue
-            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(&padded.padded_ids));
+            .write_buffer(&cache.ids_buf, 0, bytemuck::cast_slice(&varlen.ids));
+        ctx.queue
+            .write_buffer(&cache.pos_buf, 0, bytemuck::cast_slice(&varlen.token_pos));
         ctx.queue.write_buffer(
-            &cache.mask_buf,
+            &cache.seq_idx_buf,
             0,
-            bytemuck::cast_slice(&padded.padded_mask),
+            bytemuck::cast_slice(&varlen.token_seq_idx),
+        );
+        ctx.queue.write_buffer(
+            &cache.cu_seqlens_buf,
+            0,
+            bytemuck::cast_slice(&varlen.cu_seqlens),
         );
         let pos_offset = u32::try_from(self.config.position_offset)
             .map_err(|_| GpuError::LengthOverflow(self.config.position_offset))?;
@@ -787,7 +831,7 @@ impl GpuBertModel {
             &cache.emb_params,
             0,
             bytemuck::bytes_of(&U32PairParams {
-                a: seq_len,
+                a: total_tokens,
                 b: hidden,
                 _pad0: pos_offset,
                 _pad1: 0,
@@ -842,7 +886,7 @@ impl GpuBertModel {
             &cache.attn_params,
             0,
             bytemuck::bytes_of(&AttentionParams {
-                seq_len,
+                seq_len: total_tokens,
                 hidden_size: hidden,
                 num_heads: heads,
                 head_dim,
@@ -866,7 +910,7 @@ impl GpuBertModel {
             &cache.pool_params,
             0,
             bytemuck::bytes_of(&PoolParams {
-                seq_len,
+                seq_len: batch_len,
                 hidden_size: hidden,
                 pooling_mode: match self.config.pooling {
                     PoolingStrategy::Cls => 0,
@@ -877,7 +921,7 @@ impl GpuBertModel {
             }),
         );
 
-        let wg_emb = [(seq_len * hidden).div_ceil(WG_64), batch_len, 1];
+        let wg_emb = [hidden.div_ceil(WG_64), total_tokens, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_mm_hh = [
             hidden.div_ceil(TILE_SIZE),
@@ -928,7 +972,7 @@ impl GpuBertModel {
                 &mut encoder,
                 "attn",
                 &bgs.attn,
-                [seq_len, heads, batch_len],
+                [total_tokens, heads, 1],
             );
             self.kernels
                 .matmul_bias

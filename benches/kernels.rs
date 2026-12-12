@@ -197,6 +197,17 @@ fn bench_kernels(c: &mut Criterion) {
         group.bench_function("batch8_seq64_gpu_f16_packed", |bencher| {
             bencher.iter(|| gpu_f16.forward_batch(&ctx, black_box(&batch8)).unwrap());
         });
+        let short_ids = vec![3_u32; 8];
+        let short_mask = vec![1_u32; 8];
+        let long_ids = vec![2_u32; 128];
+        let long_mask = vec![1_u32; 128];
+        let mut skewed: Vec<(&[u32], &[u32])> = vec![(long_ids.as_slice(), long_mask.as_slice())];
+        for _ in 0..7 {
+            skewed.push((short_ids.as_slice(), short_mask.as_slice()));
+        }
+        group.bench_function("skewed_varlen_batch8_gpu_f16", |bencher| {
+            bencher.iter(|| gpu_f16.forward_batch(&ctx, black_box(&skewed)).unwrap());
+        });
         group.finish();
 
         let cfg_768 = BertConfig {

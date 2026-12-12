@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v2.0.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v2.1.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,7 +24,7 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v2.0.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v2.1.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe |
 | **Tokenizer runtime** | C++ `tokenizers` / Oniguruma bindings | Pure-Rust `WordPiece`, `BPE`, and `Unigram` Viterbi |
@@ -70,7 +70,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic)
 | Crate | Purpose |
 | --- | --- |
 | `embedroute-core` ([crates/core](crates/core)) | Contiguous `Tensor` storage, WordPiece/BPE/Unigram tokenizers, HuggingFace `config.json` + `safetensors` (`F32`/`BF16`/`F16`) loaders, Q8/F16 packers, and CPU golden ops |
-| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `23` portable WGSL shaders (KV-tiled FlashAttention + causal mask, `SHADER_F16` attention, `RMSNorm`, fused residual+LayerNorm/RMSNorm & `split_qkv_rope`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), `GpuBertModel`/`GpuNomicModel`/`GpuModernBertModel`, and `naga` validation |
+| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context, `30` portable WGSL shaders (ragged `cu_seqlens` varlen FlashAttention, `PagedAttention` KV block kernel, `SHADER_F16` attention, `RMSNorm`, fused residual+LayerNorm/RMSNorm & `split_qkv_rope`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), `GpuBertModel`/`GpuNomicModel`/`GpuModernBertModel`, and `naga` validation |
 | `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, spherical K-Means `IVF` clustering, query/document prefixes, and `EMRTIDX1`/`EMRTIDX2` persistent binary route indexes |
 | `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, pipelined pre-tokenization `TokenBatcher`, multi-model `ModelRegistry`, `HotRouter`, Prometheus metrics, auth/backpressure guards, and CLI subcommands |
 | `embedroute-benches` ([benches](benches)) | `criterion` benchmarks comparing CPU golden references vs `wgpu` and router lookups |
@@ -176,7 +176,8 @@ embedroute-server serve         # Run dual HTTP + gRPC server (default)
 | `EMBEDROUTE_POOLING` | Architecture default | Override pooling strategy: `cls`, `mean`, or `last_token` |
 | `EMBEDROUTE_BACKEND` | GPU (`wgpu`) | Set `cpu` to force CPU golden fallback |
 | `EMBEDROUTE_MAX_SEQ_LEN` | `128` | Maximum tokenized sequence length |
-| `EMBEDROUTE_BATCH_MAX_SIZE` | `32` | Micro-batch coalescing limit (`<= 1` disables) |
+| `EMBEDROUTE_BATCH_MAX_SIZE` | `32` | Micro-batch coalescing item limit (`<= 1` disables) |
+| `EMBEDROUTE_BATCH_MAX_TOKENS` | `4096` | Token-budgeted continuous batching limit per GPU step |
 | `EMBEDROUTE_BATCH_WINDOW_MS` | `2` | Micro-batch collection window in milliseconds |
 | `EMBEDROUTE_QUERY_PREFIX` | — | Optional prefix applied to route query embeddings (`"search_query: "`) |
 | `EMBEDROUTE_DOC_PREFIX` | — | Optional prefix applied to indexed route utterances (`"search_document: "`) |
@@ -230,7 +231,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Validate all `23` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
+Validate all `30` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
 
 ```bash
 cargo install naga-cli --locked --version 31.0.1

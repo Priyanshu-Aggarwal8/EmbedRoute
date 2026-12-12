@@ -283,15 +283,25 @@ impl BertEmbedder {
         }
     }
 
-    pub fn with_micro_batching(mut self, max_batch_items: usize, window_ms: u64) -> Self {
+    pub fn with_micro_batching(self, max_batch_items: usize, window_ms: u64) -> Self {
+        self.with_continuous_batching(max_batch_items, 4096, window_ms)
+    }
+
+    pub fn with_continuous_batching(
+        mut self,
+        max_batch_items: usize,
+        max_batch_tokens: usize,
+        window_ms: u64,
+    ) -> Self {
         if max_batch_items <= 1 {
             self.batcher = None;
             return self;
         }
         let engine = self.engine.clone();
         let stats = self.stats.clone();
-        self.batcher = Some(TokenBatcher::with_tokenizer(
+        self.batcher = Some(TokenBatcher::with_tokenizer_and_budget(
             max_batch_items,
+            max_batch_tokens.max(self.max_seq_len),
             Duration::from_millis(window_ms),
             stats,
             self.tokenizer.clone(),
