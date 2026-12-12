@@ -1,8 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use embedroute_core::{BertWeights, ModelWeights, NomicWeights, Tokenizer};
-use embedroute_gpu::{GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision};
+use embedroute_core::{
+    BertWeights, ModelWeights, ModernBertWeights, NomicWeights, RerankHead, TokenBatch, Tokenizer,
+};
+use embedroute_gpu::{
+    GpuBertModel, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel, WeightPrecision,
+};
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
 use crate::batcher::{AtomicEmbedStats, BatcherStats, TokenBatcher};
@@ -22,6 +26,8 @@ enum ComputeEngine {
     BertCpu(Box<BertWeights>),
     NomicGpu(Box<(Arc<GpuContext>, GpuNomicModel)>),
     NomicCpu(Box<NomicWeights>),
+    ModernBertGpu(Box<(Arc<GpuContext>, GpuModernBertModel)>),
+    ModernBertCpu(Box<ModernBertWeights>),
 }
 
 impl ComputeEngine {
@@ -41,6 +47,13 @@ impl ComputeEngine {
             ComputeEngine::NomicCpu(weights) => {
                 weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
             }
+            ComputeEngine::ModernBertGpu(inner) => {
+                let (ctx, model) = &**inner;
+                model.forward_batch(ctx, slices).map_err(|e| e.to_string())
+            }
+            ComputeEngine::ModernBertCpu(weights) => {
+                weights.forward_batch_cpu(slices).map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -55,6 +68,7 @@ pub struct BertEmbedder {
     adapter_name: String,
     backend_kind: &'static str,
     engine: Arc<ComputeEngine>,
+    rerank_head: Option<RerankHead>,
     stats: Arc<AtomicEmbedStats>,
     batcher: Option<TokenBatcher>,
 }
@@ -158,6 +172,7 @@ impl BertEmbedder {
                         adapter_name,
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::BertGpu(Box::new((Arc::new(ctx), model)))),
+                        rerank_head: None,
                         stats,
                         batcher: None,
                     });
@@ -172,6 +187,7 @@ impl BertEmbedder {
                     adapter_name: "cpu-golden".to_string(),
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::BertCpu(bert)),
+                    rerank_head: None,
                     stats,
                     batcher: None,
                 })
@@ -196,6 +212,7 @@ impl BertEmbedder {
                         adapter_name,
                         backend_kind: "gpu",
                         engine: Arc::new(ComputeEngine::NomicGpu(Box::new((Arc::new(ctx), model)))),
+                        rerank_head: None,
                         stats,
                         batcher: None,
                     });
@@ -210,6 +227,55 @@ impl BertEmbedder {
                     adapter_name: "cpu-golden".to_string(),
                     backend_kind: "cpu",
                     engine: Arc::new(ComputeEngine::NomicCpu(nomic)),
+                    rerank_head: None,
+                    stats,
+                    batcher: None,
+                })
+            }
+            ModelWeights::ModernBert(mb) => {
+                let dim = mb.config.hidden_size;
+                let arch = if mb.config.is_causal {
+                    "causal_decoder"
+                } else {
+                    "modernbert"
+                };
+                if !force_cpu
+                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(model) =
+                        GpuModernBertModel::from_weights_with_precision(&ctx, &mb, precision)
+                {
+                    let adapter_name =
+                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
+                    let precision_str = resolve_precision(&ctx);
+                    return Ok(Self {
+                        tokenizer,
+                        max_seq_len,
+                        dim,
+                        arch,
+                        precision: precision_str,
+                        model_name,
+                        adapter_name,
+                        backend_kind: "gpu",
+                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((
+                            Arc::new(ctx),
+                            model,
+                        )))),
+                        rerank_head: None,
+                        stats,
+                        batcher: None,
+                    });
+                }
+                Ok(Self {
+                    tokenizer,
+                    max_seq_len,
+                    dim,
+                    arch,
+                    precision: "f32",
+                    model_name,
+                    adapter_name: "cpu-golden".to_string(),
+                    backend_kind: "cpu",
+                    engine: Arc::new(ComputeEngine::ModernBertCpu(mb)),
+                    rerank_head: None,
                     stats,
                     batcher: None,
                 })
@@ -261,7 +327,10 @@ impl BertEmbedder {
         match &*self.engine {
             ComputeEngine::BertGpu(inner) => Some(&inner.0),
             ComputeEngine::NomicGpu(inner) => Some(&inner.0),
-            ComputeEngine::BertCpu(_) | ComputeEngine::NomicCpu(_) => None,
+            ComputeEngine::ModernBertGpu(inner) => Some(&inner.0),
+            ComputeEngine::BertCpu(_)
+            | ComputeEngine::NomicCpu(_)
+            | ComputeEngine::ModernBertCpu(_) => None,
         }
     }
 
@@ -276,11 +345,97 @@ impl BertEmbedder {
             .map(|s| Arc::new(GpuMatrixScorer(s)) as Arc<dyn MatrixScorer>)
     }
 
+    pub fn with_rerank_head(mut self, head: RerankHead) -> Self {
+        self.rerank_head = Some(head);
+        self
+    }
+
+    pub fn has_rerank_head(&self) -> bool {
+        self.rerank_head.is_some()
+    }
+
     pub fn count_tokens(&self, text: &str) -> usize {
         self.tokenizer
             .encode(text, self.max_seq_len)
             .input_ids
             .len()
+    }
+
+    pub fn count_pair_tokens(&self, query: &str, document: &str) -> usize {
+        self.tokenizer
+            .encode_pair(query, document, self.max_seq_len)
+            .input_ids
+            .len()
+    }
+
+    fn embed_tokenized(&self, tokenized: Vec<TokenBatch>) -> Result<Vec<Vec<f32>>, RouterError> {
+        if tokenized.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(batcher) = &self.batcher {
+            return batcher.submit(tokenized).map_err(RouterError::EmbedFailed);
+        }
+
+        let slices: Vec<(&[u32], &[u32])> = tokenized
+            .iter()
+            .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
+            .collect();
+        let start = Instant::now();
+        let out = self
+            .engine
+            .run_batch(&slices)
+            .map_err(RouterError::EmbedFailed)?;
+        self.stats.record(out.len(), start.elapsed());
+        Ok(out)
+    }
+
+    pub fn rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_n: Option<usize>,
+    ) -> Result<Vec<(usize, f32)>, RouterError> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ranked: Vec<(usize, f32)> = if let Some(head) = &self.rerank_head {
+            let pairs: Vec<TokenBatch> = documents
+                .iter()
+                .map(|doc| self.tokenizer.encode_pair(query, doc, self.max_seq_len))
+                .collect();
+            let embeddings = self.embed_tokenized(pairs)?;
+            embeddings
+                .iter()
+                .enumerate()
+                .map(|(idx, emb)| {
+                    head.score_embedding(emb)
+                        .map(|s| (idx, s))
+                        .map_err(|e| RouterError::EmbedFailed(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut texts = Vec::with_capacity(documents.len() + 1);
+            texts.push(query);
+            for doc in documents {
+                texts.push(doc.as_str());
+            }
+            let embeddings = self.embed_batch(&texts)?;
+            let q_vec = &embeddings[0];
+            embeddings[1..]
+                .iter()
+                .enumerate()
+                .map(|(idx, doc_vec)| {
+                    let dot: f32 = q_vec.iter().zip(doc_vec.iter()).map(|(a, b)| a * b).sum();
+                    (idx, ((dot + 1.0) * 0.5).clamp(0.0, 1.0))
+                })
+                .collect()
+        };
+
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if let Some(limit) = top_n {
+            ranked.truncate(limit);
+        }
+        Ok(ranked)
     }
 }
 
@@ -304,21 +459,6 @@ impl TextEmbedder for BertEmbedder {
             .iter()
             .map(|text| self.tokenizer.encode(text, self.max_seq_len))
             .collect();
-
-        if let Some(batcher) = &self.batcher {
-            return batcher.submit(tokenized).map_err(RouterError::EmbedFailed);
-        }
-
-        let slices: Vec<(&[u32], &[u32])> = tokenized
-            .iter()
-            .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
-            .collect();
-        let start = Instant::now();
-        let out = self
-            .engine
-            .run_batch(&slices)
-            .map_err(RouterError::EmbedFailed)?;
-        self.stats.record(out.len(), start.elapsed());
-        Ok(out)
+        self.embed_tokenized(tokenized)
     }
 }

@@ -48,6 +48,11 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             Some(PoolingStrategy::Cls)
         } else if v.eq_ignore_ascii_case("mean") {
             Some(PoolingStrategy::Mean)
+        } else if v.eq_ignore_ascii_case("last_token")
+            || v.eq_ignore_ascii_case("last-token")
+            || v.eq_ignore_ascii_case("last")
+        {
+            Some(PoolingStrategy::LastToken)
         } else {
             None
         }

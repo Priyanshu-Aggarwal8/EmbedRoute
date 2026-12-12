@@ -25,9 +25,11 @@ fn main(
     let out_base = wid.x * params.hidden_size;
 
     var active_count: u32 = 0u;
+    var last_idx: u32 = 0u;
     for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {
         if (mask[mask_base + t] != 0u) {
             active_count = active_count + 1u;
+            last_idx = t;
         }
     }
     let inv_count = 1.0 / f32(max(active_count, 1u));
@@ -37,6 +39,8 @@ fn main(
         var val: f32 = 0.0;
         if (params.pooling_mode == 0u) {
             val = hidden[hidden_base + d];
+        } else if (params.pooling_mode == 2u) {
+            val = hidden[hidden_base + last_idx * params.hidden_size + d];
         } else {
             var sum: f32 = 0.0;
             for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {

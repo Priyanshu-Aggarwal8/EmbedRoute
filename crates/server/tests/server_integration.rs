@@ -4,7 +4,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use embedroute_core::{
-    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, WordPieceTokenizer,
+    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, RerankHead,
+    WordPieceTokenizer,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{
@@ -16,7 +17,7 @@ use embedroute_server::grpc::{
     GrpcHealthResponse, GrpcHealthService, GrpcRouteBatchRequest, GrpcRouteBatchResponse,
     GrpcRouteRequest, JsonCodec, pb,
 };
-use embedroute_server::http::{AppState, EmbeddingsResponse, build_http_router};
+use embedroute_server::http::{AppState, EmbeddingsResponse, RerankResponse, build_http_router};
 use embedroute_server::{ServerRuntime, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
@@ -984,5 +985,111 @@ async fn readyz_base64_request_id_bearer_auth_backpressure_and_grpc_health_work(
     assert_eq!(pb_batch.decisions[0].route, "billing");
     assert_eq!(pb_batch.decisions[1].route, "compute");
 
+    client.ready().await.unwrap();
+    let mut pb_rerank_req = tonic::Request::new(pb::RerankRequest {
+        query: "gpu shader".to_string(),
+        documents: vec![
+            "billing invoice".to_string(),
+            "gpu shader".to_string(),
+            "billing".to_string(),
+        ],
+        top_n: 2,
+        return_documents: true,
+        model: String::new(),
+    });
+    pb_rerank_req
+        .metadata_mut()
+        .insert("authorization", "Bearer test-secret".parse().unwrap());
+    let pb_rerank: pb::RerankResponse = client
+        .unary(
+            pb_rerank_req,
+            PathAndQuery::from_static("/embedroute.v1.EmbedRouteService/Rerank"),
+            ProstCodec::<pb::RerankRequest, pb::RerankResponse>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pb_rerank.results.len(), 2);
+    assert_eq!(pb_rerank.results[0].index, 1);
+    assert_eq!(pb_rerank.results[0].document.as_deref(), Some("gpu shader"));
+    assert!(pb_rerank.results[0].relevance_score >= pb_rerank.results[1].relevance_score);
+
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn http_rerank_endpoint_supports_cross_encoder_head_and_biencoder_fallback() {
+    let cfg = BertConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Cls,
+        position_offset: 0,
+    };
+    let bytes = synthetic_bert_bytes(&cfg);
+    let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nbilling\ninvoice\ngpu\nshader\n";
+    let tokenizer = Arc::new(WordPieceTokenizer::from_vocab_str(vocab).unwrap());
+
+    let bi_embedder = Arc::new(
+        BertEmbedder::from_weights(weights.clone(), tokenizer.clone(), 16, "rerank-bi", true)
+            .unwrap(),
+    );
+    let head = RerankHead::from_linear(vec![0.5_f32; 16], 0.1).unwrap();
+    let cross_embedder = Arc::new(
+        BertEmbedder::from_weights(weights, tokenizer, 16, "rerank-cross", true)
+            .unwrap()
+            .with_rerank_head(head),
+    );
+    assert!(cross_embedder.has_rerank_head());
+
+    let routes = vec![RouteDefinition {
+        name: "billing".to_string(),
+        utterances: vec!["billing invoice".to_string()],
+        threshold: 0.5,
+    }];
+    let router = Arc::new(
+        SemanticRouter::new(cross_embedder.clone(), routes, RouterConfig::default()).unwrap(),
+    );
+    let app = build_http_router(AppState::new(router, cross_embedder));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/rerank")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "query": "gpu shader",
+                "documents": ["billing invoice", "gpu shader"],
+                "top_n": 2,
+                "return_documents": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed: RerankResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.model, "rerank-cross");
+    assert_eq!(parsed.results.len(), 2);
+    assert!(parsed.results[0].relevance_score >= parsed.results[1].relevance_score);
+    assert!(parsed.results[0].document.is_some());
+
+    let bi_ranked = bi_embedder
+        .rerank(
+            "gpu shader",
+            &["billing invoice".to_string(), "gpu shader".to_string()],
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(bi_ranked.len(), 1);
+    assert_eq!(bi_ranked[0].0, 1);
 }

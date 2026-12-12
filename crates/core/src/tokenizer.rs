@@ -13,6 +13,7 @@ pub struct TokenBatch {
 
 pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str, max_len: usize) -> TokenBatch;
+    fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch;
 }
 
 #[derive(Debug, Clone)]
@@ -128,37 +129,86 @@ impl WordPieceTokenizer {
         }
         ids
     }
+
+    fn content_ids(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for word in self.split_basic_tokens(text) {
+            ids.extend(self.tokenize_word(&word));
+        }
+        ids
+    }
+}
+
+fn wrap_pair_tokens(
+    bos_id: Option<u32>,
+    sep_id: Option<u32>,
+    pad_id: u32,
+    unk_id: u32,
+    mut q_ids: Vec<u32>,
+    mut d_ids: Vec<u32>,
+    max_len: usize,
+) -> TokenBatch {
+    let special = usize::from(bos_id.is_some()) + 2 * usize::from(sep_id.is_some());
+    if max_len < special.max(1) {
+        return TokenBatch {
+            input_ids: vec![pad_id; max_len],
+            attention_mask: vec![0; max_len],
+        };
+    }
+    let budget = max_len - special;
+    while q_ids.len() + d_ids.len() > budget {
+        if d_ids.len() >= q_ids.len() && !d_ids.is_empty() {
+            d_ids.pop();
+        } else if !q_ids.is_empty() {
+            q_ids.pop();
+        } else {
+            break;
+        }
+    }
+    let mut ids = Vec::with_capacity(max_len);
+    if let Some(bos) = bos_id {
+        ids.push(bos);
+    }
+    ids.extend(q_ids);
+    if let Some(sep) = sep_id {
+        ids.push(sep);
+    }
+    ids.extend(d_ids);
+    if let Some(sep) = sep_id {
+        ids.push(sep);
+    }
+    if ids.is_empty() {
+        ids.push(unk_id);
+    }
+    let real_len = ids.len();
+    TokenBatch {
+        input_ids: ids,
+        attention_mask: vec![1_u32; real_len],
+    }
 }
 
 impl Tokenizer for WordPieceTokenizer {
     fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
-        if max_len < 2 {
-            return TokenBatch {
-                input_ids: vec![self.pad_id; max_len],
-                attention_mask: vec![0; max_len],
-            };
-        }
+        wrap_with_special_tokens(
+            Some(self.cls_id),
+            Some(self.sep_id),
+            self.pad_id,
+            self.unk_id,
+            self.content_ids(text),
+            max_len,
+        )
+    }
 
-        let mut ids = Vec::with_capacity(max_len);
-        ids.push(self.cls_id);
-        for word in self.split_basic_tokens(text) {
-            for sub_id in self.tokenize_word(&word) {
-                if ids.len() + 1 >= max_len {
-                    break;
-                }
-                ids.push(sub_id);
-            }
-            if ids.len() + 1 >= max_len {
-                break;
-            }
-        }
-        ids.push(self.sep_id);
-
-        let real_len = ids.len();
-        TokenBatch {
-            input_ids: ids,
-            attention_mask: vec![1_u32; real_len],
-        }
+    fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch {
+        wrap_pair_tokens(
+            Some(self.cls_id),
+            Some(self.sep_id),
+            self.pad_id,
+            self.unk_id,
+            self.content_ids(query),
+            self.content_ids(document),
+            max_len,
+        )
     }
 }
 
@@ -296,36 +346,36 @@ fn wrap_with_special_tokens(
     }
 }
 
-impl Tokenizer for BpeTokenizer {
-    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
-        let reserved = usize::from(self.bos_id.is_some()) + usize::from(self.eos_id.is_some());
-        if max_len < reserved.max(1) {
-            return TokenBatch {
-                input_ids: vec![self.pad_id; max_len],
-                attention_mask: vec![0; max_len],
-            };
-        }
-
-        let content_limit = max_len - reserved;
+impl BpeTokenizer {
+    fn content_ids(&self, text: &str) -> Vec<u32> {
         let mut content = Vec::new();
         for piece in self.split_pieces(text) {
-            for id in self.encode_piece(&piece) {
-                if content.len() >= content_limit {
-                    break;
-                }
-                content.push(id);
-            }
-            if content.len() >= content_limit {
-                break;
-            }
+            content.extend(self.encode_piece(&piece));
         }
+        content
+    }
+}
 
+impl Tokenizer for BpeTokenizer {
+    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
         wrap_with_special_tokens(
             self.bos_id,
             self.eos_id,
             self.pad_id,
             self.unk_id,
-            content,
+            self.content_ids(text),
+            max_len,
+        )
+    }
+
+    fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch {
+        wrap_pair_tokens(
+            self.bos_id,
+            self.eos_id,
+            self.pad_id,
+            self.unk_id,
+            self.content_ids(query),
+            self.content_ids(document),
             max_len,
         )
     }
@@ -391,10 +441,8 @@ impl UnigramTokenizer {
         rev.reverse();
         rev
     }
-}
 
-impl Tokenizer for UnigramTokenizer {
-    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
+    fn content_ids(&self, text: &str) -> Vec<u32> {
         let normalized = if self.lowercase {
             text.to_lowercase()
         } else {
@@ -404,16 +452,31 @@ impl Tokenizer for UnigramTokenizer {
         for raw_word in normalized.split_whitespace() {
             let sp_word = format!("\u{2581}{raw_word}");
             content.extend(self.encode_word(&sp_word));
-            if content.len() >= max_len {
-                break;
-            }
         }
+        content
+    }
+}
+
+impl Tokenizer for UnigramTokenizer {
+    fn encode(&self, text: &str, max_len: usize) -> TokenBatch {
         wrap_with_special_tokens(
             self.bos_id,
             self.eos_id,
             self.pad_id,
             self.unk_id,
-            content,
+            self.content_ids(text),
+            max_len,
+        )
+    }
+
+    fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch {
+        wrap_pair_tokens(
+            self.bos_id,
+            self.eos_id,
+            self.pad_id,
+            self.unk_id,
+            self.content_ids(query),
+            self.content_ids(document),
             max_len,
         )
     }
@@ -432,6 +495,14 @@ impl Tokenizer for AnyTokenizer {
             Self::WordPiece(t) => t.encode(text, max_len),
             Self::Bpe(t) => t.encode(text, max_len),
             Self::Unigram(t) => t.encode(text, max_len),
+        }
+    }
+
+    fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> TokenBatch {
+        match self {
+            Self::WordPiece(t) => t.encode_pair(query, document, max_len),
+            Self::Bpe(t) => t.encode_pair(query, document, max_len),
+            Self::Unigram(t) => t.encode_pair(query, document, max_len),
         }
     }
 }
@@ -684,6 +755,13 @@ mod tests {
         let batch = tok.encode("Playing!", 16);
         assert_eq!(batch.input_ids, vec![2, 4, 5, 6, 3]);
         assert_eq!(batch.attention_mask, vec![1, 1, 1, 1, 1]);
+
+        let pair = tok.encode_pair("play", "playing", 7);
+        assert_eq!(pair.input_ids, vec![2, 4, 3, 4, 5, 3]);
+        assert_eq!(pair.attention_mask, vec![1, 1, 1, 1, 1, 1]);
+
+        let truncated = tok.encode_pair("playing play", "playing!", 7);
+        assert_eq!(truncated.input_ids.len(), 7);
     }
 
     #[test]

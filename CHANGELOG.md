@@ -2,6 +2,10 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [1.2.0] - 2026-12-12
+- **ModernBERT & Causal Decoder Embeddings (`RMSNorm` + `LastToken` Pooling):** Added `rms_norm_cpu`, `rms_norm.wgsl`, `residual_rms_norm.wgsl`, `PoolingStrategy::LastToken` (`pool_l2.wgsl` mode `2`, `EMBEDROUTE_POOLING=last_token`), `AttentionParams.is_causal` lower-triangular masking (`attention.wgsl` & `attention_hw_f16.wgsl`), and `ModelConfig::ModernBert` (`modernbert`, `qwen2`, `qwen3`, `llama`, `mistral` HF auto-detection + full `F32`/`F16`/`I8` GPU backend).
+- **Cross-Encoder Reranking (`/v1/rerank` + gRPC `Rerank`):** Added `Tokenizer::encode_pair` across WordPiece/BPE/Unigram tokenizers, `RerankHead` safetensors classifier auto-loading (`classifier.*` / `classifier.out_proj.*`) with bi-encoder cosine fallback, HTTP `POST /v1/rerank`, and gRPC `EmbedRouteService/Rerank` (`HybridCodec` Protobuf + JSON).
+
 ## [1.1.0] - 2026-12-12
 - **Native Binary Protobuf gRPC Codec:** Added `prost` Protobuf wire messages matching `proto/embedroute.proto` and a streaming `HybridCodec` in `embedroute-server` supporting both binary `application/grpc+proto` clients and JSON `application/grpc` clients simultaneously across `Embed`, `Route`, `RouteBatch`, and `/grpc.health.v1.Health/Check`.
 - **WGSL Kernel Fusion & FP16 Workgroup Attention:** Added `residual_layer_norm.wgsl` (fusing residual add + LayerNorm across BERT & Nomic transformer blocks), `split_qkv.wgsl` and `split_qkv_rope.wgsl` (fusing Nomic `Wqkv` split + RoPE), and `attention_hw_f16.wgsl` (`enable f16;` KV workgroup staging for `F16Auto`), expanding the shader suite to `21` `naga`-validated WGSL kernels.

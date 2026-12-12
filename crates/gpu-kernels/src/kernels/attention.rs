@@ -10,6 +10,10 @@ pub struct AttentionParams {
     pub hidden_size: u32,
     pub num_heads: u32,
     pub head_dim: u32,
+    pub is_causal: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 pub fn attention_gpu(
@@ -19,6 +23,18 @@ pub fn attention_gpu(
     v: &Tensor,
     attention_mask: &[u32],
     num_heads: usize,
+) -> Result<Tensor, GpuError> {
+    attention_with_causal_gpu(ctx, q, k, v, attention_mask, num_heads, false)
+}
+
+pub fn attention_with_causal_gpu(
+    ctx: &GpuContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attention_mask: &[u32],
+    num_heads: usize,
+    is_causal: bool,
 ) -> Result<Tensor, GpuError> {
     let (seq_len_usize, hidden_usize) = q.dims_2d()?;
     if k.dims_2d()? != (seq_len_usize, hidden_usize)
@@ -70,6 +86,10 @@ pub fn attention_gpu(
             hidden_size,
             num_heads: heads,
             head_dim,
+            is_causal: u32::from(is_causal),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         },
     );
     let q_buf = buffer::storage_read_f32(ctx, "attn-q", slice);

@@ -168,12 +168,51 @@ pub fn layer_norm_cpu(
     Tensor::new(out, x.shape().clone())
 }
 
+pub fn rms_norm_cpu(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor, CoreError> {
+    let (rows, cols) = x.dims_2d()?;
+    let w_len = weight.dims_1d()?;
+    if w_len != cols {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols,
+            actual: w_len,
+        });
+    }
+
+    let data = x.as_slice();
+    let w = weight.as_slice();
+    let mut out = vec![0.0_f32; rows * cols];
+    let inv_cols = 1.0 / (cols as f32);
+
+    for r in 0..rows {
+        let row_in = &data[r * cols..(r + 1) * cols];
+        let row_out = &mut out[r * cols..(r + 1) * cols];
+        let sq_mean = row_in.iter().map(|&v| v * v).sum::<f32>() * inv_cols;
+        let inv_rms = 1.0 / (sq_mean + eps).sqrt();
+        for c in 0..cols {
+            row_out[c] = row_in[c] * inv_rms * w[c];
+        }
+    }
+
+    Tensor::new(out, x.shape().clone())
+}
+
 pub fn multi_head_attention_cpu(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     attention_mask: &[u32],
     num_heads: usize,
+) -> Result<Tensor, CoreError> {
+    multi_head_attention_with_causal_cpu(q, k, v, attention_mask, num_heads, false)
+}
+
+pub fn multi_head_attention_with_causal_cpu(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attention_mask: &[u32],
+    num_heads: usize,
+    is_causal: bool,
 ) -> Result<Tensor, CoreError> {
     let (seq_len, hidden) = q.dims_2d()?;
     if k.dims_2d()? != (seq_len, hidden) || v.dims_2d()? != (seq_len, hidden) {
@@ -206,7 +245,7 @@ pub fn multi_head_attention_cpu(
             let mut scores = vec![f32::NEG_INFINITY; seq_len];
             let q_row = &q_data[qi * hidden + head_offset..qi * hidden + head_offset + head_dim];
             for ki in 0..seq_len {
-                if attention_mask[ki] == 0 {
+                if attention_mask[ki] == 0 || (is_causal && ki > qi) {
                     continue;
                 }
                 let k_row =
@@ -570,6 +609,17 @@ mod tests {
         let y = layer_norm_cpu(&x, &gamma, &beta, 1e-5).unwrap();
         let mean = y.as_slice().iter().sum::<f32>() / 4.0;
         assert!((mean - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rms_norm_cpu_normalizes_by_root_mean_square() {
+        let x = Tensor::from_slice(&[3.0, 4.0, 0.0, 0.0], vec![2, 2]).unwrap();
+        let w = Tensor::from_slice(&[1.0, 2.0], vec![2]).unwrap();
+        let y = rms_norm_cpu(&x, &w, 1e-5).unwrap();
+        let rms = (12.5_f32 + 1e-5).sqrt();
+        assert!((y.as_slice()[0] - 3.0 / rms).abs() < 1e-5);
+        assert!((y.as_slice()[1] - 8.0 / rms).abs() < 1e-5);
+        assert!(y.as_slice()[2].abs() < 1e-6);
     }
 
     #[test]

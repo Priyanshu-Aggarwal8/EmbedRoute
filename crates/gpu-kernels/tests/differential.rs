@@ -2,16 +2,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use embedroute_core::{
-    BertConfig, BertWeights, NomicConfig, NomicWeights, PoolingStrategy, Tensor, gelu_cpu,
-    layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i8_cpu, matmul_cpu,
-    max_abs_diff, multi_head_attention_cpu, pack_f16_matrix_row_major, pack_i8_matrix_row_major,
-    rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
+    BertConfig, BertWeights, ModernBertConfig, ModernBertWeights, NomicConfig, NomicWeights,
+    PoolingStrategy, Tensor, gelu_cpu, layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu,
+    matmul_bias_i8_cpu, matmul_cpu, max_abs_diff, multi_head_attention_cpu,
+    multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major, pack_i8_matrix_row_major,
+    rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
-    GpuBertModel, GpuContext, GpuCosineScorer, GpuNomicModel, WeightPrecision, attention_gpu,
-    gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
-    matmul_bias_i8_gpu, matmul_gpu, residual_layer_norm_gpu, rope_gpu, softmax_gpu, swiglu_gpu,
-    vec_add_gpu,
+    GpuBertModel, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel, WeightPrecision,
+    attention_gpu, attention_with_causal_gpu, gelu_gpu, layer_norm_gpu, matmul_bias_f16_gpu,
+    matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i8_gpu, matmul_gpu,
+    residual_layer_norm_gpu, residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu,
+    swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -357,7 +359,11 @@ fn synthetic_safetensors(config: &BertConfig) -> Vec<u8> {
 fn bert_forward_matches_cpu_golden_from_safetensors() {
     let ctx = shared_ctx();
 
-    for pooling in [PoolingStrategy::Cls, PoolingStrategy::Mean] {
+    for pooling in [
+        PoolingStrategy::Cls,
+        PoolingStrategy::Mean,
+        PoolingStrategy::LastToken,
+    ] {
         let cfg = BertConfig {
             vocab_size: 64,
             hidden_size: 32,
@@ -1032,5 +1038,192 @@ fn residual_layer_norm_matches_cpu_golden() {
             diff <= TOLERANCE,
             "residual_layer_norm ({rows}, {cols}): diff={diff} > {TOLERANCE}"
         );
+    }
+}
+
+fn synthetic_modernbert_safetensors(config: &ModernBertConfig) -> Vec<u8> {
+    let mut raw_data: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let make_weights = |name: String, shape: Vec<usize>, seed: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.02 + seed)
+            .collect();
+        (name, shape, vals)
+    };
+    let h = config.hidden_size;
+    let inter = config.intermediate_size;
+    raw_data.push(make_weights(
+        "model.embed_tokens.weight".to_string(),
+        vec![config.vocab_size, h],
+        0.01,
+    ));
+    raw_data.push(("model.norm.weight".to_string(), vec![h], vec![1.0; h]));
+    for i in 0..config.num_hidden_layers {
+        let s = (i as f32) * 0.004;
+        raw_data.push((
+            format!("model.layers.{i}.input_layernorm.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.self_attn.q_proj.weight"),
+            vec![h, h],
+            s,
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.self_attn.k_proj.weight"),
+            vec![h, h],
+            -s,
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.self_attn.v_proj.weight"),
+            vec![h, h],
+            s * 0.5,
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.self_attn.o_proj.weight"),
+            vec![h, h],
+            0.01,
+        ));
+        raw_data.push((
+            format!("model.layers.{i}.post_attention_layernorm.weight"),
+            vec![h],
+            vec![1.0; h],
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.mlp.gate_proj.weight"),
+            vec![inter, h],
+            0.015,
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.mlp.up_proj.weight"),
+            vec![inter, h],
+            -0.015,
+        ));
+        raw_data.push(make_weights(
+            format!("model.layers.{i}.mlp.down_proj.weight"),
+            vec![h, inter],
+            0.01,
+        ));
+    }
+    let byte_vecs: Vec<(String, Vec<usize>, Vec<u8>)> = raw_data
+        .into_iter()
+        .map(|(name, shape, vals)| {
+            let bytes: Vec<u8> = vals.into_iter().flat_map(|f| f.to_le_bytes()).collect();
+            (name, shape, bytes)
+        })
+        .collect();
+    let mut map = HashMap::new();
+    for (name, shape, bytes) in &byte_vecs {
+        map.insert(
+            name.clone(),
+            TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
+
+#[test]
+fn rms_norm_and_residual_rms_norm_match_cpu_golden() {
+    let ctx = shared_ctx();
+    for (rows, cols) in [(3_usize, 16_usize), (11, 384), (6, 768)] {
+        let a_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let b_data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+            .collect();
+        let w_data: Vec<f32> = (0..cols).map(|i| 0.75 + ((i % 5) as f32) * 0.1).collect();
+
+        let a_t = Tensor::from_slice(&a_data, vec![rows, cols]).unwrap();
+        let b_t = Tensor::from_slice(&b_data, vec![rows, cols]).unwrap();
+        let w_t = Tensor::from_slice(&w_data, vec![cols]).unwrap();
+
+        let exp_rms = rms_norm_cpu(&a_t, &w_t, 1e-5).unwrap();
+        let act_rms = rms_norm_gpu(&ctx, &a_t, &w_t, 1e-5).unwrap();
+        let diff = max_abs_diff(exp_rms.as_slice(), act_rms.as_slice()).unwrap();
+        assert!(diff <= TOLERANCE, "rms_norm ({rows}, {cols}): diff={diff}");
+
+        let sum_t =
+            Tensor::from_slice(&vec_add_cpu(&a_data, &b_data).unwrap(), vec![rows, cols]).unwrap();
+        let exp_res = rms_norm_cpu(&sum_t, &w_t, 1e-5).unwrap();
+        let act_res = residual_rms_norm_gpu(&ctx, &a_t, &b_t, &w_t, 1e-5).unwrap();
+        let diff_res = max_abs_diff(exp_res.as_slice(), act_res.as_slice()).unwrap();
+        assert!(
+            diff_res <= TOLERANCE,
+            "residual_rms_norm ({rows}, {cols}): diff={diff_res}"
+        );
+    }
+}
+
+#[test]
+fn attention_causal_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    let seq = 9_usize;
+    let hidden = 64_usize;
+    let heads = 4_usize;
+    let q_data: Vec<f32> = (0..seq * hidden)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.08)
+        .collect();
+    let k_data: Vec<f32> = (0..seq * hidden)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.08)
+        .collect();
+    let v_data: Vec<f32> = (0..seq * hidden)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+        .collect();
+    let mask = [1_u32, 1, 1, 1, 1, 1, 1, 0, 0];
+
+    let q = Tensor::from_slice(&q_data, vec![seq, hidden]).unwrap();
+    let k = Tensor::from_slice(&k_data, vec![seq, hidden]).unwrap();
+    let v = Tensor::from_slice(&v_data, vec![seq, hidden]).unwrap();
+
+    let exp = multi_head_attention_with_causal_cpu(&q, &k, &v, &mask, heads, true).unwrap();
+    let act = attention_with_causal_gpu(&ctx, &q, &k, &v, &mask, heads, true).unwrap();
+    let diff = max_abs_diff(exp.as_slice(), act.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "causal attention diff={diff}");
+}
+
+#[test]
+fn modernbert_causal_and_bidirectional_match_cpu_golden() {
+    let ctx = shared_ctx();
+    for (is_causal, pooling) in [
+        (false, PoolingStrategy::Mean),
+        (true, PoolingStrategy::LastToken),
+    ] {
+        let cfg = ModernBertConfig {
+            vocab_size: 48,
+            hidden_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 64,
+            max_seq_len: 16,
+            norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            pooling,
+            is_causal,
+        };
+        let bytes = synthetic_modernbert_safetensors(&cfg);
+        let weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+        let gpu = GpuModernBertModel::from_weights(&ctx, &weights).unwrap();
+
+        let ids_a = [2_u32, 8, 17, 4, 0, 0];
+        let mask_a = [1_u32, 1, 1, 1, 0, 0];
+        let ids_b = [3_u32, 11, 19, 25, 9, 6];
+        let mask_b = [1_u32, 1, 1, 1, 1, 1];
+
+        let cpu = weights
+            .forward_batch_cpu(&[(&ids_a, &mask_a), (&ids_b, &mask_b)])
+            .unwrap();
+        let out = gpu
+            .forward_batch(&ctx, &[(&ids_a, &mask_a), (&ids_b, &mask_b)])
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        for (c, g) in cpu.iter().zip(out.iter()) {
+            let diff = max_abs_diff(c, g).unwrap();
+            assert!(
+                diff <= TOLERANCE,
+                "modernbert (causal={is_causal}, pooling={pooling:?}) diff={diff}"
+            );
+        }
     }
 }

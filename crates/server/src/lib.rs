@@ -9,10 +9,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use embedroute_core::{
-    AnyTokenizer, BertConfig, ModelConfig, ModelWeights, NomicConfig, PoolingStrategy,
+    AnyTokenizer, BertConfig, ModelConfig, ModelWeights, ModernBertConfig, NomicConfig,
+    PoolingStrategy, RerankHead,
 };
 use embedroute_gpu::WeightPrecision;
-use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter};
+use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -262,6 +263,24 @@ pub fn resolve_model_config(cfg: &ServerConfig) -> Result<ModelConfig, ServerErr
     } else if cfg
         .arch
         .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("modernbert"))
+    {
+        let mut mc = ModernBertConfig::modern_bert_base();
+        if let Some(p) = cfg.pooling {
+            mc.pooling = p;
+        }
+        Ok(ModelConfig::ModernBert(mc))
+    } else if cfg.arch.as_deref().is_some_and(|a| {
+        let l = a.to_ascii_lowercase();
+        l.contains("qwen") || l.contains("llama") || l.contains("mistral") || l.contains("causal")
+    }) {
+        let mut mc = ModernBertConfig::modern_bert_base();
+        mc.is_causal = true;
+        mc.pooling = cfg.pooling.unwrap_or(PoolingStrategy::LastToken);
+        Ok(ModelConfig::ModernBert(mc))
+    } else if cfg
+        .arch
+        .as_deref()
         .is_some_and(|a| a.to_ascii_lowercase().contains("roberta"))
     {
         let mut bc = BertConfig::bge_small_en_v1_5();
@@ -348,17 +367,19 @@ fn build_components_with_weights(
     precision: WeightPrecision,
 ) -> Result<(Arc<SemanticRouter>, Arc<backend::BertEmbedder>), ServerError> {
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path)?);
-    let embedder = Arc::new(
-        backend::BertEmbedder::from_model_weights(
-            weights,
-            tokenizer,
-            cfg.max_seq_len,
-            &cfg.model_name,
-            precision,
-            cfg.force_cpu,
-        )?
-        .with_micro_batching(cfg.batch_max_size, cfg.batch_window_ms),
-    );
+    let mut raw_embedder = backend::BertEmbedder::from_model_weights(
+        weights,
+        tokenizer,
+        cfg.max_seq_len,
+        &cfg.model_name,
+        precision,
+        cfg.force_cpu,
+    )?
+    .with_micro_batching(cfg.batch_max_size, cfg.batch_window_ms);
+    if let Ok(Some(head)) = RerankHead::from_safetensors_file(&cfg.model_path, raw_embedder.dim()) {
+        raw_embedder = raw_embedder.with_rerank_head(head);
+    }
+    let embedder = Arc::new(raw_embedder);
 
     let manifest_bytes = std::fs::read(&cfg.routes_path)?;
     let mut manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;

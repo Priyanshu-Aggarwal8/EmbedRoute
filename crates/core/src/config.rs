@@ -2,18 +2,23 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BertConfig, BertWeights, CoreError, NomicConfig, NomicWeights, PoolingStrategy};
+use crate::{
+    BertConfig, BertWeights, CoreError, ModernBertConfig, ModernBertWeights, NomicConfig,
+    NomicWeights, PoolingStrategy,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ModelConfig {
     Bert(BertConfig),
     Nomic(NomicConfig),
+    ModernBert(ModernBertConfig),
 }
 
 #[derive(Debug, Clone)]
 pub enum ModelWeights {
     Bert(Box<BertWeights>),
     Nomic(Box<NomicWeights>),
+    ModernBert(Box<ModernBertWeights>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +39,8 @@ struct HfRawConfig {
     type_vocab_size: Option<usize>,
     layer_norm_eps: Option<f32>,
     layer_norm_epsilon: Option<f32>,
+    rms_norm_eps: Option<f32>,
+    norm_eps: Option<f32>,
     rope_theta: Option<f32>,
     rotary_emb_base: Option<f32>,
     pad_token_id: Option<usize>,
@@ -45,6 +52,8 @@ impl ModelConfig {
             Self::Bert(c) if c.position_offset > 0 => "roberta",
             Self::Bert(_) => "bert",
             Self::Nomic(_) => "nomic_bert",
+            Self::ModernBert(c) if c.is_causal => "causal_decoder",
+            Self::ModernBert(_) => "modernbert",
         }
     }
 
@@ -52,6 +61,7 @@ impl ModelConfig {
         match self {
             Self::Bert(c) => c.hidden_size,
             Self::Nomic(c) => c.hidden_size,
+            Self::ModernBert(c) => c.hidden_size,
         }
     }
 
@@ -77,6 +87,24 @@ impl ModelConfig {
                 archs
                     .iter()
                     .any(|a| a.to_ascii_lowercase().contains("nomic"))
+            });
+        let is_causal_decoder = raw.model_type.as_deref().is_some_and(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "llama" || l == "qwen2" || l == "qwen3" || l == "mistral" || l == "gemma"
+        }) || raw.architectures.as_ref().is_some_and(|archs| {
+            archs.iter().any(|a| {
+                let l = a.to_ascii_lowercase();
+                l.contains("llama") || l.contains("qwen") || l.contains("mistral")
+            })
+        });
+        let is_modernbert = raw
+            .model_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("modernbert"))
+            || raw.architectures.as_ref().is_some_and(|archs| {
+                archs
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().contains("modernbert"))
             });
         let is_roberta = raw.model_type.as_deref().is_some_and(|t| {
             let lower = t.to_ascii_lowercase();
@@ -107,7 +135,35 @@ impl ModelConfig {
         let type_vocab_size = raw.type_vocab_size;
         let layer_norm_eps = raw.layer_norm_eps.or(raw.layer_norm_epsilon);
 
-        if is_nomic {
+        if is_causal_decoder || is_modernbert {
+            let defaults = ModernBertConfig::modern_bert_base();
+            let default_pooling = if is_causal_decoder {
+                PoolingStrategy::LastToken
+            } else {
+                PoolingStrategy::Mean
+            };
+            let cfg = ModernBertConfig {
+                vocab_size: raw.vocab_size.unwrap_or(defaults.vocab_size),
+                hidden_size,
+                num_hidden_layers,
+                num_attention_heads,
+                intermediate_size,
+                max_seq_len: max_positions.unwrap_or(defaults.max_seq_len),
+                norm_eps: raw
+                    .rms_norm_eps
+                    .or(raw.norm_eps)
+                    .or(layer_norm_eps)
+                    .unwrap_or(defaults.norm_eps),
+                rope_theta: raw
+                    .rope_theta
+                    .or(raw.rotary_emb_base)
+                    .unwrap_or(defaults.rope_theta),
+                pooling: pooling_override.unwrap_or(default_pooling),
+                is_causal: is_causal_decoder,
+            };
+            cfg.validate()?;
+            Ok(Self::ModernBert(cfg))
+        } else if is_nomic {
             let defaults = NomicConfig::nomic_embed_text_v1_5();
             let cfg = NomicConfig {
                 vocab_size: raw.vocab_size.unwrap_or(defaults.vocab_size),
@@ -166,6 +222,7 @@ impl ModelWeights {
         match self {
             Self::Bert(w) => ModelConfig::Bert(w.config.clone()),
             Self::Nomic(w) => ModelConfig::Nomic(w.config.clone()),
+            Self::ModernBert(w) => ModelConfig::ModernBert(w.config.clone()),
         }
     }
 
@@ -179,6 +236,9 @@ impl ModelWeights {
             )?))),
             ModelConfig::Nomic(cfg) => Ok(Self::Nomic(Box::new(
                 NomicWeights::from_safetensors_file(path, cfg)?,
+            ))),
+            ModelConfig::ModernBert(cfg) => Ok(Self::ModernBert(Box::new(
+                ModernBertWeights::from_safetensors_file(path, cfg)?,
             ))),
         }
     }
@@ -266,5 +326,49 @@ mod tests {
         assert_eq!(cfg.max_position_embeddings, 514);
         assert_eq!(cfg.type_vocab_size, 1);
         assert_eq!(cfg.pooling, PoolingStrategy::Mean);
+    }
+
+    #[test]
+    fn parses_hf_modernbert_and_causal_decoder_configs() {
+        let mb_json = r#"{
+            "model_type": "modernbert",
+            "architectures": ["ModernBertModel"],
+            "vocab_size": 50368,
+            "hidden_size": 768,
+            "num_hidden_layers": 22,
+            "num_attention_heads": 12,
+            "intermediate_size": 1152,
+            "max_position_embeddings": 8192,
+            "norm_eps": 1e-5,
+            "rope_theta": 160000.0
+        }"#;
+        let mb = ModelConfig::from_hf_config_str(mb_json, None).unwrap();
+        assert_eq!(mb.arch_name(), "modernbert");
+        let ModelConfig::ModernBert(mb_cfg) = mb else {
+            panic!("expected ModernBertConfig");
+        };
+        assert!(!mb_cfg.is_causal);
+        assert_eq!(mb_cfg.pooling, PoolingStrategy::Mean);
+        assert_eq!(mb_cfg.rope_theta, 160000.0);
+
+        let qwen_json = r#"{
+            "model_type": "qwen2",
+            "architectures": ["Qwen2ForCausalLM"],
+            "vocab_size": 151936,
+            "hidden_size": 1024,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 16,
+            "intermediate_size": 2816,
+            "max_position_embeddings": 32768,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }"#;
+        let qwen = ModelConfig::from_hf_config_str(qwen_json, None).unwrap();
+        assert_eq!(qwen.arch_name(), "causal_decoder");
+        let ModelConfig::ModernBert(qwen_cfg) = qwen else {
+            panic!("expected ModernBertConfig");
+        };
+        assert!(qwen_cfg.is_causal);
+        assert_eq!(qwen_cfg.pooling, PoolingStrategy::LastToken);
     }
 }

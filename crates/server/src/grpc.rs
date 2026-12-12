@@ -102,6 +102,38 @@ pub mod pb {
         #[prost(int32, tag = "1")]
         pub status: i32,
     }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RerankRequest {
+        #[prost(string, tag = "1")]
+        pub query: String,
+        #[prost(string, repeated, tag = "2")]
+        pub documents: Vec<String>,
+        #[prost(uint32, tag = "3")]
+        pub top_n: u32,
+        #[prost(bool, tag = "4")]
+        pub return_documents: bool,
+        #[prost(string, tag = "5")]
+        pub model: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RerankResult {
+        #[prost(uint32, tag = "1")]
+        pub index: u32,
+        #[prost(float, tag = "2")]
+        pub relevance_score: f32,
+        #[prost(string, optional, tag = "3")]
+        pub document: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RerankResponse {
+        #[prost(string, tag = "1")]
+        pub model: String,
+        #[prost(message, repeated, tag = "2")]
+        pub results: Vec<RerankResult>,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -146,6 +178,32 @@ pub struct GrpcHealthRequest {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct GrpcHealthResponse {
     pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct GrpcRerankRequest {
+    pub query: String,
+    pub documents: Vec<String>,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub return_documents: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct GrpcRerankResult {
+    pub index: usize,
+    pub relevance_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct GrpcRerankResponse {
+    pub model: String,
+    pub results: Vec<GrpcRerankResult>,
 }
 
 impl From<pb::EmbedRequest> for GrpcEmbedRequest {
@@ -203,6 +261,35 @@ impl From<pb::RouteBatchRequest> for GrpcRouteBatchRequest {
         Self {
             input: v.input,
             top_k: (v.top_k > 0).then_some(v.top_k as usize),
+        }
+    }
+}
+
+impl From<pb::RerankRequest> for GrpcRerankRequest {
+    fn from(v: pb::RerankRequest) -> Self {
+        Self {
+            query: v.query,
+            documents: v.documents,
+            top_n: (v.top_n > 0).then_some(v.top_n as usize),
+            return_documents: v.return_documents,
+            model: (!v.model.is_empty()).then_some(v.model),
+        }
+    }
+}
+
+impl From<GrpcRerankResponse> for pb::RerankResponse {
+    fn from(v: GrpcRerankResponse) -> Self {
+        Self {
+            model: v.model,
+            results: v
+                .results
+                .into_iter()
+                .map(|r| pb::RerankResult {
+                    index: r.index as u32,
+                    relevance_score: r.relevance_score,
+                    document: r.document,
+                })
+                .collect(),
         }
     }
 }
@@ -584,6 +671,22 @@ impl Service<http::Request<Body>> for EmbedRouteGrpcService {
                 let mut grpc = tonic::server::Grpc::new(codec);
                 Box::pin(async move { Ok(grpc.unary(svc, req).await) })
             }
+            "/embedroute.v1.EmbedRouteService/Rerank" => {
+                if let Err(status) = check_grpc_auth(&runtime, req.headers()) {
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                let svc = RerankRpc { embedder, runtime };
+                let codec = HybridCodec::<
+                    pb::RerankResponse,
+                    pb::RerankRequest,
+                    GrpcRerankResponse,
+                    GrpcRerankRequest,
+                    GrpcRerankResponse,
+                    GrpcRerankRequest,
+                >::new(Into::into, Into::into, |j| j);
+                let mut grpc = tonic::server::Grpc::new(codec);
+                Box::pin(async move { Ok(grpc.unary(svc, req).await) })
+            }
             _ => Box::pin(async move {
                 let mut res = http::Response::new(Body::empty());
                 *res.status_mut() = http::StatusCode::NOT_FOUND;
@@ -782,6 +885,66 @@ impl Service<Request<WireMsg<GrpcRouteBatchRequest>>> for RouteBatchRpc {
 
             Ok(Response::new(WireMsg {
                 value: GrpcRouteBatchResponse { decisions },
+            }))
+        })
+    }
+}
+
+struct RerankRpc {
+    embedder: Arc<BertEmbedder>,
+    runtime: ServerRuntime,
+}
+
+impl Service<Request<WireMsg<GrpcRerankRequest>>> for RerankRpc {
+    type Response = Response<WireMsg<GrpcRerankResponse>>;
+    type Error = Status;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<WireMsg<GrpcRerankRequest>>) -> Self::Future {
+        let embedder = self.embedder.clone();
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            let payload = req.into_inner().value;
+            if payload.query.trim().is_empty() || payload.documents.is_empty() {
+                return Err(Status::invalid_argument(
+                    "query and documents must be non-empty",
+                ));
+            }
+            let model = payload
+                .model
+                .unwrap_or_else(|| embedder.model_name().to_string());
+            let top_n = payload.top_n;
+            let return_documents = payload.return_documents;
+            let query = payload.query;
+            let documents = payload.documents;
+
+            let results = run_grpc_guarded(&runtime, async move {
+                tokio::task::spawn_blocking(move || {
+                    let ranked = embedder
+                        .rerank(&query, &documents, top_n)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    Ok::<_, Status>(
+                        ranked
+                            .into_iter()
+                            .map(|(index, relevance_score)| GrpcRerankResult {
+                                index,
+                                relevance_score,
+                                document: return_documents.then(|| documents[index].clone()),
+                            })
+                            .collect(),
+                    )
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+            })
+            .await?;
+
+            Ok(Response::new(WireMsg {
+                value: GrpcRerankResponse { model, results },
             }))
         })
     }

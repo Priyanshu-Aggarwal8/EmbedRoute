@@ -7,6 +7,10 @@ struct Params {
     hidden_size: u32,
     num_heads: u32,
     head_dim: u32,
+    is_causal: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -46,7 +50,9 @@ fn main(
     for (var tile_start: u32 = 0u; tile_start < params.seq_len; tile_start = tile_start + WG_SIZE) {
         let tile_count = min(WG_SIZE, params.seq_len - tile_start);
         let ki = tile_start + tid;
-        let key_valid = ki < params.seq_len && mask[token_base + ki] != 0u;
+        let key_valid = ki < params.seq_len
+            && mask[token_base + ki] != 0u
+            && (params.is_causal == 0u || ki <= qi);
         var dot: f32 = 0.0;
 
         for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {

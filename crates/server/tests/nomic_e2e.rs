@@ -25,7 +25,9 @@ fn real_nomic_embed_text_v1_5_matches_cpu_golden_and_routes_accurately() {
         .expect("parse nomic config.json")
         {
             ModelConfig::Nomic(nc) => nc,
-            ModelConfig::Bert(_) => panic!("expected nomic_bert config"),
+            ModelConfig::Bert(_) | ModelConfig::ModernBert(_) => {
+                panic!("expected nomic_bert config")
+            }
         }
     } else {
         NomicConfig::nomic_embed_text_v1_5()

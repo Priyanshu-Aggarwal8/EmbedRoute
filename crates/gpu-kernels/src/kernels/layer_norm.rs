@@ -133,3 +133,105 @@ pub fn residual_layer_norm_gpu(
     let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
     Ok(Tensor::new(data, a.shape().clone())?)
 }
+
+pub fn rms_norm_gpu(
+    ctx: &GpuContext,
+    x: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor, GpuError> {
+    let (rows_usize, cols_usize) = x.dims_2d()?;
+    let w_len = weight.dims_1d()?;
+    if w_len != cols_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols_usize,
+            actual: w_len,
+        }
+        .into());
+    }
+
+    let rows = u32::try_from(rows_usize).map_err(|_| GpuError::LengthOverflow(rows_usize))?;
+    let cols = u32::try_from(cols_usize).map_err(|_| GpuError::LengthOverflow(cols_usize))?;
+    let slice = x.as_slice();
+    let byte_len = std::mem::size_of_val(slice) as u64;
+
+    let params_buf = buffer::uniform_buffer(
+        ctx,
+        "rms-norm-params",
+        &LayerNormParams {
+            rows,
+            cols,
+            eps,
+            _pad: 0,
+        },
+    );
+    let x_buf = buffer::storage_read_f32(ctx, "rms-norm-x", slice);
+    let w_buf = buffer::storage_read_f32(ctx, "rms-norm-w", weight.as_slice());
+    let out_buf = buffer::storage_rw_buffer(ctx, "rms-norm-out", byte_len);
+
+    dispatch::dispatch_compute(
+        ctx,
+        "rms-norm",
+        wgpu::include_wgsl!("../shaders/rms_norm.wgsl"),
+        &[&params_buf, &x_buf, &w_buf, &out_buf],
+        [rows, 1, 1],
+    );
+
+    let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
+    Ok(Tensor::new(data, x.shape().clone())?)
+}
+
+pub fn residual_rms_norm_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    b: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor, GpuError> {
+    let (rows_usize, cols_usize) = a.dims_2d()?;
+    if b.dims_2d()? != (rows_usize, cols_usize) {
+        return Err(CoreError::InvalidConfig(
+            "residual_rms_norm inputs must share [rows, cols] shape".to_string(),
+        )
+        .into());
+    }
+    let w_len = weight.dims_1d()?;
+    if w_len != cols_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: cols_usize,
+            actual: w_len,
+        }
+        .into());
+    }
+
+    let rows = u32::try_from(rows_usize).map_err(|_| GpuError::LengthOverflow(rows_usize))?;
+    let cols = u32::try_from(cols_usize).map_err(|_| GpuError::LengthOverflow(cols_usize))?;
+    let slice = a.as_slice();
+    let byte_len = std::mem::size_of_val(slice) as u64;
+
+    let params_buf = buffer::uniform_buffer(
+        ctx,
+        "res-rms-params",
+        &LayerNormParams {
+            rows,
+            cols,
+            eps,
+            _pad: 0,
+        },
+    );
+    let a_buf = buffer::storage_read_f32(ctx, "res-rms-a", slice);
+    let b_buf = buffer::storage_read_f32(ctx, "res-rms-b", b.as_slice());
+    let w_buf = buffer::storage_read_f32(ctx, "res-rms-w", weight.as_slice());
+    let out_buf = buffer::storage_rw_buffer(ctx, "res-rms-out", byte_len);
+
+    dispatch::dispatch_compute(
+        ctx,
+        "residual-rms-norm",
+        wgpu::include_wgsl!("../shaders/residual_rms_norm.wgsl"),
+        &[&params_buf, &a_buf, &b_buf, &w_buf, &out_buf],
+        [rows, 1, 1],
+    );
+
+    let data = buffer::readback_f32(ctx, &out_buf, slice.len())?;
+    Ok(Tensor::new(data, a.shape().clone())?)
+}

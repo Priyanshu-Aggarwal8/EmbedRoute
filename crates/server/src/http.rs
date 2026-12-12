@@ -154,6 +154,37 @@ pub enum RouteResponse {
     },
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RerankRequest {
+    pub model: Option<String>,
+    pub query: String,
+    pub documents: Vec<String>,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub return_documents: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RerankDocument {
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RerankResultItem {
+    pub index: usize,
+    pub relevance_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<RerankDocument>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RerankResponse {
+    pub model: String,
+    pub results: Vec<RerankResultItem>,
+    pub usage: UsageStats,
+}
+
 #[derive(Serialize)]
 struct ModelCard<'a> {
     id: &'a str,
@@ -186,6 +217,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
         .layer(middleware::from_fn_with_state(
@@ -557,6 +589,89 @@ async fn embeddings(
         object: "list".to_string(),
         model,
         data,
+        usage: UsageStats {
+            prompt_tokens: total_tokens,
+            total_tokens,
+        },
+    }))
+}
+
+async fn rerank(
+    State(state): State<AppState>,
+    Json(req): Json<RerankRequest>,
+) -> Result<Json<RerankResponse>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    if req.query.trim().is_empty() || req.documents.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "query and documents must be non-empty".to_string(),
+            }),
+        ));
+    }
+    let model = req
+        .model
+        .unwrap_or_else(|| state.embedder.model_name().to_string());
+    let return_documents = req.return_documents.unwrap_or(false);
+    let top_n = req.top_n;
+    let query = req.query;
+    let documents = req.documents;
+    let embedder = state.embedder.clone();
+
+    let (results, total_tokens) = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            let tokens: usize = documents
+                .iter()
+                .map(|d| embedder.count_pair_tokens(&query, d))
+                .sum();
+            let ranked = embedder.rerank(&query, &documents, top_n).map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: err.to_string(),
+                    }),
+                )
+            })?;
+            let items = ranked
+                .into_iter()
+                .map(|(index, relevance_score)| RerankResultItem {
+                    index,
+                    relevance_score,
+                    document: if return_documents {
+                        Some(RerankDocument {
+                            text: documents[index].clone(),
+                        })
+                    } else {
+                        None
+                    },
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, (StatusCode, Json<ErrorBody>)>((items, tokens))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    })
+    .await?;
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        endpoint = "/v1/rerank",
+        results = results.len(),
+        total_tokens,
+        latency_ms,
+        "served rerank"
+    );
+
+    Ok(Json(RerankResponse {
+        model,
+        results,
         usage: UsageStats {
             prompt_tokens: total_tokens,
             total_tokens,

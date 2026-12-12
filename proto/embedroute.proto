@@ -6,6 +6,7 @@ service EmbedRouteService {
   rpc Embed (EmbedRequest) returns (EmbedResponse);
   rpc Route (RouteRequest) returns (RouteResponse);
   rpc RouteBatch (RouteBatchRequest) returns (RouteBatchResponse);
+  rpc Rerank (RerankRequest) returns (RerankResponse);
 }
 
 message EmbedRequest {
@@ -49,4 +50,23 @@ message RouteBatchRequest {
 
 message RouteBatchResponse {
   repeated RouteResponse decisions = 1;
+}
+
+message RerankRequest {
+  string query = 1;
+  repeated string documents = 2;
+  uint32 top_n = 3;
+  bool return_documents = 4;
+  string model = 5;
+}
+
+message RerankResult {
+  uint32 index = 1;
+  float relevance_score = 2;
+  optional string document = 3;
+}
+
+message RerankResponse {
+  string model = 1;
+  repeated RerankResult results = 2;
 }

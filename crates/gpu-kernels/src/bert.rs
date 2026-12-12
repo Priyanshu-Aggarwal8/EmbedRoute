@@ -409,6 +409,10 @@ impl ScratchCache {
                 hidden_size: 0,
                 num_heads: 0,
                 head_dim: 0,
+                is_causal: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
         );
         let gelu_params = buffer::uniform_buffer(ctx, "gelu-params", &zero_pair);
@@ -842,6 +846,10 @@ impl GpuBertModel {
                 hidden_size: hidden,
                 num_heads: heads,
                 head_dim,
+                is_causal: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             }),
         );
         ctx.queue.write_buffer(
@@ -863,6 +871,7 @@ impl GpuBertModel {
                 pooling_mode: match self.config.pooling {
                     PoolingStrategy::Cls => 0,
                     PoolingStrategy::Mean => 1,
+                    PoolingStrategy::LastToken => 2,
                 },
                 _pad: 0,
             }),

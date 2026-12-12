@@ -12,6 +12,7 @@ use crate::{
 pub enum PoolingStrategy {
     Cls,
     Mean,
+    LastToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +344,10 @@ pub fn pool_cpu(
     let data = hidden.as_slice();
     match pooling {
         PoolingStrategy::Cls => Ok(data[0..h].to_vec()),
+        PoolingStrategy::LastToken => {
+            let last_idx = attention_mask.iter().rposition(|&m| m != 0).unwrap_or(0);
+            Ok(data[last_idx * h..(last_idx + 1) * h].to_vec())
+        }
         PoolingStrategy::Mean => {
             let mut sum = vec![0.0_f32; h];
             let mut count = 0_u32;
@@ -362,6 +367,111 @@ pub fn pool_cpu(
             }
             Ok(sum)
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RerankHead {
+    pub dense_weight: Option<Tensor>,
+    pub dense_bias: Option<Tensor>,
+    pub out_weight: Vec<f32>,
+    pub out_bias: f32,
+}
+
+impl RerankHead {
+    pub fn from_linear(out_weight: Vec<f32>, out_bias: f32) -> Result<Self, CoreError> {
+        if out_weight.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "rerank head out_weight cannot be empty".into(),
+            ));
+        }
+        Ok(Self {
+            dense_weight: None,
+            dense_bias: None,
+            out_weight,
+            out_bias,
+        })
+    }
+
+    pub fn from_safetensors_file(
+        path: impl AsRef<Path>,
+        hidden_size: usize,
+    ) -> Result<Option<Self>, CoreError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_safetensors_bytes(&bytes, hidden_size)
+    }
+
+    pub fn from_safetensors_bytes(
+        bytes: &[u8],
+        hidden_size: usize,
+    ) -> Result<Option<Self>, CoreError> {
+        let st = SafeTensors::deserialize(bytes).map_err(|e| CoreError::WeightLoad {
+            name: "safetensors".to_string(),
+            reason: e.to_string(),
+        })?;
+        let out_w = if let Some(w) = load_tensor_optional(
+            &st,
+            &["classifier.out_proj.weight", "classifier.weight"],
+            &[1, hidden_size],
+        )? {
+            w.as_slice().to_vec()
+        } else if let Some(w) = load_tensor_optional(
+            &st,
+            &["classifier.out_proj.weight", "classifier.weight"],
+            &[hidden_size],
+        )? {
+            w.as_slice().to_vec()
+        } else {
+            return Ok(None);
+        };
+
+        let out_bias =
+            load_tensor_optional(&st, &["classifier.out_proj.bias", "classifier.bias"], &[1])?
+                .map_or(0.0, |t| t.as_slice()[0]);
+        let dense_weight = load_tensor_optional(
+            &st,
+            &["classifier.dense.weight"],
+            &[hidden_size, hidden_size],
+        )?;
+        let dense_bias = load_tensor_optional(&st, &["classifier.dense.bias"], &[hidden_size])?;
+
+        Ok(Some(Self {
+            dense_weight,
+            dense_bias,
+            out_weight: out_w,
+            out_bias,
+        }))
+    }
+
+    pub fn score_embedding(&self, pooled: &[f32]) -> Result<f32, CoreError> {
+        let h = self.out_weight.len();
+        if pooled.len() != h {
+            return Err(CoreError::ParamLengthMismatch {
+                expected: h,
+                actual: pooled.len(),
+            });
+        }
+        let features: Vec<f32> = if let Some(dw) = &self.dense_weight {
+            let dw_slice = dw.as_slice();
+            let db_slice = self.dense_bias.as_ref().map(|b| b.as_slice());
+            (0..h)
+                .map(|r| {
+                    let row = &dw_slice[r * h..(r + 1) * h];
+                    let dot: f32 = row.iter().zip(pooled.iter()).map(|(a, b)| a * b).sum();
+                    let pre = dot + db_slice.map_or(0.0, |b| b[r]);
+                    pre.tanh()
+                })
+                .collect()
+        } else {
+            pooled.to_vec()
+        };
+        let logit = features
+            .iter()
+            .zip(self.out_weight.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
+            + self.out_bias;
+        Ok(1.0 / (1.0 + (-logit).exp()))
     }
 }
 
