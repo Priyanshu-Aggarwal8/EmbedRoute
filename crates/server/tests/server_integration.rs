@@ -21,7 +21,7 @@ use embedroute_server::grpc::{
 use embedroute_server::http::{
     AppState, ChatCompletionsResponse, EmbeddingsResponse, RerankResponse, build_http_router,
 };
-use embedroute_server::{ModelRegistry, ServerRuntime, encode_f32_base64};
+use embedroute_server::{ModelRegistry, ServerRuntime, TokenBucketLimiter, encode_f32_base64};
 use http::uri::PathAndQuery;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use tonic::transport::{Endpoint, Server as TonicServer, server::TcpIncoming};
@@ -793,7 +793,7 @@ async fn readyz_base64_request_id_bearer_auth_backpressure_and_grpc_health_work(
     let runtime = ServerRuntime {
         api_key: Some(Arc::from("test-secret")),
         inflight: Some(Arc::new(tokio::sync::Semaphore::new(1))),
-        request_timeout: None,
+        ..Default::default()
     };
     let app = build_http_router(
         AppState::new(router.clone(), embedder.clone()).with_runtime(runtime.clone()),
@@ -855,9 +855,8 @@ async fn readyz_base64_request_id_bearer_auth_backpressure_and_grpc_health_work(
     );
 
     let saturated_runtime = ServerRuntime {
-        api_key: None,
         inflight: Some(Arc::new(tokio::sync::Semaphore::new(0))),
-        request_timeout: None,
+        ..Default::default()
     };
     let saturated_app = build_http_router(
         AppState::new(router.clone(), embedder.clone()).with_runtime(saturated_runtime),
@@ -1946,4 +1945,91 @@ async fn vision_encoder_load_and_image_embeddings_work() {
     assert_eq!(tasks_json["tasks"][0]["kind"], "image_embeddings");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn enterprise_rate_limit_cors_and_audit_headers_work() {
+    let (router, default_embedder) = test_components();
+    let runtime = ServerRuntime {
+        rate_limiter: Some(TokenBucketLimiter::new(1.0)),
+        cors_origins: Some(Arc::from("https://app.example.com")),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, default_embedder).with_runtime(runtime));
+
+    let preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/embeddings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "https://app.example.com"
+    );
+
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"audit header check"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert!(ok_res.headers().get("x-embedroute-version").is_some());
+    assert!(ok_res.headers().get("x-embedroute-adapter").is_some());
+    assert!(ok_res.headers().get("x-embedroute-precision").is_some());
+    assert_eq!(
+        ok_res.headers().get("access-control-allow-origin").unwrap(),
+        "https://app.example.com"
+    );
+
+    let limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"exceeds rate limit"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers().get("retry-after").unwrap(), "1");
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_txt = String::from_utf8(
+        axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_txt.contains("embedroute_models_loaded 1"));
+    assert!(metrics_txt.contains("embedroute_vision_models_loaded 0"));
+    assert!(metrics_txt.contains("embedroute_rate_limit_enabled 1"));
 }

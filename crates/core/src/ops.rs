@@ -756,6 +756,48 @@ pub fn maxsim_cpu(
     Ok(out)
 }
 
+pub fn matmul_bias_q4_k_cpu(
+    a: &Tensor,
+    w_q4k_bytes: &[u8],
+    bias: &Tensor,
+    n_cols: usize,
+) -> Result<Tensor, CoreError> {
+    let (m, k) = a.dims_2d()?;
+    if k == 0 || !k.is_multiple_of(256) {
+        return Err(CoreError::InvalidConfig(format!(
+            "Q4_K inner dimension k={k} must be a non-zero multiple of 256"
+        )));
+    }
+    let bias_len = bias.dims_1d()?;
+    if bias_len != n_cols {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n_cols,
+            actual: bias_len,
+        });
+    }
+    let blocks_per_row = k / 256;
+    let expected_bytes = n_cols * blocks_per_row * 144;
+    if w_q4k_bytes.len() != expected_bytes {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: expected_bytes,
+            actual: w_q4k_bytes.len(),
+        });
+    }
+    let w_f32 = crate::gguf::decode_q4_k(w_q4k_bytes, n_cols * k);
+    let a_s = a.as_slice();
+    let b_s = bias.as_slice();
+    let mut out = vec![0.0_f32; m * n_cols];
+    for r in 0..m {
+        let a_row = &a_s[r * k..(r + 1) * k];
+        for col in 0..n_cols {
+            let w_row = &w_f32[col * k..(col + 1) * k];
+            let dot: f32 = a_row.iter().zip(w_row.iter()).map(|(x, w)| x * w).sum();
+            out[r * n_cols + col] = dot + b_s[col];
+        }
+    }
+    Tensor::new(out, TensorShape::new(vec![m, n_cols])?)
+}
+
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
     if a.len() != b.len() {
         return Err(CoreError::LengthMismatch {

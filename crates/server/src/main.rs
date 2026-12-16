@@ -123,6 +123,10 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
         hybrid_alpha: std::env::var("EMBEDROUTE_HYBRID_ALPHA")
             .ok()
             .and_then(|v| v.parse::<f32>().ok()),
+        rate_limit_rps: std::env::var("EMBEDROUTE_RATE_LIMIT_RPS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok()),
+        cors_origins: std::env::var("EMBEDROUTE_CORS_ORIGINS").ok(),
     }))
 }
 

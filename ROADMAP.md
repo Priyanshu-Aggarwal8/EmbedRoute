@@ -18,7 +18,8 @@
 - **`v4.1.0` (EmbedRoute Studio UI, GGUF K-Quant `Q4_K`/`Q6_K`, & Causal Sampling):** Self-contained `GET /` Studio dashboard + `/v1/studio/{catalog,tasks,routes,verify}` live task stream & interactive quantizer/workflow UI, GGML `Q4_K` & `Q6_K` super-block loaders (`crates/core/src/gguf.rs`), and `top_k` / `repetition_penalty` / `seed` / UTF-8-safe streaming `stop`-sequence sampling on `/v1/chat/completions`.
 - **`v4.2.0` (Cross-Hardware Benchmark Matrix & Studio Telemetry):** Unified `run_benchmark_matrix` engine powering `embedroute-server bench-matrix` CLI, `POST /v1/studio/bench`, Studio's live **Hardware Benchmarks** tab, and verified multi-precision (`390.5 vec/s` / `22.50x` on `bge-small-en-v1.5` `f16_hw`) telemetry tables.
 - **`v4.3.0` (Multimodal Vision Patch Encoders `ViT` / `CLIP` / `SigLIP`):** Pure-Rust `extract_patches_im2col_cpu`, `VitWeights`, `GpuVitModel` across `F32`/`F16Packed`/`I8Packed`, `POST /v1/vision/load`, `POST /v1/embeddings/image`, and Studio's HTML5 Canvas image embedding tab.
+- **`v5.0.0` (Enterprise Major Release — Fused WGSL `Q4_K`, Rate Limiting, CORS & Audit Plane):** Native `matmul_bias_q4_k.wgsl` fused K-quant matmul (`33` `naga`-validated shaders), `TokenBucketLimiter` (`EMBEDROUTE_RATE_LIMIT_RPS`), `EMBEDROUTE_CORS_ORIGINS`, gateway audit headers (`x-embedroute-version`, `x-embedroute-adapter`, `x-embedroute-precision`), and expanded `/metrics` fleet gauges.
 
-## What's Next (`v4.4+` & Ecosystem)
-- **Native WGSL `Q4_K`/`Q6_K` Dequant Matmul & `crates.io` Publish:** Fuse K-quant dequantization directly inside tiled WGSL matmul shaders and publish workspace crates to `crates.io`.
+## What's Next (`v5.1+` & Ecosystem)
+- **`crates.io` Ecosystem Publish & Pre-Compiled Pipeline Cache:** Publish `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` to `crates.io` and persist WGSL pipeline caches across cold starts.
 - **Automated Cross-Vendor Metal / AMD RDNA CI Telemetry:** Gather community Metal (`M1`–`M4`) and AMD RDNA (`RADV`) `bench-matrix` reports.

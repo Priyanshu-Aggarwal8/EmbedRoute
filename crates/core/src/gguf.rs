@@ -462,7 +462,7 @@ fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
     }
 }
 
-fn decode_q4_k(raw: &[u8], num_elems: usize) -> Vec<f32> {
+pub fn decode_q4_k(raw: &[u8], num_elems: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(num_elems);
     for block in raw.as_chunks::<144>().0 {
         let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));

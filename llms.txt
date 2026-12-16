@@ -4,7 +4,7 @@
 
 ## Summary
 
-EmbedRoute (`v4.3.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder & ViT/SigLIP image embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
+EmbedRoute (`v5.0.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder & ViT/SigLIP image embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, enterprise gateway controls (`EMBEDROUTE_RATE_LIMIT_RPS`, `EMBEDROUTE_CORS_ORIGINS`, audit headers), and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
 
 ## Core Capabilities
 
@@ -18,7 +18,7 @@ EmbedRoute (`v4.3.0`) replaces multi-container Python/CUDA microservices with on
   - Pure-Rust `.safetensors` (`F32`, `BF16`, `F16`) + `.gguf` (`GGUF v2/v3` `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) + HuggingFace `config.json` auto-detection
   - Pure-Rust `WordPiece` (`vocab.txt` & `tokenizer.json`), byte-level `BPE`, and SentencePiece `Unigram` Viterbi with `encode`, `encode_pair`, `decode`, and `O(V)` `vocab_pieces`
 - **Portable WGSL GPU Kernels & Quantization (`embedroute-gpu`):**
-  - `32` active compute shaders validated via `naga` to SPIR-V, MSL, and HLSL (including `GQA` varlen FlashAttention, `PagedBlockAllocator` with multi-prefix LRU `PrefixCache`, Split-K FlashDecoding `attention_paged_splitk.wgsl`, FP16 core-WGSL KV pages `EMBEDROUTE_KV_CACHE=f16`, fused `residual_rms_norm_fused.wgsl`, GPU `argmax_vocab.wgsl`, `maxsim.wgsl`, `SpeculativeDecoder`, and `PipelineCausalDecoder`)
+  - `33` active compute shaders validated via `naga` to SPIR-V, MSL, and HLSL (including `GQA` varlen FlashAttention, `PagedBlockAllocator` with multi-prefix LRU `PrefixCache`, Split-K FlashDecoding `attention_paged_splitk.wgsl`, native K-quant `matmul_bias_q4_k.wgsl`, FP16 core-WGSL KV pages `EMBEDROUTE_KV_CACHE=f16`, fused `residual_rms_norm_fused.wgsl`, GPU `argmax_vocab.wgsl`, `maxsim.wgsl`, `SpeculativeDecoder`, and `PipelineCausalDecoder`)
   - Five precision tiers via `EMBEDROUTE_PRECISION`: `f32`, `f16` (`2x`), `f16_hw` (`SHADER_F16`), `i8` (`4x`), and `i4` (`8x` group-wise INT4, group size `32`)
 - **Multi-Tier, Clustered & Hybrid Semantic Router (`embedroute-router`):**
   - L1 exact string cache (`~200 ns`), L1.5 semantic vector cache, L2 cosine matrix lookup (`GpuCosineScorer`), two-level spherical K-Means `IVF` (`EMRTIDX2`), and Hybrid Dense+BM25 fusion (`EMBEDROUTE_HYBRID_ALPHA`, `EMRTIDX3`)

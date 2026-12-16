@@ -27,7 +27,7 @@ pub use kernels::layer_norm::{
 };
 pub use kernels::matmul::{
     matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu, matmul_bias_i4_gpu,
-    matmul_bias_i8_gpu, matmul_gpu,
+    matmul_bias_i8_gpu, matmul_bias_q4_k_gpu, matmul_gpu,
 };
 pub use kernels::maxsim::maxsim_gpu;
 pub use kernels::paged_attention::{

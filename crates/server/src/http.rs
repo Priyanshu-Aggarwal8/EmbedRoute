@@ -408,6 +408,37 @@ pub fn build_http_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn attach_audit_and_cors(res: &mut Response, state: &AppState, req_id: &str) {
+    let headers = res.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(req_id) {
+        headers.insert(HeaderName::from_static("x-request-id"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-embedroute-version"),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    if let Ok(val) = HeaderValue::from_str(state.embedder.adapter_name()) {
+        headers.insert(HeaderName::from_static("x-embedroute-adapter"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-embedroute-precision"),
+        HeaderValue::from_static(state.embedder.precision_kind()),
+    );
+    if let Some(origin) = state.runtime.cors_origins.as_deref()
+        && let Ok(val) = HeaderValue::from_str(origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, x-request-id"),
+        );
+    }
+}
+
 async fn request_context_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -423,7 +454,14 @@ async fn request_context_middleware(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("er-{}", NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)));
 
-    if req.uri().path().starts_with("/v1/")
+    if req.method() == axum::http::Method::OPTIONS && state.runtime.cors_origins.is_some() {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        attach_audit_and_cors(&mut res, &state, &req_id);
+        return res;
+    }
+
+    let path = req.uri().path().to_string();
+    if path.starts_with("/v1/")
         && state.runtime.api_key.is_some()
         && !verify_bearer(
             state.runtime.api_key.as_deref(),
@@ -439,16 +477,37 @@ async fn request_context_middleware(
             }),
         )
             .into_response();
-        if let Ok(val) = HeaderValue::from_str(&req_id) {
-            res.headers_mut().insert(req_id_name, val);
-        }
+        attach_audit_and_cors(&mut res, &state, &req_id);
+        return res;
+    }
+
+    let is_compute_route = path.starts_with("/v1/") && !path.starts_with("/v1/studio/");
+    if is_compute_route
+        && let Some(limiter) = &state.runtime.rate_limiter
+        && !limiter.allow()
+    {
+        state.tasks.record(
+            "rate_limited",
+            state.embedder.model_name(),
+            state.embedder.precision_kind(),
+            429,
+            0.0,
+            format!("rate limit exceeded on {path}"),
+        );
+        let mut res = (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, HeaderValue::from_static("1"))],
+            Json(ErrorBody {
+                error: "rate limit exceeded".to_string(),
+            }),
+        )
+            .into_response();
+        attach_audit_and_cors(&mut res, &state, &req_id);
         return res;
     }
 
     let mut res = next.run(req).await;
-    if let Ok(val) = HeaderValue::from_str(&req_id) {
-        res.headers_mut().insert(req_id_name, val);
-    }
+    attach_audit_and_cors(&mut res, &state, &req_id);
     res
 }
 
@@ -716,6 +775,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         (r.l1_hits + r.l1_5_hits) as f64 / r.total_requests as f64
     };
     let e = state.embedder.stats();
+    let models_loaded = state.registry.list().len();
+    let vision_loaded = state.vision_registry.details().len();
+    let tasks_recorded = state.tasks.list().len();
+    let rate_limit_enabled = usize::from(state.runtime.rate_limiter.is_some());
     let body = format!(
         "# TYPE embedroute_router_requests_total counter\n\
          embedroute_router_requests_total {}\n\
@@ -738,7 +801,15 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          # TYPE embedroute_vectors_total counter\n\
          embedroute_vectors_total {}\n\
          # TYPE embedroute_embed_duration_seconds_sum counter\n\
-         embedroute_embed_duration_seconds_sum {:.6}\n",
+         embedroute_embed_duration_seconds_sum {:.6}\n\
+         # TYPE embedroute_models_loaded gauge\n\
+         embedroute_models_loaded {}\n\
+         # TYPE embedroute_vision_models_loaded gauge\n\
+         embedroute_vision_models_loaded {}\n\
+         # TYPE embedroute_tasks_recorded gauge\n\
+         embedroute_tasks_recorded {}\n\
+         # TYPE embedroute_rate_limit_enabled gauge\n\
+         embedroute_rate_limit_enabled {}\n",
         r.total_requests,
         r.l1_hits,
         r.l1_5_hits,
@@ -750,6 +821,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         e.batches_total,
         e.vectors_total,
         e.embed_duration_seconds,
+        models_loaded,
+        vision_loaded,
+        tasks_recorded,
+        rate_limit_enabled,
     );
     (
         [(

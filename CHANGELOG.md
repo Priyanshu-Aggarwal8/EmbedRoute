@@ -2,6 +2,11 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [5.0.0] - 2026-12-16
+- **Enterprise Major Release & Native GPU K-Quant `Q4_K` Matmul Kernel (`33` WGSL Shaders):** Added `matmul_bias_q4_k.wgsl` (`unpack2x16float` `[d, dmin]`, bit-packed 6-bit sub-block scale/min extraction directly on GPU without expanding weights to FP32), `matmul_bias_q4_k_cpu`, and `matmul_bias_q4_k_gpu` verified by `naga` (SPIR-V/MSL/HLSL) and differential tests (`<= 1e-4`).
+- **Enterprise Gateway Controls (`TokenBucketLimiter`, CORS, Audit Headers, Metrics):** Added configurable token-bucket rate limiting (`EMBEDROUTE_RATE_LIMIT_RPS`, returning `429` + `retry-after: 1` + `TaskLog` audit events), `EMBEDROUTE_CORS_ORIGINS` preflight & headers, gateway audit response headers (`x-request-id`, `x-embedroute-version`, `x-embedroute-adapter`, `x-embedroute-precision`), and expanded `/metrics` gauges (`embedroute_models_loaded`, `embedroute_vision_models_loaded`, `embedroute_tasks_recorded`, `embedroute_rate_limit_enabled`).
+- **Unified Multimodal, Benchmarked & Observable Serving Stack:** Combines Studio UI (`GET /`), `ViT`/`CLIP`/`SigLIP` vision encoders, pure-Rust `.safetensors` + `.gguf` (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`), Split-K FlashDecoding, FP16 PagedAttention + LRU PrefixCache, Speculative Decode, Multi-GPU layer sharding, Hybrid BM25+IVF routing, and OTLP/Prometheus observability in one static binary.
+
 ## [4.3.0] - 2026-12-16
 - **Multimodal Vision Encoders (`ViT` / `CLIP` / `SigLIP`):** Added pure-Rust `VitConfig`, `VitWeights`, `extract_patches_im2col_cpu`, and HuggingFace SafeTensors loaders (`vision_model.*` & `vit.*` layouts, automatic 4D Conv2D patch projection flattening, optional `cls_token`, `pre_layrnorm`, and `visual_projection`) in `embedroute-core::vit`, plus `GpuVitModel` in `embedroute-gpu` reusing portable WGSL kernels across `F32`, `F16Packed`, and `I8Packed` within `1e-4` CPU parity.
 - **Vision HTTP APIs & Studio Tab:** Added `VisionEmbedder`, `VisionRegistry`, `GET /v1/vision/models`, `POST /v1/vision/load`, and `POST /v1/embeddings/image` (`float` & IEEE-754 `base64`) plus an interactive **Vision (ViT / SigLIP)** Canvas preprocessor & live task stream tab inside EmbedRoute Studio (`GET /`).

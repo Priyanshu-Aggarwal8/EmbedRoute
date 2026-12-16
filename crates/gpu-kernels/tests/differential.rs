@@ -4,11 +4,11 @@ use std::sync::{Arc, OnceLock};
 use embedroute_core::{
     BertConfig, BertWeights, I4_GROUP_SIZE, KV_PAGE_SIZE, KvCachePrecision, ModernBertConfig,
     ModernBertWeights, NomicConfig, NomicWeights, PagedBlockAllocator, PoolingStrategy,
-    SamplingParams, Tensor, VitConfig, VitWeights, argmax_vocab_cpu, gelu_cpu, layer_norm_cpu,
-    matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i4_cpu, matmul_bias_i8_cpu, matmul_cpu,
-    max_abs_diff, maxsim_cpu, multi_head_attention_cpu, multi_head_attention_with_causal_cpu,
-    pack_f16_matrix_row_major, pack_i4_matrix_row_major, pack_i8_matrix_row_major,
-    paged_attention_cpu, paged_attention_gqa_cpu, reshape_and_cache_cpu,
+    SamplingParams, Tensor, VitConfig, VitWeights, argmax_vocab_cpu, f32_to_f16_bits, gelu_cpu,
+    layer_norm_cpu, matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i4_cpu, matmul_bias_i8_cpu,
+    matmul_bias_q4_k_cpu, matmul_cpu, max_abs_diff, maxsim_cpu, multi_head_attention_cpu,
+    multi_head_attention_with_causal_cpu, pack_f16_matrix_row_major, pack_i4_matrix_row_major,
+    pack_i8_matrix_row_major, paged_attention_cpu, paged_attention_gqa_cpu, reshape_and_cache_cpu,
     residual_rms_norm_fused_cpu, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
@@ -17,9 +17,10 @@ use embedroute_gpu::{
     attention_gpu, attention_gqa_with_causal_gpu, attention_paged_f16_gpu, attention_paged_gpu,
     attention_paged_gqa_gpu, attention_paged_splitk_gpu, attention_with_causal_gpu, gelu_gpu,
     layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
-    matmul_bias_i4_gpu, matmul_bias_i8_gpu, matmul_gpu, maxsim_gpu, reshape_and_cache_f16_gpu,
-    reshape_and_cache_gpu, residual_layer_norm_gpu, residual_rms_norm_fused_gpu,
-    residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu, swiglu_gpu, vec_add_gpu,
+    matmul_bias_i4_gpu, matmul_bias_i8_gpu, matmul_bias_q4_k_gpu, matmul_gpu, maxsim_gpu,
+    reshape_and_cache_f16_gpu, reshape_and_cache_gpu, residual_layer_norm_gpu,
+    residual_rms_norm_fused_gpu, residual_rms_norm_gpu, rms_norm_gpu, rope_gpu, softmax_gpu,
+    swiglu_gpu, vec_add_gpu,
 };
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
@@ -2277,4 +2278,53 @@ fn vit_vision_encoder_matches_cpu_golden_across_precisions() {
     let sig_out = sig_gpu.forward_image(&ctx, &img).unwrap();
     assert_eq!(sig_out.len(), 32);
     assert!(max_abs_diff(&sig_cpu, &sig_out).unwrap() <= TOLERANCE);
+}
+
+#[test]
+fn matmul_bias_q4_k_matches_cpu_golden() {
+    let ctx = shared_ctx();
+    let m = 3_usize;
+    let k = 512_usize;
+    let n = 67_usize;
+    let a = Tensor::from_slice(
+        &(0..m * k)
+            .map(|i| (((i % 23) as f32) - 11.0) * 0.04)
+            .collect::<Vec<_>>(),
+        vec![m, k],
+    )
+    .unwrap();
+    let bias = Tensor::from_slice(
+        &(0..n)
+            .map(|i| ((i % 9) as f32) * 0.05 - 0.2)
+            .collect::<Vec<_>>(),
+        vec![n],
+    )
+    .unwrap();
+
+    let blocks_per_row = k / 256;
+    let mut w_q4k = vec![0_u8; n * blocks_per_row * 144];
+    for col in 0..n {
+        for b in 0..blocks_per_row {
+            let off = (col * blocks_per_row + b) * 144;
+            w_q4k[off..off + 2].copy_from_slice(&f32_to_f16_bits(0.125).to_le_bytes());
+            w_q4k[off + 2..off + 4].copy_from_slice(&f32_to_f16_bits(0.0625).to_le_bytes());
+            let sc: [u8; 8] = [1, 2, 3, 4, 17, 19, 21, 23];
+            let mn: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+            for j in 0..4 {
+                w_q4k[off + 4 + j] = (sc[j] & 0x3f) | ((sc[j + 4] >> 4) << 6);
+                w_q4k[off + 4 + j + 4] = (mn[j] & 0x3f) | ((mn[j + 4] >> 4) << 6);
+                w_q4k[off + 4 + j + 8] = (sc[j + 4] & 0x0f) | ((mn[j + 4] & 0x0f) << 4);
+            }
+            for i in 0..128 {
+                let lo = ((col + b + i) % 15) as u8;
+                let hi = ((col * 3 + b + i) % 15) as u8;
+                w_q4k[off + 16 + i] = lo | (hi << 4);
+            }
+        }
+    }
+
+    let expected = matmul_bias_q4_k_cpu(&a, &w_q4k, &bias, n).unwrap();
+    let actual = matmul_bias_q4_k_gpu(&ctx, &a, &w_q4k, n, &bias).unwrap();
+    let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "matmul_bias_q4_k diff={diff}");
 }

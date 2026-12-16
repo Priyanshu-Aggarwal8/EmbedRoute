@@ -212,6 +212,82 @@ pub fn matmul_bias_i8_gpu(
     )
 }
 
+pub fn matmul_bias_q4_k_gpu(
+    ctx: &GpuContext,
+    a: &Tensor,
+    w_q4k_bytes: &[u8],
+    n_usize: usize,
+    bias: &Tensor,
+) -> Result<Tensor, GpuError> {
+    let (m_usize, k_usize) = a.dims_2d()?;
+    if k_usize == 0 || !k_usize.is_multiple_of(256) {
+        return Err(CoreError::InvalidConfig(format!(
+            "matmul_bias_q4_k_gpu requires k multiple of 256, got {k_usize}"
+        ))
+        .into());
+    }
+    let blocks_per_row = k_usize / 256;
+    let expected_bytes = n_usize * blocks_per_row * 144;
+    if w_q4k_bytes.len() != expected_bytes {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: expected_bytes,
+            actual: w_q4k_bytes.len(),
+        }
+        .into());
+    }
+    let bias_len = bias.dims_1d()?;
+    if bias_len != n_usize {
+        return Err(CoreError::ParamLengthMismatch {
+            expected: n_usize,
+            actual: bias_len,
+        }
+        .into());
+    }
+    let words: Vec<u32> = w_q4k_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect();
+    let m = u32::try_from(m_usize).map_err(|_| GpuError::LengthOverflow(m_usize))?;
+    let n = u32::try_from(n_usize).map_err(|_| GpuError::LengthOverflow(n_usize))?;
+    let k = u32::try_from(k_usize).map_err(|_| GpuError::LengthOverflow(k_usize))?;
+    let bpr =
+        u32::try_from(blocks_per_row).map_err(|_| GpuError::LengthOverflow(blocks_per_row))?;
+    let out_len = m_usize
+        .checked_mul(n_usize)
+        .ok_or(GpuError::LengthOverflow(usize::MAX))?;
+    let out_bytes = (out_len * std::mem::size_of::<f32>()) as u64;
+
+    let params_buf = buffer::uniform_buffer(
+        ctx,
+        "matmul-q4k-params",
+        &MatmulF16Params {
+            m,
+            n,
+            k,
+            n_pairs: bpr,
+        },
+    );
+    let a_buf = buffer::storage_read_f32(ctx, "matmul-q4k-a", a.as_slice());
+    let w_buf = buffer::storage_read_u32(ctx, "matmul-q4k-w", &words);
+    let bias_buf = buffer::storage_read_f32(ctx, "matmul-q4k-bias", bias.as_slice());
+    let c_buf = buffer::storage_rw_buffer(ctx, "matmul-q4k-c", out_bytes);
+
+    dispatch::dispatch_compute(
+        ctx,
+        "matmul-bias-q4k",
+        wgpu::include_wgsl!("../shaders/matmul_bias_q4_k.wgsl"),
+        &[&params_buf, &a_buf, &w_buf, &bias_buf, &c_buf],
+        [n.div_ceil(64), m, 1],
+    );
+    let data = buffer::readback_f32(ctx, &c_buf, out_len)?;
+    Ok(Tensor::new(
+        data,
+        TensorShape::new(vec![m_usize, n_usize])?,
+    )?)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_bias_i4_gpu(
     ctx: &GpuContext,

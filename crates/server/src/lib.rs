@@ -75,11 +75,48 @@ impl From<Arc<SemanticRouter>> for HotRouter {
     }
 }
 
+#[derive(Clone)]
+pub struct TokenBucketLimiter {
+    rps: f64,
+    capacity: f64,
+    state: Arc<Mutex<(f64, std::time::Instant)>>,
+}
+
+impl TokenBucketLimiter {
+    pub fn new(rps: f64) -> Self {
+        let clamped = rps.max(0.1);
+        let cap = clamped.max(1.0);
+        Self {
+            rps: clamped,
+            capacity: cap,
+            state: Arc::new(Mutex::new((cap, std::time::Instant::now()))),
+        }
+    }
+
+    pub fn allow(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return true;
+        };
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(guard.1).as_secs_f64();
+        guard.0 = (guard.0 + elapsed * self.rps).min(self.capacity);
+        guard.1 = now;
+        if guard.0 >= 1.0 {
+            guard.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ServerRuntime {
     pub request_timeout: Option<Duration>,
     pub inflight: Option<Arc<Semaphore>>,
     pub api_key: Option<Arc<str>>,
+    pub rate_limiter: Option<TokenBucketLimiter>,
+    pub cors_origins: Option<Arc<str>>,
 }
 
 impl ServerRuntime {
@@ -95,6 +132,16 @@ impl ServerRuntime {
                 .map(|cap| Arc::new(Semaphore::new(cap))),
             api_key: cfg
                 .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Arc::from),
+            rate_limiter: cfg
+                .rate_limit_rps
+                .filter(|&r| r > 0.0 && r.is_finite())
+                .map(TokenBucketLimiter::new),
+            cors_origins: cfg
+                .cors_origins
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -200,6 +247,10 @@ pub struct ServerConfig {
     pub max_loaded_models: Option<usize>,
     #[serde(default)]
     pub hybrid_alpha: Option<f32>,
+    #[serde(default)]
+    pub rate_limit_rps: Option<f64>,
+    #[serde(default)]
+    pub cors_origins: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -457,6 +508,8 @@ pub fn build_embedder_from_spec(
         batch_max_tokens: base.and_then(|b| b.batch_max_tokens),
         max_loaded_models: None,
         hybrid_alpha: base.and_then(|b| b.hybrid_alpha),
+        rate_limit_rps: None,
+        cors_origins: None,
     };
     Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
 }
