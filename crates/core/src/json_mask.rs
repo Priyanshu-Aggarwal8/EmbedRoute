@@ -366,9 +366,8 @@ mod tests {
             Some(4),
             SamplingParams {
                 max_tokens: 8,
-                temperature: 0.0,
-                top_p: 1.0,
                 seed: 1,
+                ..SamplingParams::default()
             },
             0,
         );
@@ -380,9 +379,8 @@ mod tests {
             Some(4),
             SamplingParams {
                 max_tokens: 8,
-                temperature: 0.0,
-                top_p: 1.0,
                 seed: 1,
+                ..SamplingParams::default()
             },
             1,
         );
@@ -394,9 +392,8 @@ mod tests {
             Some(4),
             SamplingParams {
                 max_tokens: 8,
-                temperature: 0.0,
-                top_p: 1.0,
                 seed: 1,
+                ..SamplingParams::default()
             },
             2,
         );

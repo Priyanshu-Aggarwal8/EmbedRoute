@@ -14,7 +14,9 @@ use crate::{
 pub struct SamplingParams {
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_k: usize,
     pub top_p: f32,
+    pub repetition_penalty: f32,
     pub seed: u64,
 }
 
@@ -23,20 +25,56 @@ impl Default for SamplingParams {
         Self {
             max_tokens: 64,
             temperature: 0.0,
+            top_k: 0,
             top_p: 1.0,
+            repetition_penalty: 1.0,
             seed: 42,
         }
     }
 }
 
+impl SamplingParams {
+    #[inline]
+    pub fn is_greedy_fast_path(self) -> bool {
+        self.temperature <= 0.0 && self.repetition_penalty <= 1.0
+    }
+}
+
 pub fn sample_next_token(logits: &[f32], params: SamplingParams, step: usize) -> u32 {
+    sample_next_token_with_history(logits, params, &[], step)
+}
+
+pub fn sample_next_token_with_history(
+    logits: &[f32],
+    params: SamplingParams,
+    seen_tokens: &[u32],
+    step: usize,
+) -> u32 {
     if logits.is_empty() {
         return 0;
     }
+    let mut adjusted;
+    let scores: &[f32] = if params.repetition_penalty > 1.0 && !seen_tokens.is_empty() {
+        adjusted = logits.to_vec();
+        let penalty = params.repetition_penalty;
+        for &tok in seen_tokens {
+            if let Some(slot) = adjusted.get_mut(tok as usize) {
+                *slot = if *slot < 0.0 {
+                    *slot * penalty
+                } else {
+                    *slot / penalty
+                };
+            }
+        }
+        &adjusted
+    } else {
+        logits
+    };
+
     if params.temperature <= 0.0 {
         let mut best_id = 0_usize;
         let mut best_val = f32::NEG_INFINITY;
-        for (i, &val) in logits.iter().enumerate() {
+        for (i, &val) in scores.iter().enumerate() {
             if val > best_val {
                 best_val = val;
                 best_id = i;
@@ -44,13 +82,20 @@ pub fn sample_next_token(logits: &[f32], params: SamplingParams, step: usize) ->
         }
         return best_id as u32;
     }
+
     let inv_temp = 1.0 / params.temperature.max(1e-5);
-    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(usize, f32)> = logits
+    let max_logit = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = scores
         .iter()
         .enumerate()
         .map(|(i, &v)| (i, ((v - max_logit) * inv_temp).exp()))
         .collect();
+
+    if params.top_k > 0 && params.top_k < probs.len() {
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        probs.truncate(params.top_k);
+    }
+
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();
     if total <= 0.0 || !total.is_finite() {
         return 0;
@@ -648,7 +693,7 @@ impl ModernBertWeights {
                 break;
             }
             let logits = self.next_token_logits_cpu(&seq)?;
-            let next_id = sample_next_token(&logits, sampling, step);
+            let next_id = sample_next_token_with_history(&logits, sampling, &seq, step);
             if Some(next_id) == eos_token_id {
                 break;
             }
@@ -810,13 +855,40 @@ pub(crate) mod tests {
                 &[2, 5, 7],
                 SamplingParams {
                     max_tokens: 4,
-                    temperature: 0.0,
-                    top_p: 1.0,
                     seed: 1,
+                    ..SamplingParams::default()
                 },
                 None,
             )
             .unwrap();
         assert_eq!(generated_ids.len(), 4);
+
+        let logits = [1.0_f32, 3.0, 2.9, 0.1];
+        let penalized = sample_next_token_with_history(
+            &logits,
+            SamplingParams {
+                temperature: 0.0,
+                repetition_penalty: 2.0,
+                ..SamplingParams::default()
+            },
+            &[1],
+            0,
+        );
+        assert_eq!(penalized, 2);
+
+        for step in 0..16 {
+            let pick = sample_next_token(
+                &[0.1, 4.0, 3.9, 0.2],
+                SamplingParams {
+                    temperature: 1.0,
+                    top_k: 2,
+                    top_p: 1.0,
+                    seed: 99,
+                    ..SamplingParams::default()
+                },
+                step,
+            );
+            assert!(pick == 1 || pick == 2, "top_k=2 picked {pick}");
+        }
     }
 }

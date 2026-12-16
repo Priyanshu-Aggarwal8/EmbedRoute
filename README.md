@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.0.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.1.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,14 +24,14 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.0.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.1.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe (`EMBEDROUTE_ADAPTER` & multi-GPU `EMBEDROUTE_ADAPTERS`) |
-| **Tokenizer & format runtime** | C++ `tokenizers` / `llama.cpp` FFI | Pure-Rust `WordPiece`, `BPE`, `Unigram` Viterbi + **`safetensors` & zero-C++ `GGUF` (`Q8_0`/`Q4_0`/`F16`)** |
+| **Tokenizer & format runtime** | C++ `tokenizers` / `llama.cpp` FFI | Pure-Rust `WordPiece`, `BPE`, `Unigram` Viterbi + **`safetensors` & zero-C++ `GGUF` (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`F16`)** |
 | **Weight & KV precision** | FP32 / vendor-specific INT8 | `F32`, `F16Packed` (`2x`), `SHADER_F16`, `I8` (`4x`), **`I4` (`8x` INT4)** + **`EMBEDROUTE_KV_CACHE=f16` (`2x` KV)** |
-| **Attention & decode loop** | Static padded CUDA kernels | **`GQA`**, **Ragged `cu_seqlens`**, **Continuous Batched `PagedAttention`**, **Split-K FlashDecoding**, **Speculative Decode** |
+| **Attention & decode loop** | Static padded CUDA kernels | **`GQA`**, **Ragged `cu_seqlens`**, **Continuous Batched `PagedAttention`**, **Split-K FlashDecoding**, **Speculative Decode**, **`top_k`/rep-penalty/`stop`** |
 | **Semantic routing & rerank** | Separate app code + vector store | Built-in **L1 -> L1.5 -> L2 / `IVF` (`6.82x`) / Hybrid BM25+Dense (`EMRTIDX3`)** + **ColBERT `MaxSim` & Cross-Encoder** |
-| **OpenAI & streaming** | Separate serving runtimes | Unified **`/v1/embeddings`**, **`/v1/rerank`**, **`/v1/route`**, **`/v1/chat/completions` (SSE + `json_object`)**, & gRPC `EmbedStream` |
+| **OpenAI, Studio & streaming** | Separate UIs + serving runtimes | Unified **EmbedRoute Studio UI (`GET /`)**, **`/v1/embeddings`**, **`/v1/rerank`**, **`/v1/route`**, **`/v1/chat/completions`**, & gRPC `EmbedStream` |
 | **Deployment footprint** | Multi-GB CUDA base images | Prebuilt single release binary + multi-arch GHCR Docker images |
 | **Correctness guarantee** | Implicit framework kernels | All `32` WGSL shaders verified by `naga` (SPIR-V/MSL/HLSL) + CPU differential tests (`1e-4`) |
 
@@ -40,9 +40,10 @@ EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transform
 ## Key Capabilities
 
 - **Supported Model Families:** `BERT` (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`), `NomicBert` (`nomic-embed-text-v1.5`), `RoBERTa` / `XLM-RoBERTa`, `ModernBERT`, Cross-Encoder rerankers (`bge-reranker-base` / `classifier.*` unnormalized logits), and causal `GQA` decoders (`qwen2`, `qwen3`, `llama`, `mistral` with `RMSNorm`, RoPE, `LastToken` pooling, and optional `lm_head` / tied word embeddings).
-- **Zero-C++ HuggingFace Loaders & Streaming Decode:** Reads `.safetensors` (`F32`, `BF16`, `F16`), auto-detects `config.json` (including `num_key_value_heads`), and loads `vocab.txt` or HuggingFace `tokenizer.json` with single-text, pair (`encode_pair`), and `Tokenizer::decode` without native C++ bindings.
-- **OpenAI API, Reranking & gRPC Dual Transport:**
-  - HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions` + `float` / `base64`), `POST /v1/rerank` (raw-logit Cross-Encoder + `top_n` + `return_documents`), `POST /v1/chat/completions` (`PagedAttention` decode + `fork_prefix` KV sharing + `stream: true` SSE & non-streaming JSON), `POST /v1/route` (`top_k` + batching), `POST /v1/routes/reload`, `GET /v1/models`, `POST /v1/models/load`, `DELETE /v1/models/{id}`, `GET /metrics`, `GET /healthz`, `GET /readyz`.
+- **Zero-C++ HuggingFace & GGUF Loaders + Streaming Decode:** Reads `.safetensors` (`F32`, `BF16`, `F16`) and pure-Rust **GGUF v2/v3** (`F32`, `F16`, `Q8_0`, `Q4_0`, **`Q4_K`**, **`Q6_K`**), auto-detects `config.json` (including `num_key_value_heads`), and loads `vocab.txt` or HuggingFace `tokenizer.json` with single-text, pair (`encode_pair`), and `Tokenizer::decode` without native C++ bindings.
+- **Built-In EmbedRoute Studio UI (`GET /`), OpenAI API & gRPC Dual Transport:**
+  - Studio Dashboard (`GET /`): Visual model discovery (`/v1/studio/catalog`), live quantization loader, CPU-vs-GPU parity verifier (`/v1/studio/verify`), interactive 4-step workflow runner, pairwise cosine similarity heatmap, and live task stream (`/v1/studio/tasks`).
+  - HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions` + `float` / `base64`), `POST /v1/rerank` (`strategy: "auto" | "maxsim"` + `top_n` + `return_documents`), `POST /v1/chat/completions` (`PagedAttention` decode + `fork_prefix` KV sharing + `temperature`/`top_k`/`top_p`/`repetition_penalty`/`stop` + `stream: true` SSE & JSON), `POST /v1/route` (`top_k` + batching), `POST /v1/routes/reload`, `GET /v1/models`, `POST /v1/models/load`, `DELETE /v1/models/{id}`, `GET /metrics`, `GET /healthz`, `GET /readyz`.
   - HTTP/2 gRPC (`tonic`): Binary Protobuf (`prost`) & JSON dual-codec support on `/embedroute.v1.EmbedRouteService/Embed`, `/EmbedStream` (server-streaming), `/Route`, `/RouteBatch`, `/Rerank`, and `/grpc.health.v1.Health/Check`.
 - **Enterprise Hardening & Observability (`v3.0.0`):** `x-request-id` correlation headers, constant-time `EMBEDROUTE_API_KEY` Bearer authentication, `EMBEDROUTE_MAX_INFLIGHT` (`429` / `RESOURCE_EXHAUSTED`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504` / `DEADLINE_EXHAUSTED`), multi-model `ModelRegistry` (`EMBEDROUTE_MODELS_CONFIG`), two-stage off-thread tokenization pipeline, persistent `EMRTIDX1` / clustered `IVF` `EMRTIDX2` route index snapshotting (`EMBEDROUTE_IVF_CLUSTERS`), LRU-bounded `ModelRegistry` (`EMBEDROUTE_MAX_LOADED_MODELS`), async OTLP/HTTP span export (`OTEL_EXPORTER_OTLP_ENDPOINT`), Unix `SIGTERM` / `Ctrl+C` graceful drain, and prebuilt cross-platform release binaries.
 
@@ -65,7 +66,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic / EmbedStream)
 | Crate | Purpose |
 | --- | --- |
 | `embedroute-core` ([crates/core](crates/core)) | Contiguous `Tensor` storage, WordPiece/BPE/Unigram tokenizers (`encode`/`encode_pair`/`decode`), HF loaders (`GQA` + `lm_head`), F16/I8/group-wise I4 packers, `PagedBlockAllocator`, and CPU golden ops |
-| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context (`EMBEDROUTE_ADAPTER` pinning), `25` portable WGSL shaders (`GQA`, ragged `cu_seqlens` varlen FlashAttention, `reshape_and_cache.wgsl` + `attention_paged.wgsl`, `GpuCausalDecoder`, `matmul_bias_i4.wgsl`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), and `naga` validation |
+| `embedroute-gpu` ([crates/gpu-kernels](crates/gpu-kernels)) | `wgpu` context (`EMBEDROUTE_ADAPTER` pinning), `32` portable WGSL shaders (`GQA`, ragged `cu_seqlens` varlen FlashAttention, `reshape_and_cache.wgsl` + `attention_paged.wgsl`, Split-K FlashDecoding, `maxsim.wgsl`, `GpuCausalDecoder`, `SpeculativeDecoder`, `PipelineCausalDecoder`, `matmul_bias_i4.wgsl`, `I8Packed`, `F16Auto`, SwiGLU, cosine scoring), and `naga` validation |
 | `embedroute-router` ([crates/router](crates/router)) | L1/L1.5 caches, L2 cosine + Top-K lookup, spherical K-Means `IVF` clustering, query/document prefixes, and `EMRTIDX1`/`EMRTIDX2` persistent binary route indexes |
 | `embedroute-server` ([crates/server](crates/server)) | Dual Axum HTTP + Tonic gRPC server, `/v1/embeddings`, `/v1/rerank`, `/v1/chat/completions` (SSE), `/v1/models/load`, `EmbedStream`, pipelined token-budgeted `TokenBatcher`, LRU `ModelRegistry`, OTLP traces, Prometheus metrics, and CLI subcommands |
 | `embedroute-benches` ([benches](benches)) | `criterion` benchmarks comparing CPU golden references vs `wgpu` and router lookups |
@@ -76,7 +77,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic / EmbedStream)
 
 ### 1. Prebuilt Binary or Source Build
 
-Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v3.0.0), or build from source with Rust `1.88+`:
+Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.1.0), or build from source with Rust `1.88+`:
 
 ```bash
 # Download a HuggingFace model (presets: bge-small, minilm, nomic, bge-reranker, modernbert)
@@ -250,7 +251,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Validate all `25` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
+Validate all `32` `.wgsl` shaders to SPIR-V, MSL, and HLSL:
 
 ```bash
 cargo install naga-cli --locked --version 31.0.1

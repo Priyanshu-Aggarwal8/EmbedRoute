@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use embedroute_core::{
     BertWeights, JsonMaskState, ModelWeights, ModernBertWeights, NomicWeights, RerankHead,
-    SamplingParams, TokenBatch, Tokenizer, l2_normalize_cpu, maxsim_cpu, sample_next_token,
+    SamplingParams, TokenBatch, Tokenizer, l2_normalize_cpu, maxsim_cpu,
+    sample_next_token_with_history,
 };
 use embedroute_gpu::{
     DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer,
@@ -159,6 +160,7 @@ struct RunningChatSlot {
     vocab_pieces: Option<Arc<Vec<String>>>,
     json_mask: Option<JsonMaskState>,
     token_tx: mpsc::Sender<Result<Option<u32>, String>>,
+    seen_tokens: Vec<u32>,
     emitted: usize,
 }
 
@@ -188,7 +190,7 @@ impl RunningChatSlot {
             }
             tok
         } else {
-            sample_next_token(logits, self.sampling, self.emitted)
+            sample_next_token_with_history(logits, self.sampling, &self.seen_tokens, self.emitted)
         }
     }
 }
@@ -232,7 +234,9 @@ impl CausalScheduler {
                     }
 
                     for job in arrived {
-                        let use_argmax = job.sampling.temperature <= 0.0 && job.json_mask.is_none();
+                        let use_argmax =
+                            job.sampling.is_greedy_fast_path() && job.json_mask.is_none();
+                        let initial_seen = job.prompt_ids.clone();
                         match worker_dec.prefill_for_scheduler(
                             &worker_ctx,
                             &job.prompt_ids,
@@ -246,6 +250,7 @@ impl CausalScheduler {
                                     vocab_pieces: job.vocab_pieces,
                                     json_mask: job.json_mask,
                                     token_tx: job.token_tx,
+                                    seen_tokens: initial_seen,
                                     emitted: 0,
                                 };
                                 let tok = r.select_from_output(&logits, argmax_id, vocab_size);
@@ -256,6 +261,7 @@ impl CausalScheduler {
                                     let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
                                     continue;
                                 }
+                                r.seen_tokens.push(tok);
                                 r.emitted += 1;
                                 let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
                                 if !client_open
@@ -281,7 +287,7 @@ impl CausalScheduler {
 
                     let all_argmax = running
                         .iter()
-                        .all(|r| r.sampling.temperature <= 0.0 && r.json_mask.is_none());
+                        .all(|r| r.sampling.is_greedy_fast_path() && r.json_mask.is_none());
                     let mut slots: Vec<DecodeActiveSlot> =
                         running.iter().map(|r| r.slot.clone()).collect();
                     match worker_dec.step_batch_for_scheduler(&worker_ctx, &mut slots, all_argmax) {
@@ -305,6 +311,7 @@ impl CausalScheduler {
                                     let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
                                     continue;
                                 }
+                                r.seen_tokens.push(tok);
                                 r.emitted += 1;
                                 let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
                                 if !client_open

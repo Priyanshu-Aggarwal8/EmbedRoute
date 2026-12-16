@@ -221,6 +221,16 @@ pub struct ModelEntrySpec {
     pub force_cpu: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadedModelInfo {
+    pub id: String,
+    pub arch: &'static str,
+    pub precision: &'static str,
+    pub dim: usize,
+    pub is_default: bool,
+    pub supports_chat: bool,
+}
+
 #[derive(Clone)]
 pub struct ModelRegistry {
     default_id: Arc<RwLock<String>>,
@@ -348,6 +358,30 @@ impl ModelRegistry {
         let mut ids: Vec<String> = map.keys().cloned().collect();
         ids.sort();
         ids
+    }
+
+    pub fn details(&self) -> Vec<LoadedModelInfo> {
+        let Ok(map) = self.models.read() else {
+            return Vec::new();
+        };
+        let default_id = self
+            .default_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut out: Vec<LoadedModelInfo> = map
+            .iter()
+            .map(|(id, emb)| LoadedModelInfo {
+                id: id.clone(),
+                arch: emb.arch_kind(),
+                precision: emb.precision_kind(),
+                dim: emb.dim(),
+                is_default: id == &default_id,
+                supports_chat: emb.supports_chat(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
     }
 
     pub fn register_manifest_file(
@@ -808,6 +842,27 @@ pub async fn serve_dual_with_registry(
     routes_path: Option<PathBuf>,
     runtime: ServerRuntime,
 ) -> Result<(), ServerError> {
+    serve_dual_with_config(
+        http_addr,
+        grpc_addr,
+        router,
+        registry,
+        routes_path,
+        runtime,
+        None,
+    )
+    .await
+}
+
+pub async fn serve_dual_with_config(
+    http_addr: SocketAddr,
+    grpc_addr: SocketAddr,
+    router: Arc<SemanticRouter>,
+    registry: ModelRegistry,
+    routes_path: Option<PathBuf>,
+    runtime: ServerRuntime,
+    base_config: Option<Arc<ServerConfig>>,
+) -> Result<(), ServerError> {
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
 
@@ -817,6 +872,9 @@ pub async fn serve_dual_with_registry(
         .with_registry(registry.clone())
         .with_runtime(runtime.clone());
     app_state.routes_path = routes_path;
+    if let Some(cfg) = base_config {
+        app_state = app_state.with_base_config(cfg);
+    }
     let app = http::build_http_router(app_state);
     let grpc_svc =
         grpc::EmbedRouteGrpcService::new(hot_router.clone(), registry.default_embedder())

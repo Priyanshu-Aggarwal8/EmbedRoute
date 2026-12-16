@@ -2,6 +2,11 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [4.1.0] - 2026-12-16
+- **EmbedRoute Studio UI & Live Task Execution Stream (`GET /`):** Added a self-contained pure-Rust control workbench served directly at `/` (`crates/server/src/ui.html`), backed by `/v1/studio/catalog` (canonical local `.safetensors`/`.gguf` discovery + `ModelRegistry::details()`), `/v1/studio/verify` (live CPU-vs-GPU differential parity verification), `/v1/studio/routes`, and `/v1/studio/tasks` (120-entry ring buffer recording real-time task execution across all HTTP endpoints) with a 1-click 4-stage pipeline runner, live quantization selector (`f32`/`f16`/`f16_hw`/`i8`/`i4`), pairwise cosine similarity matrix, and semantic router score bars.
+- **GGUF K-Quant Super-Blocks (`Q4_K` & `Q6_K`):** Extended `embedroute-core::gguf` (`GgmlType::Q4K = 12`, `GgmlType::Q6K = 14`) with exact 256-element GGML super-block dequantization (`get_scale_min_k4` 6-bit packed scales/mins for `Q4_K`; interleaved `ql`/`qh`/`i8` scales for `Q6_K`), unlocking mainstream community `Q4_K_M` and `Q6_K` GGUF checkpoints cleanly without C++ FFI.
+- **Production Causal Sampling (`top_k`, `repetition_penalty`, `stop` sequences):** Added `top_k`, `repetition_penalty` (CTRL multiplicative scaling over seen prompt/generated history), `seed`, and OpenAI string/array `stop` sequences across `SamplingParams`, `sample_next_token_with_history`, `GpuCausalDecoder`, `CausalScheduler`, and `POST /v1/chat/completions` (both JSON and bounded-lookback SSE streaming).
+
 ## [4.0.0] - 2026-12-12
 - **Split-K FlashDecoding (`attention_paged_splitk.wgsl` + `attention_paged_splitk_reduce.wgsl`):** Added two-stage Split-K KV partitioning across GPU compute units (`attention_paged_splitk_gpu`) with log-sum-exp partial rescaling matching `paged_attention_gqa_cpu` within `1e-4`.
 - **Pure-Rust GGUF Quantized Loader (`embedroute-core::gguf`):** Added zero-dependency GGUF v2/v3 parser supporting `F32`, `F16`, `Q8_0`, and `Q4_0` block-quantized tensors, GGUF metadata inference, and automatic detection in `load_model_weights_auto` alongside `.safetensors`.

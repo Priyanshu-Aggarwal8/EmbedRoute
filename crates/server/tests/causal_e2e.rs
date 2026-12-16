@@ -340,9 +340,8 @@ async fn continuous_scheduler_concurrent_chat_and_json_response_format_work() {
             &["hello gpu", "vulkan hello"],
             SamplingParams {
                 max_tokens: 3,
-                temperature: 0.0,
-                top_p: 1.0,
                 seed: 1,
+                ..SamplingParams::default()
             },
             None,
         )
@@ -581,6 +580,7 @@ async fn colbert_maxsim_rerank_speculative_and_pipeline_e2e() {
     assert_eq!(spec_chat.status(), StatusCode::OK);
 
     let pipe_chat = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -616,6 +616,39 @@ async fn colbert_maxsim_rerank_speculative_and_pipeline_e2e() {
         spec_parsed.choices[0].message.content,
         pipe_parsed.choices[0].message.content
     );
+
+    let sampled_chat = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "qwen2-pipe",
+                        "messages": [{"role": "user", "content": "vulkan gpu"}],
+                        "max_tokens": 5,
+                        "temperature": 0.8,
+                        "top_k": 4,
+                        "top_p": 0.9,
+                        "repetition_penalty": 1.2,
+                        "seed": 123,
+                        "stop": [" "]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sampled_chat.status(), StatusCode::OK);
+    let sampled_parsed: ChatCompletionsResponse = serde_json::from_slice(
+        &axum::body::to_bytes(sampled_chat.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!sampled_parsed.choices[0].message.content.contains(' '));
 }
 
 #[test]
@@ -651,9 +684,8 @@ fn real_qwen2_gqa_causal_decode_matches_cpu_golden() {
 
     let sampling = SamplingParams {
         max_tokens: 4,
-        temperature: 0.0,
-        top_p: 1.0,
         seed: 1,
+        ..SamplingParams::default()
     };
     let gpu_ids = decoder
         .generate(&ctx, &batch.input_ids, sampling, None)

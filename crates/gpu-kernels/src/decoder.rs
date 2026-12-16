@@ -2,7 +2,8 @@ use std::sync::Mutex;
 
 use embedroute_core::{
     CoreError, JsonMaskState, KV_PAGE_SIZE, KvCachePrecision, ModernBertConfig, ModernBertWeights,
-    PagedBlockAllocator, PrefixCache, SamplingParams, Tensor, TensorShape, sample_next_token,
+    PagedBlockAllocator, PrefixCache, SamplingParams, Tensor, TensorShape,
+    sample_next_token_with_history,
 };
 
 use crate::bert::{
@@ -884,9 +885,10 @@ impl GpuCausalDecoder {
         let s = &mut *session;
         self.validate_prompt(prompt_ids, s.max_seq_len)?;
 
-        let use_gpu_argmax = sampling.temperature <= 0.0 && json_mask.is_none();
+        let use_gpu_argmax = sampling.is_greedy_fast_path() && json_mask.is_none();
         let (mut slot, first_out) = self.begin_slot(ctx, s, prompt_ids, use_gpu_argmax)?;
 
+        let mut seen = prompt_ids.to_vec();
         let mut cur_step_out = first_out;
         let run_result = (|| -> Result<Vec<u32>, GpuError> {
             let mut generated = Vec::new();
@@ -896,6 +898,7 @@ impl GpuCausalDecoder {
                     0,
                     self.config.vocab_size,
                     sampling,
+                    &seen,
                     step,
                     eos_token_id,
                     vocab_pieces,
@@ -905,6 +908,7 @@ impl GpuCausalDecoder {
                     break;
                 }
                 generated.push(next_id);
+                seen.push(next_id);
                 if !on_token(next_id) || generated.len() >= sampling.max_tokens {
                     break;
                 }
@@ -958,10 +962,11 @@ impl GpuCausalDecoder {
             self.validate_prompt(p, s.max_seq_len)?;
         }
 
-        let use_gpu_argmax = sampling.temperature <= 0.0;
+        let use_gpu_argmax = sampling.is_greedy_fast_path();
         let mut active: Vec<Option<DecodeActiveSlot>> = Vec::with_capacity(prompts.len());
         let mut step_outs: Vec<Option<(StepOutput, usize)>> = Vec::with_capacity(prompts.len());
         let mut generated = vec![Vec::new(); prompts.len()];
+        let mut seen_all: Vec<Vec<u32>> = prompts.iter().map(|p| p.to_vec()).collect();
 
         for p in prompts {
             match self.begin_slot(ctx, s, p, use_gpu_argmax) {
@@ -990,6 +995,7 @@ impl GpuCausalDecoder {
                     *out_row,
                     self.config.vocab_size,
                     sampling,
+                    &seen_all[idx],
                     step,
                     eos_token_id,
                     None,
@@ -1001,6 +1007,7 @@ impl GpuCausalDecoder {
                     continue;
                 }
                 generated[idx].push(next_id);
+                seen_all[idx].push(next_id);
                 if generated[idx].len() >= sampling.max_tokens || slot.cur_len + 1 >= s.max_seq_len
                 {
                     let done = maybe_slot.take().unwrap();
@@ -1715,6 +1722,7 @@ fn pick_next_token(
     row: usize,
     vocab_size: usize,
     sampling: SamplingParams,
+    seen_tokens: &[u32],
     step: usize,
     eos_token_id: Option<u32>,
     vocab_pieces: Option<&[String]>,
@@ -1733,7 +1741,7 @@ fn pick_next_token(
                 }
                 tok
             } else {
-                sample_next_token(row_logits, sampling, step)
+                sample_next_token_with_history(row_logits, sampling, seen_tokens, step)
             }
         }
     }

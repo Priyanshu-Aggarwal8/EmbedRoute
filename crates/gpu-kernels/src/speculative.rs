@@ -79,9 +79,8 @@ impl SpeculativeDecoder {
                 &seq,
                 SamplingParams {
                     max_tokens: k,
-                    temperature: 0.0,
-                    top_p: 1.0,
                     seed: 1,
+                    ..SamplingParams::default()
                 },
                 eos_token_id,
             )?;

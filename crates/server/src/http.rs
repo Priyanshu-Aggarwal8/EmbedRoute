@@ -1,18 +1,19 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use embedroute_core::SamplingParams;
+use embedroute_core::{SamplingParams, max_abs_diff};
 use embedroute_router::{RouteDecision, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
@@ -26,6 +27,64 @@ use crate::{
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvent {
+    pub seq: u64,
+    pub timestamp_ms: u128,
+    pub kind: String,
+    pub model: String,
+    pub precision: String,
+    pub status: u16,
+    pub latency_ms: f64,
+    pub summary: String,
+}
+
+#[derive(Clone, Default)]
+pub struct TaskLog {
+    inner: Arc<Mutex<VecDeque<TaskEvent>>>,
+    seq: Arc<AtomicU64>,
+}
+
+impl TaskLog {
+    pub fn record(
+        &self,
+        kind: &str,
+        model: &str,
+        precision: &str,
+        status: u16,
+        latency_ms: f64,
+        summary: String,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let event = TaskEvent {
+            seq,
+            timestamp_ms,
+            kind: kind.to_string(),
+            model: model.to_string(),
+            precision: precision.to_string(),
+            status,
+            latency_ms,
+            summary,
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.len() >= 120 {
+                guard.pop_back();
+            }
+            guard.push_front(event);
+        }
+    }
+
+    pub fn list(&self) -> Vec<TaskEvent> {
+        self.inner
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub router: HotRouter,
@@ -34,6 +93,7 @@ pub struct AppState {
     pub routes_path: Option<PathBuf>,
     pub runtime: ServerRuntime,
     pub base_config: Option<Arc<ServerConfig>>,
+    pub tasks: TaskLog,
 }
 
 impl AppState {
@@ -46,6 +106,7 @@ impl AppState {
             routes_path: None,
             runtime: ServerRuntime::default(),
             base_config: None,
+            tasks: TaskLog::default(),
         }
     }
 
@@ -219,6 +280,31 @@ pub struct ResponseFormat {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopSequences {
+    fn into_vec(self) -> Vec<String> {
+        let raw = match self {
+            Self::Single(s) => vec![s],
+            Self::Multiple(v) => v,
+        };
+        raw.into_iter().filter(|s| !s.is_empty()).collect()
+    }
+}
+
+fn trim_at_stop(text: &str, stops: &[String]) -> String {
+    let earliest = stops.iter().filter_map(|s| text.find(s.as_str())).min();
+    match earliest {
+        Some(idx) => text[..idx].to_string(),
+        None => text.to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ChatCompletionsRequest {
     pub model: Option<String>,
     pub messages: Vec<ChatMessage>,
@@ -227,7 +313,15 @@ pub struct ChatCompletionsRequest {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
@@ -284,9 +378,14 @@ struct ErrorBody {
 
 pub fn build_http_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(studio_ui))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .route("/v1/studio/catalog", get(studio_catalog))
+        .route("/v1/studio/tasks", get(studio_tasks))
+        .route("/v1/studio/routes", get(studio_routes))
+        .route("/v1/studio/verify", post(studio_verify))
         .route("/v1/models", get(models))
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/{id}", delete(unload_model))
@@ -471,6 +570,14 @@ async fn reload_routes(
         gpu_scorer,
         "reloaded semantic routes"
     );
+    state.tasks.record(
+        "routes_reload",
+        state.embedder.model_name(),
+        state.embedder.precision_kind(),
+        200,
+        0.0,
+        format!("utterances={utterances}, gpu_scorer={gpu_scorer}"),
+    );
 
     Ok(Json(ReloadRoutesResponse {
         status: "reloaded",
@@ -501,6 +608,7 @@ async fn load_model(
     State(state): State<AppState>,
     Json(spec): Json<ModelEntrySpec>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
     if spec.id.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -538,6 +646,16 @@ async fn load_model(
         )
     })?;
 
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    state.tasks.record(
+        "quantize_load",
+        &id_clone,
+        loaded.1,
+        200,
+        latency_ms,
+        format!("arch={}, dim={}", loaded.0, loaded.2),
+    );
+
     Ok(Json(serde_json::json!({
         "status": "loaded",
         "id": id_clone,
@@ -553,11 +671,16 @@ async fn unload_model(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     match state.registry.unregister(&id) {
-        Ok(true) => Ok(Json(serde_json::json!({
-            "status": "unloaded",
-            "id": id,
-            "models": state.registry.list(),
-        }))),
+        Ok(true) => {
+            state
+                .tasks
+                .record("unload", &id, "-", 200, 0.0, "unloaded model".to_string());
+            Ok(Json(serde_json::json!({
+                "status": "unloaded",
+                "id": id,
+                "models": state.registry.list(),
+            })))
+        }
         Ok(false) => Err((
             StatusCode::NOT_FOUND,
             Json(ErrorBody {
@@ -744,12 +867,29 @@ async fn embeddings(
     .await?;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let resolved_prec = state
+        .registry
+        .resolve(Some(&model))
+        .map_or("unknown", |e| e.precision_kind());
     tracing::info!(
         endpoint = "/v1/embeddings",
         count = data.len(),
         total_tokens,
         latency_ms,
         "served embeddings"
+    );
+    state.tasks.record(
+        "embeddings",
+        &model,
+        resolved_prec,
+        200,
+        latency_ms,
+        format!(
+            "items={}, tokens={}, format={}",
+            data.len(),
+            total_tokens,
+            if as_base64 { "base64" } else { "float" }
+        ),
     );
 
     Ok(Json(EmbeddingsResponse {
@@ -807,6 +947,7 @@ async fn rerank(
     let query = req.query;
     let documents = req.documents;
 
+    let strategy_label = strategy.as_deref().unwrap_or("auto").to_string();
     let (results, total_tokens) = run_guarded(&state, async move {
         tokio::task::spawn_blocking(move || {
             let tokens: usize = documents
@@ -852,12 +993,29 @@ async fn rerank(
     .await?;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let resolved_prec = state
+        .registry
+        .resolve(Some(&model))
+        .map_or("unknown", |e| e.precision_kind());
     tracing::info!(
         endpoint = "/v1/rerank",
         results = results.len(),
         total_tokens,
         latency_ms,
         "served rerank"
+    );
+    state.tasks.record(
+        "rerank",
+        &model,
+        resolved_prec,
+        200,
+        latency_ms,
+        format!(
+            "strategy={}, results={}, tokens={}",
+            strategy_label,
+            results.len(),
+            total_tokens
+        ),
     );
 
     Ok(Json(RerankResponse {
@@ -919,6 +1077,17 @@ async fn route(
                 latency_ms = decision.latency_ms,
                 "routed query"
             );
+            state.tasks.record(
+                "route",
+                state.embedder.model_name(),
+                state.embedder.precision_kind(),
+                200,
+                decision.latency_ms,
+                format!(
+                    "route={}, score={:.3}, cache_hit={}",
+                    decision.route, decision.score, decision.cache_hit
+                ),
+            );
 
             Ok(Json(RouteResponse::Single(decision)))
         }
@@ -964,6 +1133,14 @@ async fn route(
                 count = decisions.len(),
                 "routed batch"
             );
+            state.tasks.record(
+                "route_batch",
+                state.embedder.model_name(),
+                state.embedder.precision_kind(),
+                200,
+                0.0,
+                format!("count={}", decisions.len()),
+            );
 
             Ok(Json(RouteResponse::Batch {
                 object: "list".to_string(),
@@ -1001,15 +1178,19 @@ async fn chat_completions(
             )
         })?;
     if !embedder.supports_chat() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                error: format!(
-                    "model '{}' is an encoder and does not support /v1/chat/completions",
-                    embedder.model_name()
-                ),
-            }),
-        ));
+        let msg = format!(
+            "model '{}' is an encoder and does not support /v1/chat/completions",
+            embedder.model_name()
+        );
+        state.tasks.record(
+            "chat_completions",
+            embedder.model_name(),
+            embedder.precision_kind(),
+            400,
+            start.elapsed().as_secs_f64() * 1000.0,
+            msg.clone(),
+        );
+        return Err((StatusCode::BAD_REQUEST, Json(ErrorBody { error: msg })));
     }
 
     let force_json = match req.response_format.as_ref().map(|r| r.kind.as_str()) {
@@ -1037,32 +1218,83 @@ async fn chat_completions(
     let sampling = SamplingParams {
         max_tokens: req.max_tokens.unwrap_or(64).clamp(1, 512),
         temperature: req.temperature.unwrap_or(0.0),
+        top_k: req.top_k.unwrap_or(0),
         top_p: req.top_p.unwrap_or(1.0),
-        seed: 42,
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed.unwrap_or(42),
     };
+    let stops = req.stop.map(StopSequences::into_vec).unwrap_or_default();
     let chat_id = format!("chatcmpl-{}", NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed));
 
     if req.stream.unwrap_or(false) {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
         let model_stream = model.clone();
         let id_stream = chat_id.clone();
+        let max_stop_bytes = stops.iter().map(String::len).max().unwrap_or(0);
         tokio::task::spawn_blocking(move || {
+            let send_sse_delta = |tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+                                  delta: &str|
+             -> bool {
+                let chunk = serde_json::json!({
+                    "id": id_stream,
+                    "object": "chat.completion.chunk",
+                    "model": model_stream,
+                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}],
+                });
+                tx.blocking_send(Ok(Bytes::from(format!("data: {chunk}\n\n"))))
+                    .is_ok()
+            };
+            let mut acc = String::new();
+            let mut emitted_bytes = 0_usize;
+            let mut hit_stop = false;
             let res = embedder.generate_chat_streaming_with_format(
                 &prompt,
                 sampling,
                 None,
                 force_json,
                 |delta| {
-                    let chunk = serde_json::json!({
-                        "id": id_stream,
-                        "object": "chat.completion.chunk",
-                        "model": model_stream,
-                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}],
-                    });
-                    let line = format!("data: {chunk}\n\n");
-                    tx.blocking_send(Ok(Bytes::from(line))).is_ok()
+                    if hit_stop {
+                        return false;
+                    }
+                    acc.push_str(delta);
+                    if let Some(pos) = stops
+                        .iter()
+                        .filter_map(|s| {
+                            acc[emitted_bytes..]
+                                .find(s.as_str())
+                                .map(|p| emitted_bytes + p)
+                        })
+                        .min()
+                    {
+                        let tail = &acc[emitted_bytes..pos];
+                        if !tail.is_empty() {
+                            let _ = send_sse_delta(&tx, tail);
+                        }
+                        emitted_bytes = pos;
+                        hit_stop = true;
+                        return false;
+                    }
+                    let safe_end = if max_stop_bytes == 0 {
+                        acc.len()
+                    } else {
+                        let raw = acc.len().saturating_sub(max_stop_bytes.saturating_sub(1));
+                        let mut b = raw;
+                        while b > emitted_bytes && !acc.is_char_boundary(b) {
+                            b -= 1;
+                        }
+                        b
+                    };
+                    if safe_end > emitted_bytes {
+                        let out_slice = &acc[emitted_bytes..safe_end];
+                        emitted_bytes = safe_end;
+                        return send_sse_delta(&tx, out_slice);
+                    }
+                    true
                 },
             );
+            if !hit_stop && res.is_ok() && emitted_bytes < acc.len() {
+                let _ = send_sse_delta(&tx, &acc[emitted_bytes..]);
+            }
             match res {
                 Ok(_) => {
                     let done_chunk = serde_json::json!({
@@ -1118,7 +1350,16 @@ async fn chat_completions(
     })
     .await?;
 
+    let text = if stops.is_empty() {
+        text
+    } else {
+        trim_at_stop(&text, &stops)
+    };
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let resolved_prec = state
+        .registry
+        .resolve(Some(&model))
+        .map_or("unknown", |e| e.precision_kind());
     tracing::info!(
         endpoint = "/v1/chat/completions",
         %model,
@@ -1126,6 +1367,14 @@ async fn chat_completions(
         completion_tokens,
         latency_ms,
         "served chat completion"
+    );
+    state.tasks.record(
+        "chat_completions",
+        &model,
+        resolved_prec,
+        200,
+        latency_ms,
+        format!("prompt={prompt_tokens}, completion={completion_tokens}"),
     );
 
     Ok(Json(ChatCompletionsResponse {
@@ -1147,4 +1396,246 @@ async fn chat_completions(
         },
     })
     .into_response())
+}
+
+#[derive(Serialize)]
+struct DiscoveredModel {
+    name: String,
+    model_path: String,
+    format: String,
+    size_mb: f64,
+}
+
+#[derive(Deserialize)]
+struct StudioVerifyRequest {
+    model_path: PathBuf,
+    #[serde(default)]
+    vocab_path: Option<PathBuf>,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    precision: Option<String>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+fn scan_model_dir(dir: &std::path::Path, depth: usize, out: &mut Vec<DiscoveredModel>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth < 2 {
+            scan_model_dir(&path, depth + 1, out);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("safetensors" | "gguf"))
+            && let Ok(meta) = entry.metadata()
+        {
+            let name = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| *s != "models")
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("checkpoint")
+                })
+                .to_string();
+            out.push(DiscoveredModel {
+                name,
+                model_path: path.to_string_lossy().into_owned(),
+                format: ext.unwrap_or_default(),
+                size_mb: (meta.len() as f64) / (1024.0 * 1024.0),
+            });
+        }
+    }
+}
+
+async fn studio_ui() -> Html<&'static str> {
+    Html(include_str!("ui.html"))
+}
+
+async fn studio_catalog(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let mut on_disk = Vec::new();
+    let models_dir = PathBuf::from("models");
+    if models_dir.is_dir() {
+        scan_model_dir(&models_dir, 0, &mut on_disk);
+    }
+    if let Some(cfg) = &state.base_config
+        && let Some(parent) = cfg.model_path.parent()
+    {
+        let already = on_disk
+            .iter()
+            .any(|m| std::path::Path::new(&m.model_path) == cfg.model_path);
+        if !already && cfg.model_path.is_file() {
+            scan_model_dir(parent, 2, &mut on_disk);
+        }
+    }
+    on_disk.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen_canon = std::collections::HashSet::new();
+    on_disk.retain(|item| {
+        let key = std::fs::canonicalize(&item.model_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| item.model_path.clone());
+        seen_canon.insert(key)
+    });
+
+    Json(serde_json::json!({
+        "models_on_disk": on_disk,
+        "loaded_models": state.registry.details(),
+        "routes_path": state.routes_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+    }))
+}
+
+async fn studio_tasks(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "tasks": state.tasks.list(),
+    }))
+}
+
+async fn studio_routes(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    if let Some(path) = &state.routes_path
+        && let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        return Ok(Json(val));
+    }
+    let router = state.router.current().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    Ok(Json(serde_json::json!({
+        "utterances": router.num_utterances(),
+        "dim": router.dim(),
+        "routes": [],
+    })))
+}
+
+async fn studio_verify(
+    State(state): State<AppState>,
+    Json(req): Json<StudioVerifyRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    let precision_str = req.precision.unwrap_or_else(|| "f16".to_string());
+    let prompt = req
+        .prompt
+        .unwrap_or_else(|| "EmbedRoute hardware-agnostic verification prompt".to_string());
+    let base_cfg = state.base_config.clone();
+    let cpu_spec = ModelEntrySpec {
+        id: "verify-cpu".to_string(),
+        model_path: req.model_path.clone(),
+        vocab_path: req.vocab_path.clone(),
+        config_path: req.config_path.clone(),
+        arch: req.arch.clone(),
+        precision: Some(precision_str.clone()),
+        pooling: None,
+        max_seq_len: req.max_seq_len,
+        force_cpu: Some(true),
+    };
+    let gpu_spec = ModelEntrySpec {
+        id: "verify-gpu".to_string(),
+        force_cpu: Some(false),
+        ..cpu_spec.clone()
+    };
+
+    let (arch, actual_prec, dim, adapter, backend, cos_sim, diff, min_cos) =
+        run_guarded(&state, async move {
+            tokio::task::spawn_blocking(move || {
+                let cpu = build_embedder_from_spec(base_cfg.as_deref(), &cpu_spec)?;
+                let gpu = build_embedder_from_spec(base_cfg.as_deref(), &gpu_spec)?;
+                let expected = cpu
+                    .embed(&prompt)
+                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                let actual = gpu
+                    .embed(&prompt)
+                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+                let diff = max_abs_diff(&expected, &actual)?;
+                let min_cos = if precision_str.eq_ignore_ascii_case("i4")
+                    || precision_str.eq_ignore_ascii_case("i4_packed")
+                {
+                    0.95_f32
+                } else if precision_str.eq_ignore_ascii_case("i8")
+                    || precision_str.eq_ignore_ascii_case("i8_packed")
+                {
+                    0.99_f32
+                } else {
+                    0.999_f32
+                };
+                Ok::<_, crate::ServerError>((
+                    gpu.arch_kind(),
+                    gpu.precision_kind(),
+                    gpu.dim(),
+                    gpu.adapter_name().to_string(),
+                    gpu.backend_kind(),
+                    cos_sim,
+                    diff,
+                    min_cos,
+                ))
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+            })
+        })
+        .await?;
+
+    let passed = cos_sim >= min_cos;
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let model_label = req
+        .model_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("verify-model");
+    state.tasks.record(
+        "verify_parity",
+        model_label,
+        actual_prec,
+        200,
+        latency_ms,
+        format!("cos={cos_sim:.5}, max_diff={diff:.2e}, passed={passed}"),
+    );
+
+    Ok(Json(serde_json::json!({
+        "passed": passed,
+        "arch": arch,
+        "precision": actual_prec,
+        "dim": dim,
+        "backend": backend,
+        "adapter": adapter,
+        "cosine_similarity": cos_sim,
+        "max_abs_diff": diff,
+        "min_required_cos": min_cos,
+        "latency_ms": latency_ms,
+    })))
 }

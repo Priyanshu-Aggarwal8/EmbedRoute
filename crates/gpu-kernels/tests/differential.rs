@@ -1647,9 +1647,8 @@ fn reshape_and_cache_and_causal_paged_decode_match_cpu_golden() {
     let prompt_1: Vec<u32> = (0..18).map(|i| 2 + (i % 40)).collect();
     let sampling = SamplingParams {
         max_tokens: 4,
-        temperature: 0.0,
-        top_p: 1.0,
         seed: 7,
+        ..SamplingParams::default()
     };
     let cpu_logits = weights.next_token_logits_cpu(&prompt_1).unwrap();
     let gpu_logits = decoder.next_token_logits_gpu(&ctx, &prompt_1).unwrap();
@@ -1694,9 +1693,8 @@ fn causal_decoder_retains_multiple_lru_prefixes_and_caps_context() {
 
     let sampling = SamplingParams {
         max_tokens: 3,
-        temperature: 0.0,
-        top_p: 1.0,
         seed: 1,
+        ..SamplingParams::default()
     };
     let prompt_a: Vec<u32> = (0..18).map(|i| 4 + (i % 20)).collect();
     let prompt_b: Vec<u32> = (0..18).map(|i| 28 + (i % 20)).collect();
@@ -1902,9 +1900,8 @@ fn causal_decoder_batched_decode_and_f16_kv_match_cpu_golden() {
 
     let sampling = SamplingParams {
         max_tokens: 4,
-        temperature: 0.0,
-        top_p: 1.0,
         seed: 42,
+        ..SamplingParams::default()
     };
 
     let cpu_out: Vec<Vec<u32>> = [&p0[..], &p1[..], &p2[..]]
@@ -2056,9 +2053,8 @@ fn speculative_decoder_and_pipeline_sharding_match_cpu_golden() {
     let prompt = [2_u32, 7, 13, 19, 25];
     let greedy = SamplingParams {
         max_tokens: 6,
-        temperature: 0.0,
-        top_p: 1.0,
         seed: 1,
+        ..SamplingParams::default()
     };
     let expected_gen = target_weights.generate_cpu(&prompt, greedy, None).unwrap();
 

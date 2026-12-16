@@ -1590,3 +1590,76 @@ async fn runtime_model_load_unload_lru_eviction_and_otlp_span_export_work() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn studio_ui_catalog_verify_and_task_stream_work() {
+    let (router, default_embedder) = test_components();
+    let app = build_http_router(AppState::new(router, default_embedder));
+
+    let ui_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui_res.status(), StatusCode::OK);
+    let ui_html = String::from_utf8(
+        axum::body::to_bytes(ui_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ui_html.contains("EmbedRoute Studio"));
+
+    let emb_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"studio task log check"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emb_res.status(), StatusCode::OK);
+
+    let cat_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cat_res.status(), StatusCode::OK);
+    let cat_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cat_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cat_json["loaded_models"].as_array().unwrap().len(), 1);
+
+    let tasks_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tasks_res.status(), StatusCode::OK);
+    let tasks_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(tasks_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let tasks = tasks_json["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["kind"], "embeddings");
+}

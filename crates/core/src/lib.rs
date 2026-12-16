@@ -20,6 +20,7 @@ pub use gguf::{
 pub use json_mask::JsonMaskState;
 pub use modernbert::{
     ModernBertConfig, ModernBertLayerWeights, ModernBertWeights, SamplingParams, sample_next_token,
+    sample_next_token_with_history,
 };
 pub use nomic::{NomicConfig, NomicLayerWeights, NomicWeights};
 pub use ops::{

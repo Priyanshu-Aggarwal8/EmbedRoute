@@ -8,7 +8,7 @@ use embedroute_router::TextEmbedder;
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::{
     ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime, load_model_weights_auto,
-    load_server_components_auto, parse_weight_precision, serve_dual_with_registry,
+    load_server_components_auto, parse_weight_precision, serve_dual_with_config,
 };
 
 fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
@@ -369,13 +369,15 @@ async fn main() {
         "starting embedroute dual HTTP/gRPC server"
     );
 
-    if let Err(err) = serve_dual_with_registry(
+    let base_cfg = Arc::new(cfg.clone());
+    if let Err(err) = serve_dual_with_config(
         http_addr,
         grpc_addr,
         router,
         registry,
         Some(cfg.routes_path),
         runtime,
+        Some(base_cfg),
     )
     .await
     {

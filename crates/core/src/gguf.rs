@@ -15,6 +15,8 @@ pub enum GgmlType {
     F16 = 1,
     Q4_0 = 2,
     Q8_0 = 8,
+    Q4K = 12,
+    Q6K = 14,
 }
 
 impl GgmlType {
@@ -24,6 +26,8 @@ impl GgmlType {
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
+            12 => Ok(Self::Q4K),
+            14 => Ok(Self::Q6K),
             other => Err(CoreError::WeightLoad {
                 name: "gguf".to_string(),
                 reason: format!("unsupported ggml_type {other}"),
@@ -50,6 +54,22 @@ impl GgmlType {
                     ));
                 }
                 Ok((num_elems / 32) * 34)
+            }
+            Self::Q4K => {
+                if !num_elems.is_multiple_of(256) {
+                    return Err(CoreError::InvalidConfig(
+                        "Q4_K tensor element count must be multiple of 256".to_string(),
+                    ));
+                }
+                Ok((num_elems / 256) * 144)
+            }
+            Self::Q6K => {
+                if !num_elems.is_multiple_of(256) {
+                    return Err(CoreError::InvalidConfig(
+                        "Q6_K tensor element count must be multiple of 256".to_string(),
+                    ));
+                }
+                Ok((num_elems / 256) * 210)
             }
         }
     }
@@ -426,7 +446,83 @@ fn decode_ggml_slice(raw: &[u8], kind: GgmlType, num_elems: usize) -> Vec<f32> {
             }
             out
         }
+        GgmlType::Q4K => decode_q4_k(raw, num_elems),
+        GgmlType::Q6K => decode_q6_k(raw, num_elems),
     }
+}
+
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let sc = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+        let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (sc, m)
+    }
+}
+
+fn decode_q4_k(raw: &[u8], num_elems: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(num_elems);
+    for block in raw.as_chunks::<144>().0 {
+        let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let min = f16_bits_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+        let qs = &block[16..144];
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * f32::from(sc1);
+            let min1 = min * f32::from(m1);
+            let d2 = d * f32::from(sc2);
+            let min2 = min * f32::from(m2);
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            for &byte in q {
+                out.push(d1 * f32::from(byte & 0x0f) - min1);
+            }
+            for &byte in q {
+                out.push(d2 * f32::from(byte >> 4) - min2);
+            }
+        }
+    }
+    out
+}
+
+fn decode_q6_k(raw: &[u8], num_elems: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; num_elems];
+    for (b_idx, block) in raw.as_chunks::<210>().0.iter().enumerate() {
+        let ql_all = &block[0..128];
+        let qh_all = &block[128..192];
+        let sc_all = &block[192..208];
+        let d = f16_bits_to_f32(u16::from_le_bytes([block[208], block[209]]));
+        let base = b_idx * 256;
+        for half in 0..2 {
+            let ql = &ql_all[half * 64..(half + 1) * 64];
+            let qh = &qh_all[half * 32..(half + 1) * 32];
+            let sc = &sc_all[half * 8..(half + 1) * 8];
+            let dst = &mut out[base + half * 128..base + (half + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let d1 = d * f32::from(sc[is] as i8);
+                let d2 = d * f32::from(sc[is + 2] as i8);
+                let d3 = d * f32::from(sc[is + 4] as i8);
+                let d4 = d * f32::from(sc[is + 6] as i8);
+                let ql1 = ql[l];
+                let ql2 = ql[l + 32];
+                let qhb = qh[l];
+                let q1 = i32::from((ql1 & 0x0f) | ((qhb & 0x03) << 4)) - 32;
+                let q2 = i32::from((ql2 & 0x0f) | (((qhb >> 2) & 0x03) << 4)) - 32;
+                let q3 = i32::from((ql1 >> 4) | (((qhb >> 4) & 0x03) << 4)) - 32;
+                let q4 = i32::from((ql2 >> 4) | (((qhb >> 6) & 0x03) << 4)) - 32;
+                dst[l] = d1 * (q1 as f32);
+                dst[l + 32] = d2 * (q2 as f32);
+                dst[l + 64] = d3 * (q3 as f32);
+                dst[l + 96] = d4 * (q4 as f32);
+            }
+        }
+    }
+    out
 }
 
 pub fn load_modernbert_from_gguf_file(
@@ -709,5 +805,65 @@ mod tests {
         let logits = weights.next_token_logits_cpu(&[1, 2, 3]).unwrap();
         assert_eq!(logits.len(), vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn decodes_q4_k_and_q6_k_superblocks_matching_ggml_spec() {
+        let mut q4k = [0_u8; 144];
+        q4k[0..2].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        q4k[2..4].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        let sc: [u8; 8] = [2, 3, 4, 5, 18, 20, 22, 24];
+        let mn: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        for j in 0..4 {
+            q4k[4 + j] = (sc[j] & 0x3f) | ((sc[j + 4] >> 4) << 6);
+            q4k[4 + j + 4] = (mn[j] & 0x3f) | ((mn[j + 4] >> 4) << 6);
+            q4k[4 + j + 8] = (sc[j + 4] & 0x0f) | ((mn[j + 4] & 0x0f) << 4);
+        }
+        for i in 0..128 {
+            q4k[16 + i] = ((i % 15) as u8) | ((((i + 3) % 15) as u8) << 4);
+        }
+        let decoded_q4k = decode_ggml_slice(&q4k, GgmlType::Q4K, 256);
+        assert_eq!(decoded_q4k.len(), 256);
+        assert!((decoded_q4k[0] - 0.5 * 2.0 * 0.0 + 0.25 * 1.0).abs() < 1e-4);
+        assert!((decoded_q4k[32] - (0.5 * 3.0 * 3.0 - 0.25 * 2.0)).abs() < 1e-4);
+        assert!((decoded_q4k[224] - (0.5 * 24.0 * 9.0 - 0.25 * 8.0)).abs() < 1e-4);
+
+        let mut q6k = [0_u8; 210];
+        q6k[208..210].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        for i in 0..16 {
+            q6k[192 + i] = ((i as i8) - 4) as u8;
+        }
+        let mut expected_q6k = Vec::with_capacity(256);
+        let mut q_vals = [0_u8; 256];
+        for (i, q) in q_vals.iter_mut().enumerate() {
+            *q = (i % 64) as u8;
+            let sb = i / 16;
+            let sc = q6k[192 + sb] as i8;
+            expected_q6k.push(0.25 * f32::from(sc) * ((i32::from(*q) - 32) as f32));
+        }
+        for half in 0..2 {
+            let j = half * 128;
+            let ql_off = half * 64;
+            let qh_off = half * 32;
+            for l in 0..32 {
+                let q1 = q_vals[j + l] & 0x0f;
+                let q2 = q_vals[j + l + 32] & 0x0f;
+                let q3 = q_vals[j + l + 64] & 0x0f;
+                let q4 = q_vals[j + l + 96] & 0x0f;
+                q6k[ql_off + l] = q1 | (q3 << 4);
+                q6k[ql_off + l + 32] = q2 | (q4 << 4);
+                q6k[128 + qh_off + l] = (q_vals[j + l] >> 4)
+                    | ((q_vals[j + l + 32] >> 4) << 2)
+                    | ((q_vals[j + l + 64] >> 4) << 4)
+                    | ((q_vals[j + l + 96] >> 4) << 6);
+            }
+        }
+        let decoded_q6k = decode_ggml_slice(&q6k, GgmlType::Q6K, 256);
+        for (idx, (&exp, &got)) in expected_q6k.iter().zip(&decoded_q6k).enumerate() {
+            assert!(
+                (exp - got).abs() < 1e-4,
+                "q6_k mismatch at {idx}: exp={exp} got={got}"
+            );
+        }
     }
 }

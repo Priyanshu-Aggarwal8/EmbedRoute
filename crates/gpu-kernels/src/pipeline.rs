@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use embedroute_core::{
     CoreError, ModernBertConfig, ModernBertWeights, SamplingParams, Tensor, TensorShape,
-    sample_next_token,
+    sample_next_token_with_history,
 };
 
 use crate::bert::{
@@ -293,7 +293,7 @@ impl PipelineCausalDecoder {
                 break;
             }
             let logits = self.next_token_logits_gpu(&seq)?;
-            let next_id = sample_next_token(&logits, sampling, step);
+            let next_id = sample_next_token_with_history(&logits, sampling, &seq, step);
             if Some(next_id) == eos_token_id {
                 break;
             }
