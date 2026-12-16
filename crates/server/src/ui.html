@@ -293,6 +293,7 @@
           <button class="tab" onclick="switchTab('rerank', this)">Rerank (Cross / MaxSim)</button>
           <button class="tab" onclick="switchTab('chat', this)">Causal Chat (SSE)</button>
           <button class="tab" onclick="switchTab('bench', this)">Hardware Benchmarks</button>
+          <button class="tab" onclick="switchTab('vision', this)">Vision (ViT / SigLIP)</button>
         </div>
 
         <div id="pane-embed" class="tab-pane active">
@@ -425,6 +426,33 @@ Reset two-factor authentication recovery codes.</textarea>
           </div>
           <div id="benchResultWrap" style="margin-top:10px"></div>
           <pre id="benchMarkdown" class="out-box" style="display:none"></pre>
+        </div>
+
+        <div id="pane-vision" class="tab-pane">
+          <div class="row">
+            <div>
+              <label for="visionModelPath">Vision Checkpoint (.safetensors with CLIP/ViT/SigLIP config.json)</label>
+              <input id="visionModelPath" placeholder="D:\EmbedRoute\models\clip-vit\model.safetensors" />
+            </div>
+            <div style="max-width:160px">
+              <label for="visionModelId">Vision Model ID</label>
+              <input id="visionModelId" value="clip-vit" />
+            </div>
+            <div style="align-self:end;max-width:155px">
+              <button class="btn" style="width:100%" onclick="loadVisionModel()">Load Vision Model</button>
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <div>
+              <label for="visionFileInput">Upload Image (PNG / JPG / SVG -> Canvas RGB [3, H, W])</label>
+              <input id="visionFileInput" type="file" accept="image/*" />
+            </div>
+            <div style="align-self:end;max-width:210px">
+              <button class="btn btn-primary" style="width:100%" onclick="runImageEmbed()">Run /v1/embeddings/image</button>
+            </div>
+          </div>
+          <canvas id="visionCanvas" width="224" height="224" style="display:none"></canvas>
+          <div id="visionOutput" class="out-box" style="display:none"></div>
         </div>
       </div>
 
@@ -957,6 +985,75 @@ Reset two-factor authentication recovery codes.</textarea>
       } finally {
         clearLocalPending(pid);
         btn.disabled = false;
+      }
+    }
+
+    async function loadVisionModel() {
+      const model_path = document.getElementById('visionModelPath').value.trim();
+      const id = document.getElementById('visionModelId').value.trim() || 'clip-vit';
+      if (!model_path) return alert('Enter a Vision SafeTensors checkpoint path first.');
+      const out = document.getElementById('visionOutput');
+      out.style.display = 'block';
+      out.textContent = `Loading vision model ${id} (${state.quant})...`;
+      try {
+        const { data } = await apiJson('/v1/vision/load', {
+          method: 'POST',
+          body: JSON.stringify({ id, model_path, precision: state.quant })
+        });
+        out.textContent = JSON.stringify(data, null, 2);
+        await refreshTasks();
+      } catch (err) {
+        out.textContent = `Load error: ${err.message}`;
+      }
+    }
+
+    async function runImageEmbed() {
+      const out = document.getElementById('visionOutput');
+      out.style.display = 'block';
+      try {
+        const { data: vList } = await apiJson('/v1/vision/models');
+        const active = vList.data?.[0];
+        if (!active) {
+          out.textContent = 'No vision model loaded yet. Load a CLIP/ViT/SigLIP checkpoint above first.';
+          return;
+        }
+        const sz = active.image_size;
+        const ch = active.num_channels;
+        const canvas = document.getElementById('visionCanvas');
+        canvas.width = sz;
+        canvas.height = sz;
+        const ctx2d = canvas.getContext('2d');
+        const file = document.getElementById('visionFileInput').files[0];
+        if (file) {
+          const bmp = await createImageBitmap(file);
+          ctx2d.drawImage(bmp, 0, 0, sz, sz);
+        } else {
+          const g = ctx2d.createLinearGradient(0, 0, sz, sz);
+          g.addColorStop(0, '#0ea5e9');
+          g.addColorStop(1, '#6366f1');
+          ctx2d.fillStyle = g;
+          ctx2d.fillRect(0, 0, sz, sz);
+        }
+        const imgData = ctx2d.getImageData(0, 0, sz, sz).data;
+        const pixels = new Array(ch * sz * sz);
+        const plane = sz * sz;
+        for (let y = 0; y < sz; y++) {
+          for (let x = 0; x < sz; x++) {
+            const p = (y * sz + x) * 4;
+            for (let c = 0; c < ch; c++) {
+              pixels[c * plane + y * sz + x] = (imgData[p + c] / 255.0) * 2.0 - 1.0;
+            }
+          }
+        }
+        const { data, ms } = await apiJson('/v1/embeddings/image', {
+          method: 'POST',
+          body: JSON.stringify({ model: active.id, pixels })
+        });
+        const emb = data.data[0].embedding;
+        out.textContent = `model=${data.model} · image=${sz}x${sz} · patches=${data.usage.total_tokens} · dim=${emb.length} · ${ms.toFixed(2)} ms\nvector=[${emb.slice(0, 8).map(v => v.toFixed(4)).join(', ')}, ...]`;
+        await refreshTasks();
+      } catch (err) {
+        out.textContent = `Vision embed error: ${err.message}`;
       }
     }
 

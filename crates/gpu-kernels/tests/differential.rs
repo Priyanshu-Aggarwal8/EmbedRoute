@@ -4,17 +4,17 @@ use std::sync::{Arc, OnceLock};
 use embedroute_core::{
     BertConfig, BertWeights, I4_GROUP_SIZE, KV_PAGE_SIZE, KvCachePrecision, ModernBertConfig,
     ModernBertWeights, NomicConfig, NomicWeights, PagedBlockAllocator, PoolingStrategy,
-    SamplingParams, Tensor, argmax_vocab_cpu, gelu_cpu, layer_norm_cpu, matmul_bias_cpu,
-    matmul_bias_f16_cpu, matmul_bias_i4_cpu, matmul_bias_i8_cpu, matmul_cpu, max_abs_diff,
-    maxsim_cpu, multi_head_attention_cpu, multi_head_attention_with_causal_cpu,
+    SamplingParams, Tensor, VitConfig, VitWeights, argmax_vocab_cpu, gelu_cpu, layer_norm_cpu,
+    matmul_bias_cpu, matmul_bias_f16_cpu, matmul_bias_i4_cpu, matmul_bias_i8_cpu, matmul_cpu,
+    max_abs_diff, maxsim_cpu, multi_head_attention_cpu, multi_head_attention_with_causal_cpu,
     pack_f16_matrix_row_major, pack_i4_matrix_row_major, pack_i8_matrix_row_major,
     paged_attention_cpu, paged_attention_gqa_cpu, reshape_and_cache_cpu,
     residual_rms_norm_fused_cpu, rms_norm_cpu, rope_cpu, softmax_cpu, swiglu_cpu, vec_add_cpu,
 };
 use embedroute_gpu::{
     GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuModernBertModel, GpuNomicModel,
-    PipelineCausalDecoder, SpeculativeDecoder, WeightPrecision, argmax_vocab_gpu, attention_gpu,
-    attention_gqa_with_causal_gpu, attention_paged_f16_gpu, attention_paged_gpu,
+    GpuVitModel, PipelineCausalDecoder, SpeculativeDecoder, WeightPrecision, argmax_vocab_gpu,
+    attention_gpu, attention_gqa_with_causal_gpu, attention_paged_f16_gpu, attention_paged_gpu,
     attention_paged_gqa_gpu, attention_paged_splitk_gpu, attention_with_causal_gpu, gelu_gpu,
     layer_norm_gpu, matmul_bias_f16_gpu, matmul_bias_gpu, matmul_bias_hw_f16_gpu,
     matmul_bias_i4_gpu, matmul_bias_i8_gpu, matmul_gpu, maxsim_gpu, reshape_and_cache_f16_gpu,
@@ -2107,4 +2107,174 @@ fn speculative_decoder_and_pipeline_sharding_match_cpu_golden() {
     assert!(max_abs_diff(&cpu_logits, &pipe_logits).unwrap() <= TOLERANCE);
     let pipe_gen = pipeline.generate(&prompt, greedy, None).unwrap();
     assert_eq!(pipe_gen, expected_gen);
+}
+
+fn synthetic_vit_safetensors(
+    cfg: &VitConfig,
+    with_pre_ln: bool,
+    proj_dim: Option<usize>,
+) -> Vec<u8> {
+    let h = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let seq = cfg.seq_len();
+    let make_tensor = |shape: Vec<usize>, seed: f32| -> (Vec<usize>, Vec<f32>) {
+        let len: usize = shape.iter().product();
+        let vals = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.025 + seed)
+            .collect();
+        (shape, vals)
+    };
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let (s, d) = make_tensor(
+        vec![h, cfg.num_channels, cfg.patch_size, cfg.patch_size],
+        0.02,
+    );
+    raw.push((
+        "vision_model.embeddings.patch_embedding.weight".into(),
+        s,
+        d,
+    ));
+    raw.push((
+        "vision_model.embeddings.patch_embedding.bias".into(),
+        vec![h],
+        vec![0.01; h],
+    ));
+    if cfg.use_cls_token {
+        raw.push((
+            "vision_model.embeddings.class_embedding".into(),
+            vec![h],
+            vec![0.04; h],
+        ));
+    }
+    let (s, d) = make_tensor(vec![seq, h], -0.01);
+    raw.push((
+        "vision_model.embeddings.position_embedding.weight".into(),
+        s,
+        d,
+    ));
+    if with_pre_ln {
+        raw.push((
+            "vision_model.pre_layrnorm.weight".into(),
+            vec![h],
+            vec![1.05; h],
+        ));
+        raw.push((
+            "vision_model.pre_layrnorm.bias".into(),
+            vec![h],
+            vec![-0.02; h],
+        ));
+    }
+    for i in 0..cfg.num_hidden_layers {
+        let p = format!("vision_model.encoder.layers.{i}");
+        raw.push((format!("{p}.layer_norm1.weight"), vec![h], vec![1.0; h]));
+        raw.push((format!("{p}.layer_norm1.bias"), vec![h], vec![0.01; h]));
+        for (proj, seed) in [
+            ("self_attn.q_proj", 0.01),
+            ("self_attn.k_proj", -0.015),
+            ("self_attn.v_proj", 0.02),
+            ("self_attn.out_proj", 0.01),
+        ] {
+            let (s, d) = make_tensor(vec![h, h], seed);
+            raw.push((format!("{p}.{proj}.weight"), s, d));
+            raw.push((format!("{p}.{proj}.bias"), vec![h], vec![0.005; h]));
+        }
+        raw.push((format!("{p}.layer_norm2.weight"), vec![h], vec![1.0; h]));
+        raw.push((format!("{p}.layer_norm2.bias"), vec![h], vec![-0.01; h]));
+        let (s1, d1) = make_tensor(vec![inter, h], 0.015);
+        raw.push((format!("{p}.mlp.fc1.weight"), s1, d1));
+        raw.push((format!("{p}.mlp.fc1.bias"), vec![inter], vec![0.02; inter]));
+        let (s2, d2) = make_tensor(vec![h, inter], -0.01);
+        raw.push((format!("{p}.mlp.fc2.weight"), s2, d2));
+        raw.push((format!("{p}.mlp.fc2.bias"), vec![h], vec![0.01; h]));
+    }
+    raw.push((
+        "vision_model.post_layernorm.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "vision_model.post_layernorm.bias".into(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    if let Some(pd) = proj_dim {
+        let (s, d) = make_tensor(vec![pd, h], 0.03);
+        raw.push(("visual_projection.weight".into(), s, d));
+    }
+
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = raw
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.into_iter().flat_map(f32::to_le_bytes).collect()))
+        .collect();
+    let mut map = HashMap::new();
+    for (n, s, b) in &bytes {
+        map.insert(
+            n.clone(),
+            TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+        );
+    }
+    serialize(&map, None).unwrap()
+}
+
+#[test]
+fn vit_vision_encoder_matches_cpu_golden_across_precisions() {
+    let ctx = shared_ctx();
+    let img: Vec<f32> = (0..3 * 8 * 8)
+        .map(|i| ((i % 29) as f32) * 0.04 - 0.5)
+        .collect();
+
+    // 1. CLIP-style ViT (CLS + pre_layernorm + visual_projection)
+    let clip_cfg = VitConfig {
+        image_size: 8,
+        patch_size: 4,
+        num_channels: 3,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        layer_norm_eps: 1e-6,
+        use_cls_token: true,
+        pooling: PoolingStrategy::Cls,
+    };
+    let clip_bytes = synthetic_vit_safetensors(&clip_cfg, true, Some(16));
+    let clip_weights = VitWeights::from_safetensors_bytes(&clip_bytes, clip_cfg).unwrap();
+    let clip_cpu = clip_weights.forward_image_cpu(&img).unwrap();
+
+    for (prec, tol) in [
+        (WeightPrecision::F32, TOLERANCE),
+        (WeightPrecision::F16Packed, 5e-3),
+    ] {
+        let gpu = GpuVitModel::from_weights_with_precision(&ctx, &clip_weights, prec).unwrap();
+        let out = gpu.forward_image(&ctx, &img).unwrap();
+        assert_eq!(out.len(), 16);
+        let diff = max_abs_diff(&clip_cpu, &out).unwrap();
+        assert!(diff <= tol, "CLIP ViT {prec:?} diff={diff} > {tol}");
+    }
+    let clip_i8 =
+        GpuVitModel::from_weights_with_precision(&ctx, &clip_weights, WeightPrecision::I8Packed)
+            .unwrap();
+    let clip_i8_out = clip_i8.forward_image(&ctx, &img).unwrap();
+    let cos_i8: f32 = clip_cpu.iter().zip(&clip_i8_out).map(|(a, b)| a * b).sum();
+    assert!(cos_i8 >= 0.99, "CLIP ViT I8 cosine={cos_i8}");
+
+    // 2. SigLIP-style ViT (no CLS token, Mean pooling, no projection)
+    let sig_cfg = VitConfig {
+        image_size: 8,
+        patch_size: 4,
+        num_channels: 3,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 64,
+        layer_norm_eps: 1e-6,
+        use_cls_token: false,
+        pooling: PoolingStrategy::Mean,
+    };
+    let sig_bytes = synthetic_vit_safetensors(&sig_cfg, false, None);
+    let sig_weights = VitWeights::from_safetensors_bytes(&sig_bytes, sig_cfg).unwrap();
+    let sig_cpu = sig_weights.forward_image_cpu(&img).unwrap();
+    let sig_gpu = GpuVitModel::from_weights(&ctx, &sig_weights).unwrap();
+    let sig_out = sig_gpu.forward_image(&ctx, &img).unwrap();
+    assert_eq!(sig_out.len(), 32);
+    assert!(max_abs_diff(&sig_cpu, &sig_out).unwrap() <= TOLERANCE);
 }

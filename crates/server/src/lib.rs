@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use embedroute_core::{
     AnyTokenizer, BertConfig, ModelConfig, ModelWeights, ModernBertConfig, NomicConfig,
-    PoolingStrategy, RerankHead, is_gguf_bytes, load_modernbert_from_gguf_file,
+    PoolingStrategy, RerankHead, VitConfig, VitWeights, is_gguf_bytes,
+    load_modernbert_from_gguf_file,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter, TextEmbedder};
@@ -458,6 +459,99 @@ pub fn build_embedder_from_spec(
         hybrid_alpha: base.and_then(|b| b.hybrid_alpha),
     };
     Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisionModelInfo {
+    pub id: String,
+    pub arch: &'static str,
+    pub precision: &'static str,
+    pub image_size: usize,
+    pub patch_size: usize,
+    pub num_channels: usize,
+    pub output_dim: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct VisionRegistry {
+    models: Arc<RwLock<HashMap<String, Arc<backend::VisionEmbedder>>>>,
+}
+
+impl VisionRegistry {
+    pub fn register(
+        &self,
+        id: impl Into<String>,
+        embedder: Arc<backend::VisionEmbedder>,
+    ) -> Result<(), ServerError> {
+        let mut map = self
+            .models
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        map.insert(id.into(), embedder);
+        Ok(())
+    }
+
+    pub fn resolve(&self, model: Option<&str>) -> Option<Arc<backend::VisionEmbedder>> {
+        let map = self.models.read().ok()?;
+        let trimmed = model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = trimmed {
+            return map.get(id).cloned();
+        }
+        let mut ids: Vec<&String> = map.keys().collect();
+        ids.sort();
+        ids.first().and_then(|k| map.get(*k).cloned())
+    }
+
+    pub fn details(&self) -> Vec<VisionModelInfo> {
+        let Ok(map) = self.models.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<VisionModelInfo> = map
+            .iter()
+            .map(|(id, emb)| VisionModelInfo {
+                id: id.clone(),
+                arch: emb.arch_kind(),
+                precision: emb.precision_kind(),
+                image_size: emb.image_size(),
+                patch_size: emb.patch_size(),
+                num_channels: emb.num_channels(),
+                output_dim: emb.output_dim(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionEntrySpec {
+    pub id: String,
+    pub model_path: PathBuf,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub force_cpu: Option<bool>,
+}
+
+pub fn build_vision_embedder_from_spec(
+    spec: &VisionEntrySpec,
+) -> Result<Arc<backend::VisionEmbedder>, ServerError> {
+    let cfg_path = spec
+        .config_path
+        .clone()
+        .unwrap_or_else(|| spec.model_path.with_file_name("config.json"));
+    let cfg = VitConfig::from_hf_config_file(&cfg_path)?;
+    let weights = VitWeights::from_safetensors_file(&spec.model_path, cfg)?;
+    let precision = parse_weight_precision(spec.precision.as_deref().unwrap_or("f32"))?;
+    let emb = backend::VisionEmbedder::from_vit_weights(
+        weights,
+        &spec.id,
+        precision,
+        spec.force_cpu.unwrap_or(false),
+    )?;
+    Ok(Arc::new(emb))
 }
 
 #[derive(Debug, Clone, Serialize)]

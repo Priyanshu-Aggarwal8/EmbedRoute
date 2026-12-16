@@ -9,6 +9,7 @@ pub mod modernbert;
 pub mod nomic;
 pub mod pipeline;
 pub mod speculative;
+pub mod vit;
 
 pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::GpuContext;
@@ -41,3 +42,4 @@ pub use modernbert::GpuModernBertModel;
 pub use nomic::GpuNomicModel;
 pub use pipeline::{PipelineCausalDecoder, PipelineShard};
 pub use speculative::{SpeculativeDecoder, SpeculativeStats};
+pub use vit::GpuVitModel;

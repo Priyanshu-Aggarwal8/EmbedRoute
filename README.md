@@ -4,10 +4,10 @@
 
 **Hardware-Agnostic GPU Embedding Inference & Semantic Routing Server in Pure Rust + WGSL**
 
-Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
+Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, **ViT / CLIP / SigLIP vision encoders**, and causal decoder models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.2.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.3.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,7 +24,7 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.2.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.3.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe (`EMBEDROUTE_ADAPTER` & multi-GPU `EMBEDROUTE_ADAPTERS`) |
 | **Tokenizer & format runtime** | C++ `tokenizers` / `llama.cpp` FFI | Pure-Rust `WordPiece`, `BPE`, `Unigram` Viterbi + **`safetensors` & zero-C++ `GGUF` (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`F16`)** |
@@ -39,7 +39,7 @@ EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transform
 
 ## Key Capabilities
 
-- **Supported Model Families:** `BERT` (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`), `NomicBert` (`nomic-embed-text-v1.5`), `RoBERTa` / `XLM-RoBERTa`, `ModernBERT`, Cross-Encoder rerankers (`bge-reranker-base` / `classifier.*` unnormalized logits), and causal `GQA` decoders (`qwen2`, `qwen3`, `llama`, `mistral` with `RMSNorm`, RoPE, `LastToken` pooling, and optional `lm_head` / tied word embeddings).
+- **Supported Model Families:** `BERT` (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`), `NomicBert` (`nomic-embed-text-v1.5`), `RoBERTa` / `XLM-RoBERTa`, `ModernBERT`, **`ViT` / `CLIP` / `SigLIP` vision patch encoders**, Cross-Encoder rerankers (`bge-reranker-base` / `classifier.*`), ColBERT `MaxSim`, and causal `GQA` decoders (`qwen2`, `qwen3`, `llama`, `mistral`).
 - **Zero-C++ HuggingFace & GGUF Loaders + Streaming Decode:** Reads `.safetensors` (`F32`, `BF16`, `F16`) and pure-Rust **GGUF v2/v3** (`F32`, `F16`, `Q8_0`, `Q4_0`, **`Q4_K`**, **`Q6_K`**), auto-detects `config.json` (including `num_key_value_heads`), and loads `vocab.txt` or HuggingFace `tokenizer.json` with single-text, pair (`encode_pair`), and `Tokenizer::decode` without native C++ bindings.
 - **Built-In EmbedRoute Studio UI (`GET /`), OpenAI API & gRPC Dual Transport:**
   - Studio Dashboard (`GET /`): Visual model discovery (`/v1/studio/catalog`), live quantization loader, CPU-vs-GPU parity verifier (`/v1/studio/verify`), interactive 4-step workflow runner, pairwise cosine similarity heatmap, and live task stream (`/v1/studio/tasks`).
@@ -77,7 +77,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic / EmbedStream)
 
 ### 1. Prebuilt Binary or Source Build
 
-Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.2.0), or build from source with Rust `1.88+`:
+Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.3.0), or build from source with Rust `1.88+`:
 
 ```bash
 # Download a HuggingFace model (presets: bge-small, minilm, nomic, bge-reranker, modernbert)

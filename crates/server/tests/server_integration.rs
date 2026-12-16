@@ -5,7 +5,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use embedroute_core::{
     BertConfig, BertWeights, ModernBertConfig, ModernBertWeights, NomicConfig, NomicWeights,
-    PoolingStrategy, RerankHead, Tokenizer, WordPieceTokenizer,
+    PoolingStrategy, RerankHead, Tokenizer, VitConfig, VitWeights, WordPieceTokenizer,
+    max_abs_diff,
 };
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::{
@@ -1726,6 +1727,223 @@ async fn studio_bench_matrix_reports_throughput_and_records_task() {
     let rows = body["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 6);
     assert!(body["markdown"].as_str().unwrap().contains("| Precision |"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn vision_encoder_load_and_image_embeddings_work() {
+    let (router, default_embedder) = test_components();
+    let tmp_dir = std::env::temp_dir().join(format!("embedroute_vit_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let h = 16_usize;
+    let inter = 32_usize;
+    let patch = 4_usize;
+    let img_size = 8_usize;
+    let seq = 5_usize;
+    let make_tensor = |shape: Vec<usize>, seed: f32| -> (Vec<usize>, Vec<f32>) {
+        let len: usize = shape.iter().product();
+        let vals = (0..len)
+            .map(|i| (((i % 13) as f32) - 6.0) * 0.025 + seed)
+            .collect();
+        (shape, vals)
+    };
+    let mut raw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let (s, d) = make_tensor(vec![h, 3, patch, patch], 0.02);
+    raw.push((
+        "vision_model.embeddings.patch_embedding.weight".into(),
+        s,
+        d,
+    ));
+    raw.push((
+        "vision_model.embeddings.patch_embedding.bias".into(),
+        vec![h],
+        vec![0.01; h],
+    ));
+    raw.push((
+        "vision_model.embeddings.class_embedding".into(),
+        vec![h],
+        vec![0.03; h],
+    ));
+    let (s, d) = make_tensor(vec![seq, h], -0.01);
+    raw.push((
+        "vision_model.embeddings.position_embedding.weight".into(),
+        s,
+        d,
+    ));
+    raw.push((
+        "vision_model.encoder.layers.0.layer_norm1.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "vision_model.encoder.layers.0.layer_norm1.bias".into(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    for (proj, seed) in [
+        ("self_attn.q_proj", 0.01),
+        ("self_attn.k_proj", -0.01),
+        ("self_attn.v_proj", 0.015),
+        ("self_attn.out_proj", 0.02),
+    ] {
+        let (s, d) = make_tensor(vec![h, h], seed);
+        raw.push((format!("vision_model.encoder.layers.0.{proj}.weight"), s, d));
+        raw.push((
+            format!("vision_model.encoder.layers.0.{proj}.bias"),
+            vec![h],
+            vec![0.0; h],
+        ));
+    }
+    raw.push((
+        "vision_model.encoder.layers.0.layer_norm2.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "vision_model.encoder.layers.0.layer_norm2.bias".into(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    let (s1, d1) = make_tensor(vec![inter, h], 0.01);
+    raw.push((
+        "vision_model.encoder.layers.0.mlp.fc1.weight".into(),
+        s1,
+        d1,
+    ));
+    raw.push((
+        "vision_model.encoder.layers.0.mlp.fc1.bias".into(),
+        vec![inter],
+        vec![0.0; inter],
+    ));
+    let (s2, d2) = make_tensor(vec![h, inter], -0.01);
+    raw.push((
+        "vision_model.encoder.layers.0.mlp.fc2.weight".into(),
+        s2,
+        d2,
+    ));
+    raw.push((
+        "vision_model.encoder.layers.0.mlp.fc2.bias".into(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    raw.push((
+        "vision_model.post_layernorm.weight".into(),
+        vec![h],
+        vec![1.0; h],
+    ));
+    raw.push((
+        "vision_model.post_layernorm.bias".into(),
+        vec![h],
+        vec![0.0; h],
+    ));
+    let st_bytes = serialize_tensors(raw);
+
+    let model_path = tmp_dir.join("vision.safetensors");
+    let cfg_path = tmp_dir.join("config.json");
+    let cfg_json = serde_json::json!({
+        "model_type": "clip",
+        "vision_config": {
+            "image_size": img_size,
+            "patch_size": patch,
+            "num_channels": 3,
+            "hidden_size": h,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "intermediate_size": inter
+        }
+    })
+    .to_string();
+    std::fs::write(&model_path, &st_bytes).unwrap();
+    std::fs::write(&cfg_path, &cfg_json).unwrap();
+
+    let vit_cfg = VitConfig::from_hf_config_str(&cfg_json).unwrap();
+    let cpu_vit = VitWeights::from_safetensors_bytes(&st_bytes, vit_cfg).unwrap();
+    let pixels: Vec<f32> = (0..3 * img_size * img_size)
+        .map(|i| ((i % 19) as f32) * 0.05 - 0.4)
+        .collect();
+    let expected = cpu_vit.forward_image_cpu(&pixels).unwrap();
+
+    let app = build_http_router(AppState::new(router, default_embedder));
+    let load_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/vision/load")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "mini-clip",
+                        "model_path": model_path,
+                        "config_path": cfg_path,
+                        "precision": "f32"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(load_res.status(), StatusCode::OK);
+
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/vision/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+
+    let emb_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings/image")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "mini-clip",
+                        "pixels": pixels
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emb_res.status(), StatusCode::OK);
+    let parsed: EmbeddingsResponse = serde_json::from_slice(
+        &axum::body::to_bytes(emb_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let gpu_vec = parsed.data[0].embedding.as_floats().unwrap();
+    assert!(max_abs_diff(&expected, gpu_vec).unwrap() <= 1e-4);
+
+    let tasks_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tasks_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(tasks_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tasks_json["tasks"][0]["kind"], "image_embeddings");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

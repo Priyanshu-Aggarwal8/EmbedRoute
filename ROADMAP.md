@@ -17,7 +17,8 @@
 - **`v4.0.0` (Enterprise Scale, FlashDecoding, GGUF, Hybrid/MaxSim & Multi-GPU):** Two-stage Split-K FlashDecoding (`attention_paged_splitk.wgsl` + reduce), pure-Rust GGUF v2/v3 loader (`F32`/`F16`/`Q8_0`/`Q4_0`), Hybrid BM25 + Dense `EMRTIDX3` routing (`EMBEDROUTE_HYBRID_ALPHA`), ColBERT late-interaction `MaxSim` (`maxsim.wgsl`, `POST /v1/rerank` `strategy: "maxsim"`), `SpeculativeDecoder` (`verify_trailing_argmax_gpu`, `EMBEDROUTE_DRAFT_MODEL`), and multi-adapter `PipelineCausalDecoder` (`EMBEDROUTE_ADAPTERS`), validated across `32` WGSL kernels.
 - **`v4.1.0` (EmbedRoute Studio UI, GGUF K-Quant `Q4_K`/`Q6_K`, & Causal Sampling):** Self-contained `GET /` Studio dashboard + `/v1/studio/{catalog,tasks,routes,verify}` live task stream & interactive quantizer/workflow UI, GGML `Q4_K` & `Q6_K` super-block loaders (`crates/core/src/gguf.rs`), and `top_k` / `repetition_penalty` / `seed` / UTF-8-safe streaming `stop`-sequence sampling on `/v1/chat/completions`.
 - **`v4.2.0` (Cross-Hardware Benchmark Matrix & Studio Telemetry):** Unified `run_benchmark_matrix` engine powering `embedroute-server bench-matrix` CLI, `POST /v1/studio/bench`, Studio's live **Hardware Benchmarks** tab, and verified multi-precision (`390.5 vec/s` / `22.50x` on `bge-small-en-v1.5` `f16_hw`) telemetry tables.
+- **`v4.3.0` (Multimodal Vision Patch Encoders `ViT` / `CLIP` / `SigLIP`):** Pure-Rust `extract_patches_im2col_cpu`, `VitWeights`, `GpuVitModel` across `F32`/`F16Packed`/`I8Packed`, `POST /v1/vision/load`, `POST /v1/embeddings/image`, and Studio's HTML5 Canvas image embedding tab.
 
-## What's Next (`v4.3+` & Ecosystem)
-- **Multimodal Vision Encoders (`ViT` / `SigLIP`):** Add Conv2D patch embedding + image preprocessing so EmbedRoute routes both text and images in one `wgpu` binary.
+## What's Next (`v4.4+` & Ecosystem)
 - **Native WGSL `Q4_K`/`Q6_K` Dequant Matmul & `crates.io` Publish:** Fuse K-quant dequantization directly inside tiled WGSL matmul shaders and publish workspace crates to `crates.io`.
+- **Automated Cross-Vendor Metal / AMD RDNA CI Telemetry:** Gather community Metal (`M1`–`M4`) and AMD RDNA (`RADV`) `bench-matrix` reports.

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.2.0"
+version = "4.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Priyanshu-Aggarwal8/EmbedRoute"
@@ -17,9 +17,9 @@ authors = ["Priyanshu Aggarwal"]
 rust-version = "1.88"
 
 [workspace.dependencies]
-embedroute-core = { path = "crates/core", version = "4.2.0" }
-embedroute-gpu = { path = "crates/gpu-kernels", version = "4.2.0" }
-embedroute-router = { path = "crates/router", version = "4.2.0" }
+embedroute-core = { path = "crates/core", version = "4.3.0" }
+embedroute-gpu = { path = "crates/gpu-kernels", version = "4.3.0" }
+embedroute-router = { path = "crates/router", version = "4.3.0" }
 wgpu = "31.0.1"
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
 bytemuck = { version = "1", features = ["derive"] }

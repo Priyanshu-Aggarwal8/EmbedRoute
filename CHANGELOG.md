@@ -2,6 +2,10 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [4.3.0] - 2026-12-16
+- **Multimodal Vision Encoders (`ViT` / `CLIP` / `SigLIP`):** Added pure-Rust `VitConfig`, `VitWeights`, `extract_patches_im2col_cpu`, and HuggingFace SafeTensors loaders (`vision_model.*` & `vit.*` layouts, automatic 4D Conv2D patch projection flattening, optional `cls_token`, `pre_layrnorm`, and `visual_projection`) in `embedroute-core::vit`, plus `GpuVitModel` in `embedroute-gpu` reusing portable WGSL kernels across `F32`, `F16Packed`, and `I8Packed` within `1e-4` CPU parity.
+- **Vision HTTP APIs & Studio Tab:** Added `VisionEmbedder`, `VisionRegistry`, `GET /v1/vision/models`, `POST /v1/vision/load`, and `POST /v1/embeddings/image` (`float` & IEEE-754 `base64`) plus an interactive **Vision (ViT / SigLIP)** Canvas preprocessor & live task stream tab inside EmbedRoute Studio (`GET /`).
+
 ## [4.2.0] - 2026-12-16
 - **Cross-Hardware Benchmark Matrix (`embedroute-server bench-matrix` + `POST /v1/studio/bench`):** Added unified multi-precision (`f32`, `f16`, `f16_hw`, `i8`, `i4`) and multi-batch (`1`, `8`, `32`) benchmark execution (`run_benchmark_matrix` in `embedroute-server`), CPU reference parity/speedup comparison, Markdown telemetry table generation, and a live **Hardware Benchmarks** tab inside EmbedRoute Studio (`GET /`).
 - **Real Checkpoint Telemetry (`bge-small-en-v1.5`, NVIDIA MX450 Vulkan):** Verified `390.5 vec/s` (`22.50x` vs CPU, `cos = 1.00000`) in `f16_hw` at `batch=32`, `341.6 vec/s` (`19.63x`, `cos = 0.99985`) in `4x` `i8_packed`, and `328.0 vec/s` (`18.86x`, `cos = 0.98096`) in `8x` `i4_packed`.

@@ -4,7 +4,7 @@
 
 ## Summary
 
-EmbedRoute (`v4.2.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
+EmbedRoute (`v4.3.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder & ViT/SigLIP image embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
 
 ## Core Capabilities
 
@@ -13,7 +13,7 @@ EmbedRoute (`v4.2.0`) replaces multi-container Python/CUDA microservices with on
   - `NomicBert` (`nomic-ai/nomic-embed-text-v1.5` with fused `Wqkv`, RoPE, and SwiGLU)
   - `RoBERTa` and `XLM-RoBERTa` (`pad_token_id + 1` position offsetting and optional `token_type_embeddings`)
   - `ModernBert` and `GQA` causal decoders (`modernbert`, `qwen2`, `qwen3`, `llama`, `mistral` with `num_key_value_heads` Grouped-Query Attention, pre-norm `RMSNorm`, RoPE, `LastToken` pooling, and optional `lm_head` / tied word embeddings)
-  - Cross-Encoder `RerankHead` classifier scoring operating on raw unnormalized pooled `[CLS]` states (`classifier.*`)
+  - `ViT` / `CLIP` / `SigLIP` vision patch encoders (`crates/core/src/vit.rs`, `crates/gpu-kernels/src/vit.rs`, `POST /v1/vision/load`, `POST /v1/embeddings/image`)
 - **Zero-C++ Model & Tokenizer Loaders (`embedroute-core`):**
   - Pure-Rust `.safetensors` (`F32`, `BF16`, `F16`) + `.gguf` (`GGUF v2/v3` `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) + HuggingFace `config.json` auto-detection
   - Pure-Rust `WordPiece` (`vocab.txt` & `tokenizer.json`), byte-level `BPE`, and SentencePiece `Unigram` Viterbi with `encode`, `encode_pair`, `decode`, and `O(V)` `vocab_pieces`

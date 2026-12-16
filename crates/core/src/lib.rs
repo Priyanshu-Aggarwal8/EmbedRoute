@@ -9,6 +9,7 @@ pub mod ops;
 pub mod paged_kv;
 pub mod tensor;
 pub mod tokenizer;
+pub mod vit;
 
 pub use bert::{BertConfig, BertLayerWeights, BertWeights, PoolingStrategy, RerankHead, pool_cpu};
 pub use config::{ModelConfig, ModelWeights};
@@ -39,3 +40,4 @@ pub use tensor::{Tensor, TensorShape};
 pub use tokenizer::{
     AnyTokenizer, BpeTokenizer, TokenBatch, Tokenizer, UnigramTokenizer, WordPieceTokenizer,
 };
+pub use vit::{VitConfig, VitLayerWeights, VitWeights, extract_patches_im2col_cpu};
