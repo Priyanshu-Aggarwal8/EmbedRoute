@@ -1663,3 +1663,69 @@ async fn studio_ui_catalog_verify_and_task_stream_work() {
     let tasks = tasks_json["tasks"].as_array().unwrap();
     assert_eq!(tasks[0]["kind"], "embeddings");
 }
+
+#[tokio::test]
+async fn studio_bench_matrix_reports_throughput_and_records_task() {
+    let (router, default_embedder) = test_components();
+    let tmp_dir = std::env::temp_dir().join(format!("embedroute_bench_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg = BertConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let model_path = tmp_dir.join("model.safetensors");
+    let vocab_path = tmp_dir.join("vocab.txt");
+    let cfg_path = tmp_dir.join("config.json");
+    std::fs::write(&model_path, synthetic_bert_bytes(&cfg)).unwrap();
+    std::fs::write(&vocab_path, "[PAD]\n[UNK]\n[CLS]\n[SEP]\ngpu\nshader\n").unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"model_type":"bert","vocab_size":16,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":32,"max_position_embeddings":16}"#,
+    )
+    .unwrap();
+
+    let app = build_http_router(AppState::new(router, default_embedder));
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/studio/bench")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model_path": model_path,
+                        "vocab_path": vocab_path,
+                        "config_path": cfg_path,
+                        "precisions": ["f32", "i8"],
+                        "batch_sizes": [1, 4],
+                        "iters": 2,
+                        "include_cpu": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(body["markdown"].as_str().unwrap().contains("| Precision |"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

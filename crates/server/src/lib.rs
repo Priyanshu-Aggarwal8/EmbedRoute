@@ -460,6 +460,176 @@ pub fn build_embedder_from_spec(
     Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchmarkRow {
+    pub model: String,
+    pub adapter: String,
+    pub backend: String,
+    pub precision: String,
+    pub batch_size: usize,
+    pub iters: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub vec_per_sec: f64,
+    pub speedup_vs_cpu: Option<f64>,
+    pub cosine_similarity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchmarkSuiteReport {
+    pub model: String,
+    pub dim: usize,
+    pub adapter: String,
+    pub rows: Vec<BenchmarkRow>,
+    pub markdown: String,
+}
+
+fn measure_batch_latency(
+    embedder: &backend::BertEmbedder,
+    batch_size: usize,
+    iters: usize,
+) -> Result<(f64, f64, f64), ServerError> {
+    const SAMPLES: [&str; 4] = [
+        "Compile hardware-agnostic WGSL compute shaders on Vulkan and Metal.",
+        "Semantic caching and clustered IVF routing for low-latency LLM gateways.",
+        "Group-wise INT4 weight compression with PagedAttention KV-cache reuse.",
+        "Reset billing subscription invoice and update corporate card details.",
+    ];
+    let inputs: Vec<&str> = (0..batch_size.max(1))
+        .map(|i| SAMPLES[i % SAMPLES.len()])
+        .collect();
+    let iters = iters.max(1);
+    for _ in 0..2 {
+        let _ = embedder
+            .embed_batch(&inputs)
+            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+    }
+    let mut times_ms = Vec::with_capacity(iters);
+    let wall_t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let t0 = std::time::Instant::now();
+        let _ = embedder
+            .embed_batch(&inputs)
+            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let total_secs = wall_t0.elapsed().as_secs_f64().max(1e-9);
+    times_ms.sort_by(f64::total_cmp);
+    let p50 = times_ms[times_ms.len() / 2];
+    let p95 = times_ms[(times_ms.len() * 95 / 100).min(times_ms.len() - 1)];
+    let throughput = ((iters * inputs.len()) as f64) / total_secs;
+    Ok((p50, p95, throughput))
+}
+
+fn format_benchmark_markdown(rows: &[BenchmarkRow]) -> String {
+    let mut out = String::from(
+        "| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |\n\
+         | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for r in rows {
+        let speedup = r
+            .speedup_vs_cpu
+            .map_or_else(|| "-".to_string(), |s| format!("{s:.2}x"));
+        let cos = r
+            .cosine_similarity
+            .map_or_else(|| "-".to_string(), |c| format!("{c:.5}"));
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{:.2}` | `{:.2}` | `{:.1}` | `{}` | `{}` |\n",
+            r.precision, r.batch_size, r.p50_ms, r.p95_ms, r.vec_per_sec, speedup, cos
+        ));
+    }
+    out
+}
+
+pub fn run_benchmark_matrix(
+    base: Option<&ServerConfig>,
+    spec: &ModelEntrySpec,
+    precisions: &[String],
+    batch_sizes: &[usize],
+    iters: usize,
+    include_cpu: bool,
+) -> Result<BenchmarkSuiteReport, ServerError> {
+    const PARITY_PROMPT: &str = "EmbedRoute cross-hardware telemetry verification prompt";
+    let mut cpu_spec = spec.clone();
+    cpu_spec.precision = Some("f32".to_string());
+    cpu_spec.force_cpu = Some(true);
+    let cpu_ref = build_embedder_from_spec(base, &cpu_spec)?;
+    let cpu_vec = cpu_ref
+        .embed(PARITY_PROMPT)
+        .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+
+    let mut cpu_p50_by_batch = HashMap::new();
+    let mut rows = Vec::new();
+    if include_cpu {
+        for &bs in batch_sizes {
+            let (p50, p95, throughput) = measure_batch_latency(&cpu_ref, bs, iters.min(5))?;
+            cpu_p50_by_batch.insert(bs, p50);
+            rows.push(BenchmarkRow {
+                model: cpu_ref.model_name().to_string(),
+                adapter: "cpu_reference".to_string(),
+                backend: "cpu".to_string(),
+                precision: "cpu_f32".to_string(),
+                batch_size: bs,
+                iters: iters.min(5),
+                p50_ms: p50,
+                p95_ms: p95,
+                vec_per_sec: throughput,
+                speedup_vs_cpu: Some(1.0),
+                cosine_similarity: Some(1.0),
+            });
+        }
+    }
+
+    let mut dim = cpu_ref.dim();
+    let mut adapter = cpu_ref.adapter_name().to_string();
+    let force_cpu = spec
+        .force_cpu
+        .unwrap_or_else(|| base.is_some_and(|b| b.force_cpu));
+
+    for prec in precisions {
+        let mut gpu_spec = spec.clone();
+        gpu_spec.precision = Some(prec.clone());
+        gpu_spec.force_cpu = Some(force_cpu);
+        let Ok(emb) = build_embedder_from_spec(base, &gpu_spec) else {
+            continue;
+        };
+        dim = emb.dim();
+        adapter = emb.adapter_name().to_string();
+        let gpu_vec = emb
+            .embed(PARITY_PROMPT)
+            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+        let cos: f32 = cpu_vec.iter().zip(gpu_vec.iter()).map(|(a, b)| a * b).sum();
+        for &bs in batch_sizes {
+            let (p50, p95, throughput) = measure_batch_latency(&emb, bs, iters)?;
+            let speedup = cpu_p50_by_batch
+                .get(&bs)
+                .map(|cpu_ms| cpu_ms / p50.max(1e-6));
+            rows.push(BenchmarkRow {
+                model: emb.model_name().to_string(),
+                adapter: emb.adapter_name().to_string(),
+                backend: emb.backend_kind().to_string(),
+                precision: emb.precision_kind().to_string(),
+                batch_size: bs,
+                iters,
+                p50_ms: p50,
+                p95_ms: p95,
+                vec_per_sec: throughput,
+                speedup_vs_cpu: speedup,
+                cosine_similarity: Some(cos),
+            });
+        }
+    }
+
+    let markdown = format_benchmark_markdown(&rows);
+    Ok(BenchmarkSuiteReport {
+        model: spec.id.clone(),
+        dim,
+        adapter,
+        rows,
+        markdown,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RoutesManifest {
     pub fallback_route: Option<String>,

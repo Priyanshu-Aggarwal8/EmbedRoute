@@ -292,6 +292,7 @@
           <button class="tab" onclick="switchTab('route', this)">Semantic Router & Cache</button>
           <button class="tab" onclick="switchTab('rerank', this)">Rerank (Cross / MaxSim)</button>
           <button class="tab" onclick="switchTab('chat', this)">Causal Chat (SSE)</button>
+          <button class="tab" onclick="switchTab('bench', this)">Hardware Benchmarks</button>
         </div>
 
         <div id="pane-embed" class="tab-pane active">
@@ -406,6 +407,24 @@ Reset two-factor authentication recovery codes.</textarea>
             </div>
           </div>
           <div id="chatOutput" class="out-box" style="display:none"></div>
+        </div>
+
+        <div id="pane-bench" class="tab-pane">
+          <div class="row">
+            <div>
+              <label for="benchBatches">Batch Sizes (comma-separated)</label>
+              <input id="benchBatches" value="1, 8" />
+            </div>
+            <div>
+              <label for="benchIters">Iterations</label>
+              <input id="benchIters" type="number" value="5" min="1" max="50" />
+            </div>
+            <div style="align-self:end">
+              <button class="btn btn-primary" style="width:100%" id="benchRunBtn" onclick="runBenchMatrix()">Run Hardware Matrix</button>
+            </div>
+          </div>
+          <div id="benchResultWrap" style="margin-top:10px"></div>
+          <pre id="benchMarkdown" class="out-box" style="display:none"></pre>
         </div>
       </div>
 
@@ -899,6 +918,46 @@ Reset two-factor authentication recovery codes.</textarea>
       state.polling = !state.polling;
       document.getElementById('pausePollBtn').textContent = state.polling ? 'Pause' : 'Resume';
       document.getElementById('pollBadge').textContent = state.polling ? 'Live · 1.2s' : 'Paused';
+    }
+
+    async function runBenchMatrix() {
+      const model_path = document.getElementById('customModelPath').value.trim();
+      const batch_sizes = document.getElementById('benchBatches').value.split(',').map(s => parseInt(s.trim(), 10)).filter(n => n > 0);
+      const iters = parseInt(document.getElementById('benchIters').value || '5', 10);
+      const max_seq_len = parseInt(document.getElementById('maxSeqInput').value || '128', 10);
+      const btn = document.getElementById('benchRunBtn');
+      const pid = pushLocalPending('bench_matrix', `Benchmarking ${state.quant} & quant matrix...`);
+      btn.disabled = true;
+      try {
+        const { data } = await apiJson('/v1/studio/bench', {
+          method: 'POST',
+          body: JSON.stringify({ model_path, precisions: ['f32', 'f16', 'i8', 'i4'], batch_sizes, iters, max_seq_len, include_cpu: true })
+        });
+        const maxVec = Math.max(...data.rows.map(r => r.vec_per_sec), 1);
+        document.getElementById('benchResultWrap').innerHTML = `
+          <div class="badge ok">${data.adapter} · ${data.model} (${data.dim}d)</div>
+          <div class="task-table-wrap" style="margin-top:8px"><table class="tasks">
+            <thead><tr><th>Precision</th><th>Batch</th><th>p50</th><th>p95</th><th>vec/s</th><th>vs CPU</th><th>Cos</th></tr></thead>
+            <tbody>${data.rows.map(r => `<tr>
+              <td class="mono">${r.precision}</td>
+              <td class="mono">${r.batch_size}</td>
+              <td class="mono">${r.p50_ms.toFixed(2)} ms</td>
+              <td class="mono">${r.p95_ms.toFixed(2)} ms</td>
+              <td><div class="mono">${r.vec_per_sec.toFixed(1)}</div><div class="bar-wrap" style="margin-top:2px"><div class="bar-fill" style="width:${(r.vec_per_sec / maxVec * 100).toFixed(0)}%"></div></div></td>
+              <td class="mono">${r.speedup_vs_cpu ? r.speedup_vs_cpu.toFixed(2) + 'x' : '-'}</td>
+              <td class="mono">${r.cosine_similarity ? r.cosine_similarity.toFixed(5) : '-'}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>`;
+        const md = document.getElementById('benchMarkdown');
+        md.style.display = 'block';
+        md.textContent = data.markdown;
+        await refreshTasks();
+      } catch (err) {
+        alert(`Benchmark failed: ${err.message}`);
+      } finally {
+        clearLocalPending(pid);
+        btn.disabled = false;
+      }
     }
 
     function switchTab(name, btn) {

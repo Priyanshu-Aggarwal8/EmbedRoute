@@ -22,7 +22,7 @@ use crate::backend::BertEmbedder;
 use crate::{
     HotRouter, ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
     apply_matryoshka, build_embedder_from_spec, build_router_from_manifest, encode_f32_base64,
-    verify_bearer,
+    run_benchmark_matrix, verify_bearer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -386,6 +386,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/studio/tasks", get(studio_tasks))
         .route("/v1/studio/routes", get(studio_routes))
         .route("/v1/studio/verify", post(studio_verify))
+        .route("/v1/studio/bench", post(studio_bench))
         .route("/v1/models", get(models))
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/{id}", delete(unload_model))
@@ -1404,6 +1405,109 @@ struct DiscoveredModel {
     model_path: String,
     format: String,
     size_mb: f64,
+}
+
+#[derive(Deserialize)]
+struct StudioBenchRequest {
+    model_path: PathBuf,
+    #[serde(default)]
+    vocab_path: Option<PathBuf>,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    precisions: Option<Vec<String>>,
+    #[serde(default)]
+    batch_sizes: Option<Vec<usize>>,
+    #[serde(default)]
+    iters: Option<usize>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    include_cpu: Option<bool>,
+}
+
+async fn studio_bench(
+    State(state): State<AppState>,
+    Json(req): Json<StudioBenchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    let model_name = req
+        .model_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("bench-model")
+        .to_string();
+    let precisions = req.precisions.filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        vec![
+            "f32".to_string(),
+            "f16".to_string(),
+            "i8".to_string(),
+            "i4".to_string(),
+        ]
+    });
+    let batch_sizes = req
+        .batch_sizes
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![1, 8]);
+    let iters = req.iters.unwrap_or(5).clamp(1, 50);
+    let include_cpu = req.include_cpu.unwrap_or(true);
+    let base_cfg = state.base_config.clone();
+    let spec = ModelEntrySpec {
+        id: model_name.clone(),
+        model_path: req.model_path,
+        vocab_path: req.vocab_path,
+        config_path: req.config_path,
+        arch: req.arch,
+        precision: None,
+        pooling: None,
+        max_seq_len: req.max_seq_len,
+        force_cpu: base_cfg.as_deref().map(|c| c.force_cpu),
+    };
+
+    let report = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            run_benchmark_matrix(
+                base_cfg.as_deref(),
+                &spec,
+                &precisions,
+                &batch_sizes,
+                iters,
+                include_cpu,
+            )
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })
+    })
+    .await?;
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    state.tasks.record(
+        "bench_matrix",
+        &model_name,
+        "multi",
+        200,
+        latency_ms,
+        format!("rows={}, iters={iters}", report.rows.len()),
+    );
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
 #[derive(Deserialize)]

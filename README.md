@@ -7,7 +7,7 @@
 Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, and causal decoder embedding/reranking models across **NVIDIA**, **AMD**, **Apple Silicon**, **Intel**, **DX12**, and **CPU Vulkan** without CUDA lock-in, Python runtimes, or C++ tokenizer bindings.
 
 [![CI](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml/badge.svg)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.1.0)
+[![Release](https://img.shields.io/github/v/release/Priyanshu-Aggarwal8/EmbedRoute?color=blue)](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.2.0)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
@@ -24,7 +24,7 @@ Deploying low-latency text embeddings and LLM semantic routing today usually for
 
 EmbedRoute collapses the entire pipeline—tokenization, quantized GPU Transformer inference, multi-tier caching, and cosine route scoring—into **one static Rust binary** backed by portable **`wgpu` compute shaders**:
 
-| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.1.0`) |
+| Capability | Typical Python + CUDA Stack | EmbedRoute (`v4.2.0`) |
 | --- | --- | --- |
 | **GPU portability** | CUDA-locked (`nvidia-smi` required) | Runs on **Vulkan, Metal, DX12**, or CPU Lavapipe (`EMBEDROUTE_ADAPTER` & multi-GPU `EMBEDROUTE_ADAPTERS`) |
 | **Tokenizer & format runtime** | C++ `tokenizers` / `llama.cpp` FFI | Pure-Rust `WordPiece`, `BPE`, `Unigram` Viterbi + **`safetensors` & zero-C++ `GGUF` (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`F16`)** |
@@ -77,7 +77,7 @@ HTTP /v1/* (Axum) or gRPC (Tonic / EmbedStream)
 
 ### 1. Prebuilt Binary or Source Build
 
-Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.1.0), or build from source with Rust `1.88+`:
+Download a prebuilt release binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/releases/tag/v4.2.0), or build from source with Rust `1.88+`:
 
 ```bash
 # Download a HuggingFace model (presets: bge-small, minilm, nomic, bge-reranker, modernbert)
@@ -172,10 +172,11 @@ curl -N http://localhost:8080/v1/chat/completions \
 Validate hardware parity, route accuracy, and raw throughput straight from the binary:
 
 ```bash
-embedroute-server verify        # Compare CPU golden vs active GPU backend (cosine_similarity & max_abs_diff)
-embedroute-server eval-routes   # Score routes.json utterances against active model & threshold table
-embedroute-server bench 50      # Measure warmed p50/p95 single-request latency and throughput
-embedroute-server serve         # Run dual HTTP + gRPC server (default)
+embedroute-server verify           # Compare CPU golden vs active GPU backend (cosine_similarity & max_abs_diff)
+embedroute-server eval-routes      # Score routes.json utterances against active model & threshold table
+embedroute-server bench 50         # Measure warmed p50/p95 single-request latency and throughput
+embedroute-server bench-matrix 10  # Full CPU + f32/f16/f16_hw/i8/i4 matrix across batch=1/8/32 + Markdown table
+embedroute-server serve            # Run dual HTTP + gRPC server + Studio UI at http://127.0.0.1:8080/
 ```
 
 <details>
@@ -220,7 +221,18 @@ embedroute-server serve         # Run dual HTTP + gRPC server (default)
 
 ## Verified Benchmarks
 
-Measured via `cargo bench -p embedroute-benches --bench kernels` on an entry-level **`NVIDIA GeForce MX450` (Vulkan)**:
+Measured end-to-end via `embedroute-server bench-matrix 10` on real **`BAAI/bge-small-en-v1.5`** (`384`-dim) and **`NVIDIA GeForce MX450` (Vulkan)**:
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cpu_f32` | `32` | `1841.52` | `1861.54` | `17.4` | `1.00x` | `1.00000` |
+| `f32` | `32` | `96.13` | `96.38` | `333.5` | `19.16x` | `1.00000` |
+| `f16_packed` | `32` | `95.23` | `96.68` | `335.6` | `19.34x` | `1.00000` |
+| **`f16_hw`** | **`32`** | **`81.86`** | **`82.65`** | **`390.5`** | **`22.50x`** | **`1.00000`** |
+| `i8_packed` (`4x`) | `32` | `93.80` | `94.41` | `341.6` | `19.63x` | `0.99985` |
+| `i4_packed` (`8x`) | `32` | `97.67` | `98.33` | `328.0` | `18.86x` | `0.98096` |
+
+Kernel-level microbenchmarks measured via `cargo bench -p embedroute-benches --bench kernels` on the same **`NVIDIA GeForce MX450` (Vulkan)**:
 
 | Workload | CPU golden | `wgpu` GPU | Speedup |
 | --- | --- | --- | --- |

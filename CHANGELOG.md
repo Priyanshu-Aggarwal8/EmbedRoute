@@ -2,6 +2,10 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [4.2.0] - 2026-12-16
+- **Cross-Hardware Benchmark Matrix (`embedroute-server bench-matrix` + `POST /v1/studio/bench`):** Added unified multi-precision (`f32`, `f16`, `f16_hw`, `i8`, `i4`) and multi-batch (`1`, `8`, `32`) benchmark execution (`run_benchmark_matrix` in `embedroute-server`), CPU reference parity/speedup comparison, Markdown telemetry table generation, and a live **Hardware Benchmarks** tab inside EmbedRoute Studio (`GET /`).
+- **Real Checkpoint Telemetry (`bge-small-en-v1.5`, NVIDIA MX450 Vulkan):** Verified `390.5 vec/s` (`22.50x` vs CPU, `cos = 1.00000`) in `f16_hw` at `batch=32`, `341.6 vec/s` (`19.63x`, `cos = 0.99985`) in `4x` `i8_packed`, and `328.0 vec/s` (`18.86x`, `cos = 0.98096`) in `8x` `i4_packed`.
+
 ## [4.1.0] - 2026-12-16
 - **EmbedRoute Studio UI & Live Task Execution Stream (`GET /`):** Added a self-contained pure-Rust control workbench served directly at `/` (`crates/server/src/ui.html`), backed by `/v1/studio/catalog` (canonical local `.safetensors`/`.gguf` discovery + `ModelRegistry::details()`), `/v1/studio/verify` (live CPU-vs-GPU differential parity verification), `/v1/studio/routes`, and `/v1/studio/tasks` (120-entry ring buffer recording real-time task execution across all HTTP endpoints) with a 1-click 4-stage pipeline runner, live quantization selector (`f32`/`f16`/`f16_hw`/`i8`/`i4`), pairwise cosine similarity matrix, and semantic router score bars.
 - **GGUF K-Quant Super-Blocks (`Q4_K` & `Q6_K`):** Extended `embedroute-core::gguf` (`GgmlType::Q4K = 12`, `GgmlType::Q6K = 14`) with exact 256-element GGML super-block dequantization (`get_scale_min_k4` 6-bit packed scales/mins for `Q4_K`; interleaved `ql`/`qh`/`i8` scales for `Q6_K`), unlocking mainstream community `Q4_K_M` and `Q6_K` GGUF checkpoints cleanly without C++ FFI.

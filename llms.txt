@@ -4,7 +4,7 @@
 
 ## Summary
 
-EmbedRoute (`v4.1.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
+EmbedRoute (`v4.2.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
 
 ## Core Capabilities
 
@@ -25,7 +25,7 @@ EmbedRoute (`v4.1.0`) replaces multi-container Python/CUDA microservices with on
   - Query/document instruction prefixes (`EMBEDROUTE_QUERY_PREFIX`, `EMBEDROUTE_DOC_PREFIX`)
 - **Production Dual HTTP + gRPC Server & Model Ops (`embedroute-server`):**
   - LRU-bounded `ModelRegistry` (`EMBEDROUTE_MAX_LOADED_MODELS`) with Bearer-protected runtime `POST /v1/models/load` & `DELETE /v1/models/{id}`
-  - OpenAI-compatible HTTP (`axum`): Studio UI (`GET /`), `/v1/studio/{catalog,tasks,routes,verify}`, `POST /v1/embeddings` (`dimensions` + `float` | `base64`), `POST /v1/rerank` (`strategy: "auto" | "maxsim"`), `POST /v1/chat/completions` (`CausalScheduler`, `temperature`/`top_k`/`top_p`/`repetition_penalty`/`stop`, `response_format: json_object | json_schema`, `stream: true` SSE & JSON), `POST /v1/route`, `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`
+  - OpenAI-compatible HTTP (`axum`): Studio UI (`GET /`), `/v1/studio/{catalog,tasks,routes,verify,bench}`, `POST /v1/embeddings` (`dimensions` + `float` | `base64`), `POST /v1/rerank` (`strategy: "auto" | "maxsim"`), `POST /v1/chat/completions` (`CausalScheduler`, `temperature`/`top_k`/`top_p`/`repetition_penalty`/`stop`, `response_format: json_object | json_schema`, `stream: true` SSE & JSON), `POST /v1/route`, `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`
   - gRPC (`tonic` HTTP/2): Binary Protobuf & JSON `HybridCodec` on `Embed`, `EmbedStream` (server-streaming), `Route`, `RouteBatch`, `Rerank`, and `/grpc.health.v1.Health/Check`
   - Security & observability: `x-request-id` headers, constant-time `EMBEDROUTE_API_KEY` Bearer auth, `EMBEDROUTE_MAX_INFLIGHT` (`429`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504`), async OTLP/HTTP span export (`OTEL_EXPORTER_OTLP_ENDPOINT`), Unix `SIGTERM` + `Ctrl+C` graceful drain
   - Prebuilt release archives + multi-arch (`amd64`/`arm64`) GHCR Docker images, plus `examples/bench_compare.py` & `examples/fetch_model.py` (`bge-small`, `minilm`, `nomic`, `bge-reranker`, `modernbert`, `qwen2.5`, `smollm2`)
