@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.loc[k] ./
 COPY crates ./crates
 COPY benches ./benches
+COPY frontend/dist ./frontend/dist
 
 RUN cargo build --release -p embedroute-server --bin embedroute-server
 

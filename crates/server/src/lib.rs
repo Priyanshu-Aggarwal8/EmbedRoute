@@ -1,8 +1,10 @@
 pub mod backend;
 pub mod batcher;
 pub mod grpc;
+pub mod hf_hub;
 pub mod http;
 pub mod otel;
+pub mod web_assets;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;

@@ -18,6 +18,7 @@ use embedroute_server::grpc::{
     GrpcHealthResponse, GrpcHealthService, GrpcRouteBatchRequest, GrpcRouteBatchResponse,
     GrpcRouteRequest, JsonCodec, pb,
 };
+use embedroute_server::hf_hub::{DownloadManager, resolve_repo_input};
 use embedroute_server::http::{
     AppState, ChatCompletionsResponse, EmbeddingsResponse, RerankResponse, build_http_router,
 };
@@ -1611,6 +1612,67 @@ async fn studio_ui_catalog_verify_and_task_stream_work() {
     .unwrap();
     assert!(ui_html.contains("EmbedRoute Studio"));
 
+    for spa_route in [
+        "/hub",
+        "/models",
+        "/playground/chat",
+        "/router",
+        "/vision",
+        "/benchmarks",
+        "/activity",
+    ] {
+        let route_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(spa_route)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_res.status(), StatusCode::OK, "route {spa_route}");
+    }
+
+    let asset_path = ui_html
+        .split("src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("embedded script src asset");
+    assert!(asset_path.starts_with("/assets/"));
+    let asset_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(asset_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_res.status(), StatusCode::OK);
+    assert!(
+        asset_res
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+
+    let miss_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/nonexistent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_api.status(), StatusCode::NOT_FOUND);
+
     let emb_res = app
         .clone()
         .oneshot(
@@ -2032,4 +2094,190 @@ async fn enterprise_rate_limit_cors_and_audit_headers_work() {
     assert!(metrics_txt.contains("embedroute_models_loaded 1"));
     assert!(metrics_txt.contains("embedroute_vision_models_loaded 0"));
     assert!(metrics_txt.contains("embedroute_rate_limit_enabled 1"));
+}
+
+#[test]
+fn hf_repo_validation_rejects_traversal_and_accepts_presets() {
+    let (repo, preset) = resolve_repo_input("minilm").unwrap();
+    assert_eq!(repo, "sentence-transformers/all-MiniLM-L6-v2");
+    assert_eq!(preset.unwrap().id, "minilm");
+
+    let (custom, custom_preset) = resolve_repo_input("intfloat/e5-small-v2").unwrap();
+    assert_eq!(custom, "intfloat/e5-small-v2");
+    assert!(custom_preset.is_none());
+
+    for bad in [
+        "",
+        "single",
+        "../escape",
+        "org/..",
+        ".dot/repo",
+        "a/b/c",
+        "org/bad repo",
+    ] {
+        assert!(resolve_repo_input(bad).is_err(), "should reject {bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn studio_hf_download_manager_fetches_and_exposes_catalog_presets() {
+    use axum::routing::get;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "embedroute_hf_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mock_hub = axum::Router::new().route(
+        "/{owner}/{repo}/resolve/main/{file}",
+        get(
+            |axum::extract::Path((_owner, repo, file)): axum::extract::Path<(
+                String,
+                String,
+                String,
+            )>| async move {
+                match (repo.as_str(), file.as_str()) {
+                    ("all-MiniLM-L6-v2", "config.json") => (
+                        StatusCode::OK,
+                        br#"{"model_type":"bert","hidden_size":384}"#.to_vec(),
+                    ),
+                    ("all-MiniLM-L6-v2", "vocab.txt") => {
+                        (StatusCode::OK, b"[PAD]\n[UNK]\n[CLS]\n[SEP]\n".to_vec())
+                    }
+                    ("all-MiniLM-L6-v2", "model.safetensors") => {
+                        (StatusCode::OK, b"FAKE_SAFETENSORS_MINILM".to_vec())
+                    }
+                    ("tiny-vit", "config.json") => (
+                        StatusCode::OK,
+                        br#"{"model_type":"vit","vision_config":{"image_size":224}}"#.to_vec(),
+                    ),
+                    ("tiny-vit", "model.safetensors") => {
+                        (StatusCode::OK, b"FAKE_SAFETENSORS_VIT".to_vec())
+                    }
+                    _ => (StatusCode::NOT_FOUND, Vec::new()),
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_hub).await;
+    });
+
+    let (router, default_embedder) = test_components();
+    let downloads =
+        DownloadManager::new(tmp_dir.clone()).with_hub_base_url(format!("http://{addr}"));
+    let app = build_http_router(AppState::new(router, default_embedder).with_downloads(downloads));
+
+    // Bad repo should be rejected immediately with 400
+    let bad_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/studio/downloads")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"repo":"../bad"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    // Nonexistent job cancel returns 404
+    let miss_cancel = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/studio/downloads/hf-999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_cancel.status(), StatusCode::NOT_FOUND);
+
+    // Trigger preset download ("minilm") and custom vision repo ("acme/tiny-vit")
+    for payload in [r#"{"repo":"minilm"}"#, r#"{"repo":"acme/tiny-vit"}"#] {
+        let dl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/studio/downloads")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_res.status(), StatusCode::ACCEPTED);
+    }
+
+    // Poll until both downloads finish
+    let mut both_done = false;
+    for _ in 0..40 {
+        let jobs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/studio/downloads")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let jobs_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(jobs_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let arr = jobs_json["downloads"].as_array().unwrap();
+        if arr.len() == 2 && arr.iter().all(|j| j["status"] == "completed") {
+            both_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(both_done, "mock HF downloads did not finish in time");
+
+    assert!(tmp_dir.join("all-MiniLM-L6-v2/vocab.txt").is_file());
+    assert!(tmp_dir.join("all-MiniLM-L6-v2/model.safetensors").is_file());
+    assert!(tmp_dir.join("tiny-vit/model.safetensors").is_file());
+
+    // Studio catalog should now show minilm as downloaded and both models_on_disk
+    let cat_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cat_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cat_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let minilm = cat_json["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "minilm")
+        .unwrap();
+    assert_eq!(minilm["downloaded"], true);
+    assert_eq!(cat_json["models_on_disk"].as_array().unwrap().len(), 2);
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

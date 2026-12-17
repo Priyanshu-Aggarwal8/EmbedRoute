@@ -35,6 +35,20 @@ jobs:
             naga "$shader" "target/naga-out/${name}.spv" "target/naga-out/${name}.metal" "target/naga-out/${name}.hlsl"
           done
 
+  frontend-check:
+    name: Frontend TypeScript & Vite build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Typecheck & build SPA
+        working-directory: frontend
+        run: npm ci && npm run build
+
   test-vulkan-lavapipe:
     name: Workspace tests (Linux Mesa Lavapipe Vulkan)
     runs-on: ubuntu-latest

@@ -10,3 +10,5 @@ skills-lock.json
 __pycache__/
 *.pyc
 docs/walkthroughs/
+frontend/node_modules/
+/dist

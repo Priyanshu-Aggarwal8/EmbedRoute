@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::backend::BertEmbedder;
+use crate::hf_hub::DownloadManager;
+use crate::web_assets;
 use crate::{
     HotRouter, ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
     VisionEntrySpec, VisionRegistry, apply_matryoshka, build_embedder_from_spec,
@@ -96,6 +98,7 @@ pub struct AppState {
     pub runtime: ServerRuntime,
     pub base_config: Option<Arc<ServerConfig>>,
     pub tasks: TaskLog,
+    pub downloads: DownloadManager,
 }
 
 impl AppState {
@@ -110,6 +113,7 @@ impl AppState {
             runtime: ServerRuntime::default(),
             base_config: None,
             tasks: TaskLog::default(),
+            downloads: DownloadManager::default(),
         }
     }
 
@@ -125,7 +129,21 @@ impl AppState {
     }
 
     pub fn with_base_config(mut self, cfg: Arc<ServerConfig>) -> Self {
+        if !std::path::Path::new("models").is_dir()
+            && let Some(models_dir) = cfg
+                .model_path
+                .parent()
+                .and_then(|p| p.parent())
+                .filter(|p| p.file_name().is_some_and(|n| n == "models"))
+        {
+            self.downloads = DownloadManager::new(models_dir.to_path_buf());
+        }
         self.base_config = Some(cfg);
+        self
+    }
+
+    pub fn with_downloads(mut self, downloads: DownloadManager) -> Self {
+        self.downloads = downloads;
         self
     }
 }
@@ -382,10 +400,16 @@ struct ErrorBody {
 pub fn build_http_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(studio_ui))
+        .route("/assets/{*path}", get(studio_asset))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/studio/catalog", get(studio_catalog))
+        .route(
+            "/v1/studio/downloads",
+            get(studio_downloads).post(studio_start_download),
+        )
+        .route("/v1/studio/downloads/{id}", delete(studio_cancel_download))
         .route("/v1/studio/tasks", get(studio_tasks))
         .route("/v1/studio/routes", get(studio_routes))
         .route("/v1/studio/verify", post(studio_verify))
@@ -401,6 +425,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
+        .fallback(get(studio_spa_fallback))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_context_middleware,
@@ -1820,14 +1845,44 @@ fn scan_model_dir(dir: &std::path::Path, depth: usize, out: &mut Vec<DiscoveredM
 }
 
 async fn studio_ui() -> Html<&'static str> {
-    Html(include_str!("ui.html"))
+    Html(web_assets::INDEX_HTML)
+}
+
+async fn studio_asset(Path(path): Path<String>) -> Response {
+    let trimmed = path.trim_start_matches('/');
+    let key = format!("assets/{trimmed}");
+    match web_assets::lookup_asset(&key) {
+        Some((mime, bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn studio_spa_fallback(uri: axum::http::Uri) -> Response {
+    if uri.path().starts_with("/v1/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: "endpoint not found".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    Html(web_assets::INDEX_HTML).into_response()
 }
 
 async fn studio_catalog(State(state): State<AppState>) -> Json<serde_json::Value> {
     let mut on_disk = Vec::new();
-    let models_dir = PathBuf::from("models");
+    let models_dir = state.downloads.models_root();
     if models_dir.is_dir() {
-        scan_model_dir(&models_dir, 0, &mut on_disk);
+        scan_model_dir(models_dir, 0, &mut on_disk);
     }
     if let Some(cfg) = &state.base_config
         && let Some(parent) = cfg.model_path.parent()
@@ -1850,9 +1905,54 @@ async fn studio_catalog(State(state): State<AppState>) -> Json<serde_json::Value
 
     Json(serde_json::json!({
         "models_on_disk": on_disk,
+        "presets": state.downloads.preset_catalog(),
         "loaded_models": state.registry.details(),
         "routes_path": state.routes_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
     }))
+}
+
+#[derive(Deserialize)]
+struct StudioDownloadRequest {
+    repo: String,
+}
+
+async fn studio_downloads(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "downloads": state.downloads.list_jobs(),
+    }))
+}
+
+async fn studio_start_download(
+    State(state): State<AppState>,
+    Json(req): Json<StudioDownloadRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
+    let (job, already_active) = state
+        .downloads
+        .start_download(&req.repo, state.tasks.clone())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorBody { error: e })))?;
+    let status = if already_active {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((
+        status,
+        Json(serde_json::json!({
+            "job": job,
+            "already_active": already_active,
+        })),
+    ))
+}
+
+async fn studio_cancel_download(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let job = state
+        .downloads
+        .cancel_job(&job_id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(ErrorBody { error: e })))?;
+    Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn studio_tasks(State(state): State<AppState>) -> Json<serde_json::Value> {
