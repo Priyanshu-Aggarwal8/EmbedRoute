@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { animate, createScope, stagger, type Scope } from 'animejs';
 import { Link } from 'react-router';
 import {
@@ -11,10 +11,10 @@ import {
 } from '@/api/client';
 import { RouteManifestSchema, type RouteDecision } from '@/api/schemas';
 import {
-  CompactSparklineChart,
   DualSplineAreaChart,
   type SplinePoint,
 } from '@/components/dashboard/TelemetrySplineCharts';
+import { ModelGeometryGlyph } from '@/components/landing/ModelGeometryGlyph';
 import {
   BeamButton,
   KineticMarquee,
@@ -26,27 +26,24 @@ import {
   DecryptedText,
   MagicBentoCard,
   Magnet,
+  ScrollRevealWords,
   TiltedCard,
 } from '@/components/motion/ReactBits';
 import {
   ArrowForwardIcon,
   ArrowOutwardIcon,
   BenchmarksIcon,
-  BoltIcon,
   CancelCircleIcon,
   CheckCircleIcon,
-  ModelsIcon,
-  MoreVertIcon,
   PlayIcon,
   PlaygroundIcon,
   RouterIcon,
-  TrendingUpIcon,
+  SendIcon,
   VerifyIcon,
 } from '@/components/ui/Icons';
 import {
   Badge,
   Button,
-  Card,
   M3CircularProgress,
   M3LinearProgress,
 } from '@/components/ui/Primitives';
@@ -54,11 +51,12 @@ import { useStudio } from '@/context/StudioContext';
 import { formatMs } from '@/lib/utils';
 
 type StepState = 'idle' | 'running' | 'done' | 'error';
+type ProbeMode = 'route' | 'embed';
 type ChartViewMode = 'scaling' | 'live';
-type TableViewMode = 'models' | 'ops';
 
 interface PipelineStep {
   readonly id: number;
+  readonly tag: string;
   readonly label: string;
   readonly status: StepState;
   readonly metric: string;
@@ -66,10 +64,10 @@ interface PipelineStep {
 }
 
 const INITIAL_STEPS: readonly PipelineStep[] = [
-  { id: 1, label: 'Quantize & Load', status: 'idle', metric: '-', detail: 'Ready' },
-  { id: 2, label: 'Verify Parity', status: 'idle', metric: '-', detail: 'Ready' },
-  { id: 3, label: 'Batch Embeddings', status: 'idle', metric: '-', detail: 'Ready' },
-  { id: 4, label: 'Route & Rerank', status: 'idle', metric: '-', detail: 'Ready' },
+  { id: 1, tag: '01 // WEIGHTS', label: 'Quantize & Load', status: 'idle', metric: 'ready', detail: 'Pack SafeTensors / GGUF' },
+  { id: 2, tag: '02 // PARITY', label: 'CPU-vs-GPU Check', status: 'idle', metric: 'ready', detail: 'Cosine sim >= 0.999' },
+  { id: 3, tag: '03 // KERNELS', label: 'Batch Embeddings', status: 'idle', metric: 'ready', detail: 'WGSL parallel dispatch' },
+  { id: 4, tag: '04 // ROUTING', label: 'Route & MaxSim', status: 'idle', metric: 'ready', detail: 'Semantic cache recall' },
 ];
 
 const QUICK_PROBES: readonly { readonly tag: string; readonly prompt: string }[] = [
@@ -79,41 +77,11 @@ const QUICK_PROBES: readonly { readonly tag: string; readonly prompt: string }[]
 ];
 
 const PRECISION_SCALING_SERIES: readonly SplinePoint[] = [
-  {
-    label: 'f32',
-    primary: 100,
-    secondary: 12.5,
-    primaryText: '100% VRAM',
-    secondaryText: '1.0x pack',
-  },
-  {
-    label: 'f16',
-    primary: 50,
-    secondary: 25,
-    primaryText: '50% VRAM',
-    secondaryText: '2.0x pack',
-  },
-  {
-    label: 'f16_hw',
-    primary: 50,
-    secondary: 50,
-    primaryText: '50% VRAM',
-    secondaryText: '2.0x ALU',
-  },
-  {
-    label: 'i8',
-    primary: 25,
-    secondary: 72,
-    primaryText: '25% VRAM',
-    secondaryText: '4.0x pack',
-  },
-  {
-    label: 'i4',
-    primary: 12.5,
-    secondary: 95,
-    primaryText: '12.5% VRAM',
-    secondaryText: '8.0x pack',
-  },
+  { label: 'f32', primary: 100, secondary: 12.5, primaryText: '100% VRAM', secondaryText: '1.0x pack' },
+  { label: 'f16', primary: 50, secondary: 25, primaryText: '50% VRAM', secondaryText: '2.0x pack' },
+  { label: 'f16_hw', primary: 50, secondary: 50, primaryText: '50% VRAM', secondaryText: '2.0x ALU' },
+  { label: 'i8', primary: 25, secondary: 72, primaryText: '25% VRAM', secondaryText: '4.0x pack' },
+  { label: 'i4', primary: 12.5, secondary: 95, primaryText: '12.5% VRAM', secondaryText: '8.0x pack' },
 ];
 
 export function OverviewPage() {
@@ -138,13 +106,18 @@ export function OverviewPage() {
 
   const [steps, setSteps] = useState<readonly PipelineStep[]>(INITIAL_STEPS);
   const [runningPipeline, setRunningPipeline] = useState(false);
-  const [showPipeline, setShowPipeline] = useState(false);
-  const [chartMode, setChartMode] = useState<ChartViewMode>('scaling');
-  const [tableMode, setTableMode] = useState<TableViewMode>('models');
-  const [routeCount, setRouteCount] = useState<number>(3);
+  const [probeMode, setProbeMode] = useState<ProbeMode>('route');
+  const [promptInput, setPromptInput] = useState(QUICK_PROBES[0]!.prompt);
   const [probeBusy, setProbeBusy] = useState(false);
   const [lastProbe, setLastProbe] = useState<RouteDecision | null>(null);
-  const [probeHistory, setProbeHistory] = useState<readonly RouteDecision[]>([]);
+  const [embedPreview, setEmbedPreview] = useState<{
+    readonly dim: number;
+    readonly tokens: number;
+    readonly latencyMs: number;
+    readonly head: string;
+  } | null>(null);
+  const [chartMode, setChartMode] = useState<ChartViewMode>('scaling');
+  const [routeCount, setRouteCount] = useState<number>(3);
   const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -152,11 +125,11 @@ export function OverviewPage() {
     if (!root || prefersReducedMotion()) return;
 
     const scope: Scope = createScope({ root }).add(() => {
-      animate('.er-dash-stagger', {
+      animate('.er-lando-reveal', {
         opacity: [0, 1],
-        translateY: [12, 0],
-        duration: 480,
-        delay: stagger(55),
+        translateY: [14, 0],
+        duration: 500,
+        delay: stagger(60),
         ease: 'out(4)',
       });
     });
@@ -174,7 +147,7 @@ export function OverviewPage() {
         }
       })
       .catch(() => {
-        // fallback count retained when manifest endpoint unavailable
+        // fallback route policy count retained
       });
     return () => {
       active = false;
@@ -185,20 +158,43 @@ export function OverviewPage() {
     setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   };
 
-  const runLiveProbe = async (prompt: string) => {
-    if (!online || probeBusy) return;
+  const dispatchCommand = async (textToRun: string, modeOverride?: ProbeMode) => {
+    const clean = textToRun.trim();
+    const targetMode = modeOverride ?? probeMode;
+    if (!clean || !online || probeBusy) return;
     setProbeBusy(true);
     try {
-      const res = await routeQuery({ input: prompt, top_k: 3 }, apiKey || undefined);
-      setLastProbe(res.data);
-      setProbeHistory((prev) => [...prev.slice(-7), res.data]);
+      if (targetMode === 'route') {
+        const res = await routeQuery({ input: clean, top_k: 3 }, apiKey || undefined);
+        setLastProbe(res.data);
+        setEmbedPreview(null);
+      } else {
+        const res = await createEmbeddings(
+          { model: activeModel || undefined, input: [clean] },
+          apiKey || undefined,
+        );
+        const firstVec = res.data.data[0]?.embedding;
+        const vecArr = Array.isArray(firstVec) ? firstVec : [];
+        setEmbedPreview({
+          dim: vecArr.length,
+          tokens: res.data.usage.total_tokens,
+          latencyMs: res.latencyMs,
+          head: vecArr.slice(0, 4).map((v) => v.toFixed(4)).join(', '),
+        });
+        setLastProbe(null);
+      }
       setChartMode('live');
       await refreshAll();
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Route probe failed');
+      notify('err', err instanceof Error ? err.message : 'Command dispatch failed');
     } finally {
       setProbeBusy(false);
     }
+  };
+
+  const handleFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void dispatchCommand(promptInput);
   };
 
   const runFullPipeline = async () => {
@@ -206,13 +202,12 @@ export function OverviewPage() {
       notify('err', 'Select or download a model checkpoint first.');
       return;
     }
-    setShowPipeline(true);
     setRunningPipeline(true);
     setSteps(INITIAL_STEPS);
 
     let targetModel = activeModel;
     try {
-      patchStep(1, { status: 'running', metric: '...', detail: `Loading (${quant})` });
+      patchStep(1, { status: 'running', metric: '...', detail: `Packing (${quant})` });
       if (selectedModelPath) {
         const alias = modelAlias.trim() || `studio-${quant}`;
         const loaded = await loadModel({
@@ -245,7 +240,7 @@ export function OverviewPage() {
           detail: `diff ${verify.data.max_abs_diff.toExponential(2)}`,
         });
       } else {
-        patchStep(2, { status: 'done', metric: 'skipped', detail: 'No disk path selected' });
+        patchStep(2, { status: 'done', metric: 'skipped', detail: 'Active VRAM mode' });
       }
 
       patchStep(3, { status: 'running', metric: '...', detail: 'Embedding 3 inputs' });
@@ -269,7 +264,6 @@ export function OverviewPage() {
       const r1 = await routeQuery({ input: 'Compile WGSL shaders for Metal', top_k: 3 });
       const r2 = await routeQuery({ input: 'Compile WGSL shaders for Metal', top_k: 3 });
       setLastProbe(r2.data);
-      setProbeHistory((prev) => [...prev.slice(-6), r1.data, r2.data]);
       await rerankDocuments({
         model: targetModel || undefined,
         query: 'How does EmbedRoute avoid CUDA vendor lock-in?',
@@ -286,7 +280,7 @@ export function OverviewPage() {
       });
 
       setChartMode('live');
-      notify('ok', '4-step GPU verification pipeline completed');
+      notify('ok', '4-step GPU verification track completed');
       await refreshAll();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Pipeline failed';
@@ -299,7 +293,6 @@ export function OverviewPage() {
     }
   };
 
-  const downloadedPresets = presets.filter((p) => p.downloaded).length;
   const completedSteps = steps.filter((s) => s.status === 'done').length;
   const activeLoadedModel =
     loadedModels.find((m) => m.id === activeModel) ?? loadedModels[0] ?? null;
@@ -307,9 +300,7 @@ export function OverviewPage() {
   const recentTasks = useMemo(() => tasks.slice(0, 10).reverse(), [tasks]);
 
   const liveSplineConfig = useMemo(() => {
-    if (recentTasks.length < 2) {
-      return null;
-    }
+    if (recentTasks.length < 2) return null;
     const maxLat = Math.max(...recentTasks.map((t) => t.latency_ms), 1);
     const scaleTop = Math.ceil(maxLat * 1.15);
     const avg =
@@ -337,355 +328,490 @@ export function OverviewPage() {
   const activeChartMode: ChartViewMode =
     chartMode === 'live' && liveSplineConfig ? 'live' : 'scaling';
 
-  const latestTask = tasks[0] ?? null;
-  const latencySparkValues = useMemo(() => {
-    if (probeHistory.length >= 2) {
-      return probeHistory.map((p) => Math.max(0.01, p.latency_ms));
-    }
-    if (recentTasks.length >= 2) {
-      return recentTasks.map((t) => t.latency_ms);
-    }
-    return [94, 68, 72, 46, 51, 28];
-  }, [probeHistory, recentTasks]);
-
-  const scoreSparkValues = useMemo(() => {
-    if (probeHistory.length >= 2) {
-      return probeHistory.map((p) => p.score * 100);
-    }
-    return [62, 74, 71, 86, 82, 91];
-  }, [probeHistory]);
-
-  const unifiedCatalogRows = useMemo(() => {
-    const loadedMap = new Map(loadedModels.map((m) => [m.id, m]));
-    const rows: Array<{
+  const checkpointBlades = useMemo(() => {
+    const blades: Array<{
       readonly id: string;
-      readonly subtitle: string;
-      readonly stateLabel: string;
-      readonly stateTone: 'ok' | 'info' | 'neutral';
-      readonly precisionFormat: string;
-      readonly dimAdapter: string;
-      readonly sizeLabel: string;
+      readonly meta: string;
+      readonly status: string;
+      readonly active: boolean;
       readonly to: string;
     }> = loadedModels.map((m) => ({
       id: m.id,
-      subtitle: `${m.arch} encoder`,
-      stateLabel: m.is_default ? 'Active Default' : 'Loaded VRAM',
-      stateTone: 'ok',
-      precisionFormat: m.precision,
-      dimAdapter: `${m.dim}d · ${health?.backend.toUpperCase() ?? 'WGPU'}`,
-      sizeLabel: m.supports_chat ? 'Embed + Chat' : 'Embed / Route',
+      meta: `${m.arch.toUpperCase()} · ${m.dim}D`,
+      status: m.is_default ? 'ACTIVE DEFAULT' : 'LOADED VRAM',
+      active: true,
       to: '/playground',
     }));
 
-    for (const disk of modelsOnDisk) {
-      if (loadedMap.has(disk.name)) continue;
-      rows.push({
-        id: disk.name,
-        subtitle: `${disk.format} checkpoint`,
-        stateLabel: 'Ready on Disk',
-        stateTone: 'info',
-        precisionFormat: `${disk.format} · on disk`,
-        dimAdapter: health ? health.adapter : 'Local storage',
-        sizeLabel: `${disk.size_mb.toFixed(1)} MB`,
+    for (const d of modelsOnDisk) {
+      if (blades.some((b) => b.id === d.name)) continue;
+      blades.push({
+        id: d.name,
+        meta: `${d.format.toUpperCase()} · ${d.size_mb.toFixed(0)} MB`,
+        status: 'READY ON DISK',
+        active: true,
         to: '/models',
       });
     }
 
     for (const p of presets) {
-      if (rows.some((r) => r.id === p.id)) continue;
-      rows.push({
+      if (blades.some((b) => b.id === p.id)) continue;
+      blades.push({
         id: p.id,
-        subtitle: p.repo_id,
-        stateLabel: p.downloaded ? 'Downloaded' : 'Hub Preset',
-        stateTone: p.downloaded ? 'info' : 'neutral',
-        precisionFormat: `${p.kind} · ${p.arch}`,
-        dimAdapter: 'HuggingFace Hub',
-        sizeLabel: `~${p.approx_mb} MB`,
+        meta: `${p.kind.toUpperCase()} · ~${p.approx_mb} MB`,
+        status: p.downloaded ? 'DOWNLOADED' : 'HUB PRESET',
+        active: p.downloaded,
         to: '/hub',
       });
     }
 
-    return rows.slice(0, 6);
-  }, [health, loadedModels, modelsOnDisk, presets]);
-
-  const activeStepBarVisible = showPipeline || runningPipeline || completedSteps > 0;
+    return blades.slice(0, 4);
+  }, [loadedModels, modelsOnDisk, presets]);
 
   return (
-    <div ref={pageRef} className="space-y-5">
-      {/* Compact Studio Command Header */}
-      <section className="er-dash-stagger flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <div className="min-w-0">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
-            <span
-              className="inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 font-mono text-[10px] font-semibold tracking-widest uppercase"
-              style={{
-                backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 80%, transparent)',
-                borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
-                color: 'var(--md-sys-color-primary)',
-              }}
-            >
-              <DecryptedText text="// WGSL COMPUTE · VULKAN / METAL / DX12" />
-            </span>
-            <span
-              className="font-mono text-[11px]"
+    <div ref={pageRef} className="space-y-8">
+      {/* SECTION 1: LANDO x MANUS HARDWARE COMMAND STAGE */}
+      <section
+        style={{
+          backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 84%, transparent)',
+          borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
+        }}
+        className="er-lando-reveal relative overflow-hidden rounded-3xl border p-6 backdrop-blur-xl sm:p-8"
+      >
+        {/* Topographic Contour Lines Watermark SVG (Lando aesthetic) */}
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 1000 420"
+          className="pointer-events-none absolute inset-0 h-full w-full opacity-20"
+        >
+          <path
+            d="M -40 120 Q 220 40 480 140 T 1040 110"
+            fill="none"
+            stroke="var(--md-sys-color-primary)"
+            strokeWidth="1.2"
+          />
+          <path
+            d="M -40 240 Q 300 320 560 210 T 1040 260"
+            fill="none"
+            stroke="var(--md-sys-color-outline-variant)"
+            strokeDasharray="6 6"
+            strokeWidth="1"
+          />
+          <ellipse
+            cx="780"
+            cy="210"
+            rx="190"
+            ry="135"
+            fill="none"
+            stroke="var(--md-sys-color-primary)"
+            strokeOpacity="0.45"
+            strokeWidth="1"
+          />
+        </svg>
+
+        <div className="relative z-1 grid gap-8 lg:grid-cols-12 lg:items-center">
+          {/* Left 7 cols: Statement + Manus Live Execution Prompt */}
+          <div className="min-w-0 lg:col-span-7">
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              <span
+                className="chamfer-corner-sm inline-flex items-center gap-2 rounded-lg border px-3 py-1 font-mono text-[10px] font-bold tracking-widest uppercase"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                  borderColor: 'color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent)',
+                  color: 'var(--md-sys-color-primary)',
+                }}
+              >
+                <span
+                  className="status-sonar h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: online ? 'var(--md-ext-success)' : 'var(--md-sys-color-error)',
+                  }}
+                />
+                <DecryptedText
+                  text={`WGSL ENGINE · ${health?.backend.toUpperCase() ?? 'WGPU'} · ZERO CUDA`}
+                />
+              </span>
+              <span className="font-mono text-[11px] opacity-65">
+                {routeCount} ROUTE POLICIES ACTIVE
+              </span>
+            </div>
+
+            <h1 className="text-3xl font-black tracking-tight uppercase sm:text-5xl sm:leading-[1.02]">
+              <BlurText text="SILICON-AGNOSTIC" />{' '}
+              <span
+                className="font-editorial-serif font-normal italic lowercase"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+              >
+                <BlurText text="gpu command." delayPerWordMs={75} />
+              </span>
+            </h1>
+
+            <p
+              className="mt-3 max-w-2xl text-xs leading-relaxed sm:text-sm"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              ZERO CUDA LOCK-IN
-            </span>
-          </div>
-          <h1 className="text-2xl font-black tracking-tight uppercase sm:text-3xl">
-            <BlurText text="GPU EMBEDDINGS &" />{' '}
-            <span
-              className="font-editorial-serif font-normal italic lowercase"
-              style={{ color: 'var(--md-sys-color-primary)' }}
+              Execute portable SafeTensors &amp; GGUF embeddings, verify CPU-vs-GPU numerical parity,
+              and route prompts across Vulkan, Metal, and DX12 in one click.
+            </p>
+
+            {/* Manus-Inspired Interactive Command Dock */}
+            <form
+              onSubmit={handleFormSubmit}
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 65%, transparent)',
+              }}
+              className="mt-6 rounded-2xl border p-2.5 shadow-xl focus-within:border-[var(--md-sys-color-primary)]"
             >
-              <BlurText text="routing." delayPerWordMs={75} />
-            </span>
-          </h1>
-          <p
-            className="mt-1 max-w-2xl text-xs sm:text-sm"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
-            Portable SafeTensors &amp; GGUF inference, Naga-compiled shaders, and sub-millisecond
-            semantic routing across Vulkan, Metal, and DX12.
-          </p>
-        </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  type="text"
+                  aria-label="Execute live GPU route or embedding prompt"
+                  value={promptInput}
+                  onChange={(e) => setPromptInput(e.target.value)}
+                  placeholder="Type a prompt to dispatch live on your GPU..."
+                  className="min-h-10 flex-1 bg-transparent px-3 font-mono text-xs focus:outline-none"
+                  style={{ color: 'var(--md-sys-color-on-surface)' }}
+                />
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2.5">
-          <Magnet strength={0.16}>
-            <BeamButton onClick={runFullPipeline} disabled={runningPipeline || !online}>
-              {runningPipeline ? <M3CircularProgress /> : <PlayIcon className="h-4 w-4" />}
-              <span>{runningPipeline ? 'Running Workflow...' : 'Run GPU Workflow'}</span>
-            </BeamButton>
-          </Magnet>
+                <div className="flex items-center gap-2">
+                  <div
+                    className="inline-flex rounded-xl border p-0.5 font-mono text-[10px]"
+                    style={{
+                      backgroundColor: 'var(--md-sys-color-surface-container)',
+                      borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
+                    }}
+                  >
+                    {(['route', 'embed'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setProbeMode(m)}
+                        style={
+                          probeMode === m
+                            ? {
+                                backgroundColor: 'var(--md-sys-color-primary-container)',
+                                color: 'var(--md-sys-color-on-primary-container)',
+                              }
+                            : { color: 'var(--md-sys-color-on-surface-variant)' }
+                        }
+                        className="cursor-pointer rounded-lg px-2.5 py-1 font-bold uppercase transition-colors"
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
 
-          <Button
-            variant="outlined"
-            size="md"
-            disabled={!online || probeBusy}
-            onClick={() => runLiveProbe(QUICK_PROBES[0]!.prompt)}
-          >
-            {probeBusy ? <M3CircularProgress /> : <RouterIcon className="h-4 w-4" />}
-            <span>Probe /v1/route</span>
-          </Button>
+                  <Magnet strength={0.14}>
+                    <BeamButton type="submit" disabled={!online || probeBusy}>
+                      {probeBusy ? <M3CircularProgress /> : <SendIcon className="h-3.5 w-3.5" />}
+                      <span>{probeBusy ? 'Running...' : 'Dispatch'}</span>
+                    </BeamButton>
+                  </Magnet>
+                </div>
+              </div>
 
-          <Link to="/hub">
-            <Button variant="text" size="md">
-              <span>Model Hub</span>
-              <ArrowOutwardIcon className="h-4 w-4" />
-            </Button>
-          </Link>
+              <div
+                className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t px-2 pt-2 text-[11px]"
+                style={{
+                  borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 40%, transparent)',
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[10px] opacity-60">PRESETS:</span>
+                  {QUICK_PROBES.map((q) => (
+                    <button
+                      key={q.tag}
+                      type="button"
+                      disabled={!online || probeBusy}
+                      onClick={() => {
+                        setPromptInput(q.prompt);
+                        void dispatchCommand(q.prompt);
+                      }}
+                      style={{
+                        backgroundColor: 'var(--md-sys-color-surface-container-high)',
+                        color: 'var(--md-sys-color-on-surface)',
+                      }}
+                      className="cursor-pointer rounded-lg px-2.5 py-0.5 font-mono text-[10px] font-semibold hover:opacity-85 disabled:opacity-40"
+                    >
+                      {q.tag}
+                    </button>
+                  ))}
+                </div>
+                <Link
+                  to="/hub"
+                  className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold hover:underline"
+                  style={{ color: 'var(--md-sys-color-primary)' }}
+                >
+                  <span>Model Hub</span>
+                  <ArrowOutwardIcon className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+
+              {lastProbe && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                    borderColor: 'color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent)',
+                  }}
+                  className="mt-2.5 rounded-xl border p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Badge tone={lastProbe.matched ? 'ok' : 'warn'} className="chamfer-corner-sm">
+                        ROUTE: {lastProbe.route}
+                      </Badge>
+                      <Badge tone={lastProbe.cache_hit ? 'info' : 'tertiary'}>
+                        {lastProbe.cache_hit ? 'CACHE HIT' : 'GPU PASS'}
+                      </Badge>
+                    </div>
+                    <span
+                      className="font-mono text-xs font-bold tabular-nums"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    >
+                      {(lastProbe.score * 100).toFixed(1)}% · {formatMs(lastProbe.latency_ms)}
+                    </span>
+                  </div>
+                  <M3LinearProgress
+                    value={Math.min(1, Math.max(0, lastProbe.score))}
+                    className="mt-2"
+                  />
+                </div>
+              )}
+
+              {embedPreview && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                    borderColor: 'color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent)',
+                  }}
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 font-mono text-[11px]"
+                >
+                  <div className="flex items-center gap-2">
+                    <Badge tone="ok" className="chamfer-corner-sm">
+                      {embedPreview.dim}D L2 VECTOR
+                    </Badge>
+                    <span className="opacity-80">[{embedPreview.head}, ...]</span>
+                  </div>
+                  <span style={{ color: 'var(--md-sys-color-primary)' }} className="font-bold">
+                    {embedPreview.tokens} tok · {formatMs(embedPreview.latencyMs)}
+                  </span>
+                </div>
+              )}
+            </form>
+          </div>
+
+          {/* Right 5 cols: Signature Lando Corner-Chamfered Hardware Pod */}
+          <div className="lg:col-span-5">
+            <div
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                borderColor: 'color-mix(in srgb, var(--md-sys-color-primary) 45%, var(--md-sys-color-outline-variant))',
+              }}
+              className="chamfer-tile relative rounded-3xl border p-5 shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="font-mono text-[10px] font-bold tracking-widest uppercase"
+                  style={{ color: 'var(--md-sys-color-primary)' }}
+                >
+                  NEXT DISPATCH // HARDWARE HUD
+                </span>
+                <Badge tone="ok" className="chamfer-corner-sm">
+                  {health?.precision ?? quant}
+                </Badge>
+              </div>
+
+              <div className="mt-4 flex items-center gap-4">
+                <ModelGeometryGlyph index={0} active={online} sizeClass="h-16 w-16 shrink-0" />
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-sm font-black">
+                    {health?.adapter ?? 'Detecting Adapter'}
+                  </div>
+                  <div
+                    className="mt-0.5 truncate font-mono text-xs"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {activeLoadedModel?.id ?? health?.model ?? 'bge-small-en-v1.5'} · {activeDim}d
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 Hairline-Separated Monospace Counters */}
+              <div
+                className="mt-5 grid grid-cols-2 gap-3 border-y py-3.5"
+                style={{
+                  borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
+                }}
+              >
+                <div>
+                  <div className="font-mono text-[10px] uppercase opacity-65">Vectors Run</div>
+                  <div className="font-mono text-xl font-black tabular-nums" style={{ color: 'var(--md-sys-color-primary)' }}>
+                    <CountUp to={metrics.vectorsTotal} />
+                  </div>
+                </div>
+                <div>
+                  <div className="font-mono text-[10px] uppercase opacity-65">Route Hits</div>
+                  <div className="font-mono text-xl font-black tabular-nums">
+                    <CountUp to={metrics.routerRequestsTotal} />
+                  </div>
+                </div>
+                <div>
+                  <div className="font-mono text-[10px] uppercase opacity-65">Cache Recall</div>
+                  <div className="font-mono text-xl font-black tabular-nums" style={{ color: 'var(--md-ext-success)' }}>
+                    <CountUp to={metrics.cacheHitRatio * 100} decimals={1} suffix="%" />
+                  </div>
+                </div>
+                <div>
+                  <div className="font-mono text-[10px] uppercase opacity-65">VRAM Slots</div>
+                  <div className="font-mono text-xl font-black tabular-nums">
+                    <CountUp to={loadedModels.length} />/{modelsOnDisk.length}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 pr-6">
+                <Button
+                  variant="primary"
+                  className="w-full"
+                  disabled={runningPipeline || !online}
+                  onClick={runFullPipeline}
+                >
+                  {runningPipeline ? <M3CircularProgress /> : <PlayIcon className="h-4 w-4" />}
+                  <span>
+                    {runningPipeline ? 'Verifying Pipeline...' : 'Run 4-Step Verification'}
+                  </span>
+                </Button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
-      {/* Expandable 4-Step Verification Strip when triggered */}
-      {activeStepBarVisible && (
-        <Card
-          variant="outlined"
-          className="er-dash-stagger rounded-2xl p-4"
-        >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold">
-              <VerifyIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
-              <span>End-to-End GPU Parity &amp; Routing Verification</span>
-              <Badge tone={completedSteps === 4 ? 'ok' : 'info'}>{completedSteps}/4</Badge>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowPipeline(false)}
-              className="cursor-pointer text-xs opacity-70 hover:opacity-100"
-            >
-              Collapse
-            </button>
-          </div>
-          <M3LinearProgress
-            value={runningPipeline ? undefined : completedSteps / 4}
-            indeterminate={runningPipeline}
-            className="mb-3"
-          />
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            {steps.map((s) => (
-              <div
-                key={s.id}
-                style={{
-                  backgroundColor: 'var(--md-sys-color-surface-container-low)',
-                  borderColor:
-                    s.status === 'done'
-                      ? 'var(--md-ext-success)'
-                      : s.status === 'error'
-                        ? 'var(--md-sys-color-error)'
-                        : 'var(--md-sys-color-outline-variant)',
-                }}
-                className="rounded-xl border px-3 py-2.5"
-              >
-                <div className="flex items-center justify-between font-mono text-[10px] opacity-75">
-                  <span>STEP {s.id}</span>
-                  <span>{s.metric}</span>
-                </div>
-                <div className="mt-1 flex items-center gap-1.5 text-xs font-semibold">
-                  {s.status === 'running' && <M3CircularProgress />}
-                  {s.status === 'done' && (
-                    <CheckCircleIcon className="h-3.5 w-3.5" style={{ color: 'var(--md-ext-success)' }} />
-                  )}
-                  {s.status === 'error' && (
-                    <CancelCircleIcon className="h-3.5 w-3.5" style={{ color: 'var(--md-sys-color-error)' }} />
-                  )}
-                  <span>{s.label}</span>
-                </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] opacity-75">{s.detail}</div>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
-
-      {/* Lando Kinetic Velocity Telemetry Ribbon */}
-      <div className="er-dash-stagger">
+      {/* SECTION 2: KINETIC VELOCITY RIBBON */}
+      <div className="er-lando-reveal">
         <KineticMarquee />
       </div>
 
-      {/* Row 1: 4 MagicBento KPI Cards with CountUp & Chamfered Icon Badges */}
-      <section aria-label="Engine metrics" className="er-dash-stagger grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {[
-          {
-            title: 'Vectors Computed',
-            numValue: metrics.vectorsTotal,
-            decimals: 0,
-            suffix: '',
-            secondarySuffix: null as string | null,
-            sub: `${metrics.batchesTotal} GPU micro-batches`,
-            delta: 'WGSL',
-            deltaTone: '#3B82F6',
-            iconBg: 'rgba(59, 130, 246, 0.16)',
-            iconColor: '#60A5FA',
-            Icon: BoltIcon,
-            to: '/playground',
-            aria: 'Open Inference Playground',
-          },
-          {
-            title: 'Route Dispatches',
-            numValue: metrics.routerRequestsTotal,
-            decimals: 0,
-            suffix: '',
-            secondarySuffix: null as string | null,
-            sub: `${routeCount} semantic policies`,
-            delta: 'HNSW',
-            deltaTone: '#A78BFA',
-            iconBg: 'rgba(139, 92, 246, 0.16)',
-            iconColor: '#A78BFA',
-            Icon: RouterIcon,
-            to: '/router',
-            aria: 'Open Semantic Router',
-          },
-          {
-            title: 'Cache Hit Ratio',
-            numValue: metrics.cacheHitRatio * 100,
-            decimals: 1,
-            suffix: '%',
-            secondarySuffix: null as string | null,
-            sub: 'Semantic LRU · 256',
-            delta: metrics.cacheHitRatio > 0 ? 'Sub-ms' : 'Standby',
-            deltaTone: '#34D399',
-            iconBg: 'rgba(16, 185, 129, 0.16)',
-            iconColor: '#34D399',
-            Icon: VerifyIcon,
-            to: '/activity',
-            aria: 'Open Telemetry & API',
-          },
-          {
-            title: 'VRAM Models',
-            numValue: loadedModels.length,
-            decimals: 0,
-            suffix: '',
-            secondarySuffix: ` / ${modelsOnDisk.length}`,
-            sub: `${health?.precision ?? quant} · ${activeDim}d`,
-            delta: health?.backend.toUpperCase() ?? 'WGPU',
-            deltaTone: '#FBBF24',
-            iconBg: 'rgba(245, 158, 11, 0.16)',
-            iconColor: '#FBBF24',
-            Icon: ModelsIcon,
-            to: '/models',
-            aria: 'Open Models & Quantization',
-          },
-        ].map(({ title, numValue, decimals, suffix, secondarySuffix, sub, delta, deltaTone, iconBg, iconColor, Icon, to, aria }) => (
-          <MagicBentoCard key={title} className="p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <span
-                  style={{ backgroundColor: iconBg, color: iconColor }}
-                  className="chamfer-corner-sm grid h-8 w-8 shrink-0 place-items-center rounded-lg"
+      {/* SECTION 3: STAGGERED 4-COL CHAMFERED PARITY TRACK (LANDO HALL PATTERN) */}
+      <section className="er-lando-reveal space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <div
+              className="font-mono text-[11px] font-bold tracking-widest uppercase"
+              style={{ color: 'var(--md-sys-color-primary)' }}
+            >
+              ON SILICON // VERIFICATION TRACK
+            </div>
+            <h2 className="mt-1 text-2xl font-black tracking-tight uppercase sm:text-3xl">
+              4-STAGE PARITY{' '}
+              <span
+                className="font-editorial-serif font-normal italic lowercase"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+              >
+                pipeline.
+              </span>
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <Badge tone={completedSteps === 4 ? 'ok' : 'info'} className="chamfer-corner-sm">
+              {completedSteps} / 4 VERIFIED
+            </Badge>
+            <Button
+              size="sm"
+              variant="outlined"
+              disabled={runningPipeline || !online}
+              onClick={runFullPipeline}
+            >
+              <VerifyIcon className="h-3.5 w-3.5" />
+              <span>Verify All</span>
+            </Button>
+          </div>
+        </div>
+
+        <M3LinearProgress
+          value={runningPipeline ? undefined : completedSteps / 4}
+          indeterminate={runningPipeline}
+        />
+
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {steps.map((s, idx) => {
+            const isDone = s.status === 'done';
+            const isErr = s.status === 'error';
+            const isRun = s.status === 'running';
+            return (
+              <div
+                key={s.id}
+                className={idx % 2 === 1 ? 'lg:mt-7' : ''}
+              >
+                <MagicBentoCard
+                  className={`chamfer-tile flex h-56 flex-col justify-between p-5 ${
+                    isRun ? 'ring-1 ring-[var(--md-sys-color-primary)]' : ''
+                  }`}
                 >
-                  <Icon className="h-[18px] w-[18px]" />
-                </span>
-                <span
-                  className="font-mono text-[11px] font-semibold tracking-wide uppercase"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {title}
-                </span>
+                  <div className="flex items-center justify-between font-mono text-[10px]">
+                    <span style={{ color: 'var(--md-sys-color-primary)' }} className="font-bold">
+                      {s.tag}
+                    </span>
+                    <span className="flex items-center gap-1 font-bold uppercase tabular-nums">
+                      {isRun && <M3CircularProgress />}
+                      {isDone && (
+                        <CheckCircleIcon
+                          className="h-3.5 w-3.5"
+                          style={{ color: 'var(--md-ext-success)' }}
+                        />
+                      )}
+                      {isErr && (
+                        <CancelCircleIcon
+                          className="h-3.5 w-3.5"
+                          style={{ color: 'var(--md-sys-color-error)' }}
+                        />
+                      )}
+                      <span>{s.metric}</span>
+                    </span>
+                  </div>
+
+                  <div className="grid place-items-center">
+                    <ModelGeometryGlyph index={idx} active={isDone || isRun} sizeClass="h-16 w-16" />
+                  </div>
+
+                  <div className="pr-7">
+                    <div className="text-sm font-black tracking-tight uppercase">{s.label}</div>
+                    <div
+                      className="mt-0.5 truncate font-mono text-[11px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      {s.detail}
+                    </div>
+                  </div>
+                </MagicBentoCard>
               </div>
-              <Link
-                to={to}
-                aria-label={aria}
-                className="grid h-7 w-7 place-items-center rounded-lg opacity-65 transition-opacity hover:opacity-100"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                <MoreVertIcon className="h-4 w-4" />
-              </Link>
-            </div>
-
-            <div className="mt-3 font-mono text-[28px] font-black tracking-tight tabular-nums">
-              <CountUp to={numValue} decimals={decimals} suffix={suffix} />
-              {secondarySuffix && (
-                <span className="text-lg font-semibold opacity-55">{secondarySuffix}</span>
-              )}
-            </div>
-
-            <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
-              <span
-                className="truncate"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                {sub}
-              </span>
-              <span
-                style={{ color: deltaTone }}
-                className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold"
-              >
-                <span>{delta}</span>
-                <TrendingUpIcon className="h-3.5 w-3.5" />
-              </span>
-            </div>
-          </MagicBentoCard>
-        ))}
+            );
+          })}
+        </div>
       </section>
 
-      {/* Row 2: 8-Col Smooth Area Spline Chart + 4-Col Stacked Sparklines */}
-      <section className="er-dash-stagger grid gap-4 lg:grid-cols-12">
-        <MagicBentoCard className="p-5 lg:col-span-8">
-          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+      {/* SECTION 4: MIRRORED SPLIT — LIVE SPLINE TELEMETRY & RESIDENT CHECKPOINTS HALL */}
+      <section className="er-lando-reveal grid gap-6 lg:grid-cols-12">
+        <MagicBentoCard className="p-5 lg:col-span-6">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold tracking-tight">
-                {activeChartMode === 'live'
-                  ? 'Live GPU Inference Latency Trace'
-                  : 'Quantization & VRAM Scaling Profile'}
-              </h2>
               <div
-                className="mt-1.5 flex flex-wrap items-center gap-4 text-xs"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                className="font-mono text-[10px] font-bold tracking-widest uppercase"
+                style={{ color: 'var(--md-sys-color-primary)' }}
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
-                  />
-                  <span>{activeChartMode === 'live' ? 'Request Latency' : 'VRAM Footprint %'}</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-amber-400" />
-                  <span>{activeChartMode === 'live' ? 'Rolling Mean' : 'Compression Factor'}</span>
-                </span>
+                LIVE SIGNAL // GPU SCALING
               </div>
+              <h2 className="mt-0.5 text-lg font-black tracking-tight uppercase">
+                {activeChartMode === 'live' ? 'Request Latency' : 'VRAM Quantization'}{' '}
+                <span
+                  className="font-editorial-serif font-normal italic lowercase"
+                  style={{ color: 'var(--md-sys-color-primary)' }}
+                >
+                  curve.
+                </span>
+              </h2>
             </div>
 
             <div
@@ -706,18 +832,13 @@ export function OverviewPage() {
                       }
                     : { color: 'var(--md-sys-color-on-surface-variant)' }
                 }
-                className="cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors"
+                className="cursor-pointer rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold"
               >
-                VRAM Scaling
+                Scaling
               </button>
               <button
                 type="button"
                 disabled={!liveSplineConfig}
-                title={
-                  liveSplineConfig
-                    ? 'View live measured request latencies'
-                    : 'Run at least 2 probes or workflow requests first'
-                }
                 onClick={() => setChartMode('live')}
                 style={
                   activeChartMode === 'live'
@@ -727,9 +848,9 @@ export function OverviewPage() {
                       }
                     : { color: 'var(--md-sys-color-on-surface-variant)' }
                 }
-                className="cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                className="cursor-pointer rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Live Ops ({recentTasks.length})
+                Live ({recentTasks.length})
               </button>
             </div>
           </div>
@@ -737,12 +858,12 @@ export function OverviewPage() {
           {activeChartMode === 'live' && liveSplineConfig ? (
             <DualSplineAreaChart
               data={liveSplineConfig.points}
-              primaryLabel="Request"
+              primaryLabel="Latency"
               secondaryLabel="Mean"
               yTicks={liveSplineConfig.yTicks}
               maxValue={liveSplineConfig.maxValue}
               defaultFocusIndex={liveSplineConfig.points.length - 1}
-              ariaLabel="Live GPU request latency trace"
+              ariaLabel="Live GPU inference request latency trace"
             />
           ) : (
             <DualSplineAreaChart
@@ -752,444 +873,180 @@ export function OverviewPage() {
               yTicks={['100%', '75%', '50%', '25%', '0%']}
               maxValue={100}
               defaultFocusIndex={1}
-              ariaLabel="Quantization VRAM footprint and packing efficiency curve"
+              ariaLabel="Precision scaling curve across f32, f16, f16_hw, i8, and i4"
             />
           )}
         </MagicBentoCard>
 
-        <div className="flex flex-col gap-4 lg:col-span-4">
-          {/* Top-Right Sparkline Card: Live Route Latency & Interactive Quick Probe */}
-          <MagicBentoCard className="flex flex-1 flex-col justify-between p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className="font-mono text-[11px] font-semibold uppercase"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                Live Route Dispatch
-              </span>
-              <span
-                className="chamfer-corner-sm inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-mono text-[10px] font-semibold"
-                style={{
-                  backgroundColor: 'rgba(59, 130, 246, 0.16)',
-                  color: '#60A5FA',
-                }}
-              >
-                {lastProbe
-                  ? lastProbe.cache_hit
-                    ? 'CACHE HIT'
-                    : 'GPU PASS'
-                  : latestTask
-                    ? latestTask.kind.toUpperCase()
-                    : 'READY'}
-              </span>
-            </div>
-
-            <div className="mt-2 grid grid-cols-12 items-end gap-2">
-              <div className="col-span-6 min-w-0">
-                <div className="font-mono text-2xl font-bold tracking-tight tabular-nums">
-                  {lastProbe
-                    ? formatMs(lastProbe.latency_ms)
-                    : latestTask
-                      ? formatMs(latestTask.latency_ms)
-                      : `${activeDim}d`}
-                </div>
-                <div
-                  className="mt-1 truncate text-[11px]"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {lastProbe
-                    ? `Route: ${lastProbe.route}`
-                    : activeLoadedModel?.id ?? 'Tap a prompt below'}
-                </div>
-              </div>
-              <div className="col-span-6">
-                <CompactSparklineChart
-                  values={latencySparkValues}
-                  badgeText={
-                    lastProbe
-                      ? `${lastProbe.latency_ms.toFixed(2)} ms`
-                      : health?.precision ?? quant
-                  }
-                  accentHex="#3B82F6"
-                  ariaLabel="Route latency sparkline"
-                  className="h-[60px]"
-                />
-              </div>
-            </div>
-
-            <div
-              className="mt-3 flex flex-wrap items-center gap-1.5 border-t pt-2.5"
-              style={{
-                borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
-              }}
-            >
-              <span
-                className="font-mono text-[10px] uppercase"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                Probe:
-              </span>
-              {QUICK_PROBES.map((item) => (
-                <button
-                  key={item.tag}
-                  type="button"
-                  disabled={!online || probeBusy}
-                  onClick={() => runLiveProbe(item.prompt)}
-                  style={{
-                    backgroundColor: 'var(--md-sys-color-surface-container-high)',
-                    color: 'var(--md-sys-color-on-surface)',
-                  }}
-                  className="cursor-pointer rounded-md px-2 py-0.5 font-mono text-[10px] transition-opacity hover:opacity-85 disabled:opacity-40"
-                >
-                  {item.tag}
-                </button>
-              ))}
-            </div>
-          </MagicBentoCard>
-
-          {/* Bottom-Right Sparkline Card: Semantic Match Score & Checkpoint Status */}
-          <MagicBentoCard className="flex flex-1 flex-col justify-between p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className="font-mono text-[11px] font-semibold uppercase"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                {lastProbe ? 'Semantic Cosine Score' : 'Checkpoints Ready'}
-              </span>
-              <span
-                className="chamfer-corner-sm inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-mono text-[10px] font-semibold"
-                style={{
-                  backgroundColor: 'rgba(139, 92, 246, 0.16)',
-                  color: '#A78BFA',
-                }}
-              >
-                {lastProbe ? (lastProbe.matched ? 'MATCHED' : 'NO MATCH') : `${quant.toUpperCase()} · ${activeDim}d`}
-              </span>
-            </div>
-
-            <div className="mt-2 grid grid-cols-12 items-end gap-2">
-              <div className="col-span-6 min-w-0">
-                <div className="font-mono text-2xl font-bold tracking-tight tabular-nums">
-                  {lastProbe
-                    ? `${(lastProbe.score * 100).toFixed(1)}%`
-                    : `${downloadedPresets}/${presets.length}`}
-                </div>
-                <div
-                  className="mt-1 truncate text-[11px]"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {lastProbe ? lastProbe.route : 'Hub presets on disk'}
-                </div>
-              </div>
-              <div className="col-span-6">
-                <CompactSparklineChart
-                  values={scoreSparkValues}
-                  badgeText={
-                    lastProbe ? `${lastProbe.score.toFixed(3)} cos` : `${modelsOnDisk.length} local`
-                  }
-                  accentHex="#8B5CF6"
-                  ariaLabel="Semantic similarity sparkline"
-                />
-              </div>
-            </div>
-          </MagicBentoCard>
-        </div>
-      </section>
-
-      {/* Row 3: Full-Width Performance & Model Matrix Table (Reference Bottom Card) */}
-      <section className="er-dash-stagger">
-        <MagicBentoCard className="p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold tracking-tight">
-                All Model &amp; Engine Performance
-              </h2>
-              <p
-                className="text-xs"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                Live VRAM weights, downloaded SafeTensors/GGUF checkpoints, and recent GPU operations.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                className="inline-flex items-center gap-1 rounded-xl border p-1 text-xs"
-                style={{
-                  backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
-                  borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setTableMode('models')}
-                  style={
-                    tableMode === 'models'
-                      ? {
-                          backgroundColor: 'var(--md-sys-color-secondary-container)',
-                          color: 'var(--md-sys-color-on-secondary-container)',
-                        }
-                      : { color: 'var(--md-sys-color-on-surface-variant)' }
-                  }
-                  className="cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors"
-                >
-                  Checkpoints ({unifiedCatalogRows.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTableMode('ops')}
-                  style={
-                    tableMode === 'ops'
-                      ? {
-                          backgroundColor: 'var(--md-sys-color-secondary-container)',
-                          color: 'var(--md-sys-color-on-secondary-container)',
-                        }
-                      : { color: 'var(--md-sys-color-on-surface-variant)' }
-                  }
-                  className="cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors"
-                >
-                  Recent Ops ({tasks.length})
-                </button>
-              </div>
-
-              <Link
-                to="/benchmarks"
-                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium hover:underline"
-                style={{ color: 'var(--md-sys-color-primary)' }}
-              >
-                <span>Benchmarks</span>
-                <ArrowOutwardIcon className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          </div>
-
-          {tableMode === 'models' ? (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] text-left text-xs">
-                <thead>
-                  <tr
-                    className="border-b font-mono text-[11px] uppercase"
-                    style={{
-                      borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
-                      color: 'var(--md-sys-color-on-surface-variant)',
-                    }}
-                  >
-                    <th scope="col" className="py-2.5 pr-4 font-medium">
-                      Model / Checkpoint
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      State
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      Precision / Type
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      Adapter / Source
-                    </th>
-                    <th scope="col" className="py-2.5 pl-4 text-right font-medium">
-                      Capacity / Action
-                    </th>
-                  </tr>
-                </thead>
-                <tbody
-                  className="divide-y"
-                  style={{
-                    borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)',
-                  }}
-                >
-                  {unifiedCatalogRows.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="transition-colors hover:bg-white/[0.02]"
-                    >
-                      <td className="py-3 pr-4">
-                        <div className="font-mono font-semibold">{row.id}</div>
-                        <div
-                          className="text-[11px]"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
-                          {row.subtitle}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <Badge tone={row.stateTone}>{row.stateLabel}</Badge>
-                      </td>
-                      <td className="px-4 py-3 font-mono">{row.precisionFormat}</td>
-                      <td
-                        className="px-4 py-3 font-mono"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {row.dimAdapter}
-                      </td>
-                      <td className="py-3 pl-4 text-right">
-                        <Link
-                          to={row.to}
-                          className="inline-flex items-center gap-1.5 font-mono text-xs font-medium hover:underline"
-                          style={{ color: 'var(--md-sys-color-primary)' }}
-                        >
-                          <span>{row.sizeLabel}</span>
-                          <ArrowForwardIcon className="h-3.5 w-3.5" />
-                        </Link>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : tasks.length === 0 ? (
-            <div
-              className="flex flex-col items-center justify-center rounded-xl border border-dashed py-8 text-center text-xs"
-              style={{
-                borderColor: 'var(--md-sys-color-outline-variant)',
-                color: 'var(--md-sys-color-on-surface-variant)',
-              }}
-            >
-              <p>No live GPU requests captured in this session yet.</p>
-              <Button
-                variant="tonal"
-                size="sm"
-                className="mt-3"
-                disabled={!online || probeBusy}
-                onClick={() => runLiveProbe(QUICK_PROBES[0]!.prompt)}
-              >
-                Dispatch Sample Route
-              </Button>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] text-left text-xs">
-                <thead>
-                  <tr
-                    className="border-b font-mono text-[11px] uppercase"
-                    style={{
-                      borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
-                      color: 'var(--md-sys-color-on-surface-variant)',
-                    }}
-                  >
-                    <th scope="col" className="py-2.5 pr-4 font-medium">
-                      Seq / Status
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      Endpoint
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      Model &amp; Precision
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 font-medium">
-                      Summary
-                    </th>
-                    <th scope="col" className="py-2.5 pl-4 text-right font-medium">
-                      Latency
-                    </th>
-                  </tr>
-                </thead>
-                <tbody
-                  className="divide-y"
-                  style={{
-                    borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)',
-                  }}
-                >
-                  {tasks.slice(0, 6).map((t) => (
-                    <tr key={t.seq} className="transition-colors hover:bg-white/[0.02]">
-                      <td className="py-3 pr-4">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono opacity-65">#{t.seq}</span>
-                          <Badge tone={t.status >= 200 && t.status < 300 ? 'ok' : 'err'}>
-                            {t.status}
-                          </Badge>
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 font-mono font-semibold">{t.kind}</td>
-                      <td className="px-4 py-3 font-mono">
-                        {t.model} ({t.precision})
-                      </td>
-                      <td
-                        className="max-w-xs truncate px-4 py-3"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {t.summary}
-                      </td>
-                      <td className="py-3 pl-4 text-right font-mono font-semibold tabular-nums">
-                        {formatMs(t.latency_ms)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </MagicBentoCard>
-      </section>
-
-      {/* 3D Tilted Portal Cards (Lando Split Track Grammar) */}
-      <section className="er-dash-stagger grid gap-4 sm:grid-cols-3">
-        {[
-          {
-            code: '01 // LAB',
-            to: '/playground',
-            lead: 'INFERENCE',
-            tail: 'playground.',
-            desc: 'Batch embeddings, ColBERT MaxSim rerank & streaming SSE chat.',
-            Icon: PlaygroundIcon,
-          },
-          {
-            code: '02 // ROUTING',
-            to: '/router',
-            lead: 'SEMANTIC',
-            tail: 'router.',
-            desc: 'Hot-reload intent policies and inspect HNSW top-k scores.',
-            Icon: RouterIcon,
-          },
-          {
-            code: '03 // TELEMETRY',
-            to: '/benchmarks',
-            lead: 'HARDWARE',
-            tail: 'benchmarks.',
-            desc: 'Measure GPU vs CPU vec/s and cosine parity across batch sizes.',
-            Icon: BenchmarksIcon,
-          },
-        ].map(({ code, to, lead, tail, desc, Icon }) => (
-          <Link key={to} to={to} className="group block">
-            <TiltedCard className="flex h-full flex-col justify-between p-5" maxTilt={6}>
+        <MagicBentoCard className="flex flex-col justify-between p-5 lg:col-span-6">
+          <div>
+            <div className="mb-4 flex items-center justify-between gap-2">
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="chamfer-corner-sm rounded-md px-2 py-0.5 font-mono text-[10px] font-bold"
-                    style={{
-                      backgroundColor: 'var(--md-sys-color-primary-container)',
-                      color: 'var(--md-sys-color-on-primary-container)',
-                    }}
-                  >
-                    {code}
-                  </span>
-                  <Icon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+                <div
+                  className="font-mono text-[10px] font-bold tracking-widest uppercase"
+                  style={{ color: 'var(--md-sys-color-primary)' }}
+                >
+                  CHECKPOINT ROSTER
                 </div>
-                <div className="mt-3 text-lg font-black tracking-tight uppercase">
-                  {lead}{' '}
+                <h2 className="mt-0.5 text-lg font-black tracking-tight uppercase">
+                  RESIDENT{' '}
                   <span
                     className="font-editorial-serif font-normal italic lowercase"
                     style={{ color: 'var(--md-sys-color-primary)' }}
                   >
-                    {tail}
+                    weights.
                   </span>
-                </div>
-                <p
-                  className="mt-1.5 text-xs leading-relaxed"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {desc}
-                </p>
+                </h2>
               </div>
-              <div
-                className="mt-4 inline-flex items-center gap-1 font-mono text-[11px] font-semibold"
+              <Link
+                to="/models"
+                className="font-mono text-xs font-semibold hover:underline"
                 style={{ color: 'var(--md-sys-color-primary)' }}
               >
-                <span>Open Module</span>
-                <ArrowForwardIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-1" />
-              </div>
-            </TiltedCard>
-          </Link>
-        ))}
+                Registry →
+              </Link>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {checkpointBlades.map((blade, idx) => (
+                <Link key={blade.id} to={blade.to} className="group block">
+                  <div
+                    style={{
+                      backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                      borderColor: blade.active
+                        ? 'color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent)'
+                        : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
+                    }}
+                    className="chamfer-tile flex h-32 flex-col justify-between rounded-2xl border p-3.5 transition-transform duration-200 group-hover:-translate-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="font-mono text-[10px] font-bold"
+                        style={{
+                          color: blade.active
+                            ? 'var(--md-sys-color-primary)'
+                            : 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {blade.status}
+                      </span>
+                      <ModelGeometryGlyph index={idx} active={blade.active} sizeClass="h-8 w-8" />
+                    </div>
+                    <div className="pr-5">
+                      <div className="truncate font-mono text-xs font-bold">{blade.id}</div>
+                      <div
+                        className="font-mono text-[10px]"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      >
+                        {blade.meta}
+                      </div>
+                    </div>
+                  </div>
+                </Link>
+              ))}
+            </div>
+          </div>
+
+          <div
+            className="mt-4 flex items-center justify-between border-t pt-3 font-mono text-[11px]"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
+              color: 'var(--md-sys-color-on-surface-variant)',
+            }}
+          >
+            <span>{tasks.length} session operations logged</span>
+            <Link to="/activity" className="font-semibold hover:underline" style={{ color: 'var(--md-sys-color-primary)' }}>
+              Full Audit Stream →
+            </Link>
+          </div>
+        </MagicBentoCard>
+      </section>
+
+      {/* SECTION 5: MANIFESTO REVEAL + 3D TILTED WORKSPACE PORTALS */}
+      <section className="er-lando-reveal space-y-6">
+        <div
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 70%, transparent)',
+            borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
+          }}
+          className="rounded-3xl border px-6 py-7 text-center"
+        >
+          <ScrollRevealWords
+            text="Transparent WGSL compute kernels delivering deterministic embeddings and zero-lock-in routing."
+            accentWords={['deterministic', 'zero-lock-in']}
+            className="mx-auto max-w-3xl text-lg font-bold tracking-tight sm:text-2xl"
+          />
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-3">
+          {[
+            {
+              code: '01 // LAB',
+              to: '/playground',
+              lead: 'INFERENCE',
+              tail: 'playground.',
+              desc: 'Batch embeddings, ColBERT MaxSim rerank & streaming SSE chat.',
+              Icon: PlaygroundIcon,
+            },
+            {
+              code: '02 // ROUTING',
+              to: '/router',
+              lead: 'SEMANTIC',
+              tail: 'router.',
+              desc: 'Hot-reload intent policies and inspect HNSW top-k scores.',
+              Icon: RouterIcon,
+            },
+            {
+              code: '03 // TELEMETRY',
+              to: '/benchmarks',
+              lead: 'HARDWARE',
+              tail: 'benchmarks.',
+              desc: 'Measure GPU vs CPU vec/s and cosine parity across batch sizes.',
+              Icon: BenchmarksIcon,
+            },
+          ].map(({ code, to, lead, tail, desc, Icon }) => (
+            <Link key={to} to={to} className="group block">
+              <TiltedCard className="flex h-full flex-col justify-between p-5" maxTilt={6}>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="chamfer-corner-sm rounded-md px-2 py-0.5 font-mono text-[10px] font-bold"
+                      style={{
+                        backgroundColor: 'var(--md-sys-color-primary-container)',
+                        color: 'var(--md-sys-color-on-primary-container)',
+                      }}
+                    >
+                      {code}
+                    </span>
+                    <Icon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+                  </div>
+                  <div className="mt-3 text-lg font-black tracking-tight uppercase">
+                    {lead}{' '}
+                    <span
+                      className="font-editorial-serif font-normal italic lowercase"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    >
+                      {tail}
+                    </span>
+                  </div>
+                  <p
+                    className="mt-1.5 text-xs leading-relaxed"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {desc}
+                  </p>
+                </div>
+                <div
+                  className="mt-4 inline-flex items-center gap-1 font-mono text-[11px] font-semibold"
+                  style={{ color: 'var(--md-sys-color-primary)' }}
+                >
+                  <span>Open Module</span>
+                  <ArrowForwardIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-1" />
+                </div>
+              </TiltedCard>
+            </Link>
+          ))}
+        </div>
       </section>
     </div>
   );

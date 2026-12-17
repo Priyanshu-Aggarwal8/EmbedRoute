@@ -489,8 +489,38 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-7xl min-w-0 flex-1 p-4 sm:p-6">
-          {children}
+        <main id="main-content" tabIndex={-1} className="mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col p-4 sm:p-6">
+          <div className="flex-1">{children}</div>
+
+          {/* Signature Lando Miniature Notched Console Footer */}
+          <footer
+            className="mt-10 rounded-2xl p-[1px]"
+            style={{ backgroundColor: 'color-mix(in srgb, var(--md-sys-color-primary) 42%, var(--md-sys-color-outline-variant))' }}
+          >
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[15px] px-4 py-2.5 font-mono text-[11px]"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                color: 'var(--md-sys-color-on-surface-variant)',
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <span className="font-bold" style={{ color: 'var(--md-sys-color-primary)' }}>
+                  EMBEDROUTE v5.0
+                </span>
+                <span className="opacity-50">//</span>
+                <span>SPIR-V · METAL · DX12 · ZERO CUDA</span>
+              </span>
+              <span className="flex items-center gap-4">
+                <Link to="/" className="hover:underline" style={{ color: 'var(--md-sys-color-primary)' }}>
+                  Showcase ↗
+                </Link>
+                <Link to="/activity" className="hover:underline">
+                  API &amp; Metrics
+                </Link>
+              </span>
+            </div>
+          </footer>
         </main>
       </div>
 

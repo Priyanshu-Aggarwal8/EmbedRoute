@@ -324,12 +324,11 @@ export function PrecisionPicker({
 }) {
   return (
     <div
-      className="grid grid-cols-5 overflow-hidden rounded-full border"
-      style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+      className="grid grid-cols-5 gap-1.5"
       role="radiogroup"
       aria-label="Target weight precision"
     >
-      {PRECISIONS.map((item, idx) => {
+      {PRECISIONS.map((item) => {
         const active = value === item.id;
         return (
           <button
@@ -340,21 +339,20 @@ export function PrecisionPicker({
             onClick={() => onChange(item.id)}
             style={{
               backgroundColor: active
-                ? 'var(--md-sys-color-secondary-container)'
-                : 'var(--md-sys-color-surface-container-lowest)',
+                ? 'var(--md-sys-color-primary-container)'
+                : 'color-mix(in srgb, var(--md-sys-color-surface-container-lowest) 85%, transparent)',
               color: active
-                ? 'var(--md-sys-color-on-secondary-container)'
+                ? 'var(--md-sys-color-on-primary-container)'
                 : 'var(--md-sys-color-on-surface-variant)',
-              borderColor: 'var(--md-sys-color-outline-variant)',
+              borderColor: active
+                ? 'var(--md-sys-color-primary)'
+                : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
             }}
-            className={cn(
-              'm3-interactive min-h-12 cursor-pointer px-1.5 py-1.5 text-center transition-colors',
-              idx > 0 && 'border-l',
-            )}
+            className="m3-interactive chamfer-corner-sm min-h-12 cursor-pointer rounded-xl border px-1.5 py-1.5 text-center transition-colors"
           >
             <md-ripple />
-            <span className="block font-mono text-xs font-semibold">{item.id}</span>
-            <span className="block text-[10px] opacity-80">{item.sub}</span>
+            <span className="block font-mono text-xs font-bold">{item.id}</span>
+            <span className="block font-mono text-[9.5px] opacity-80">{item.sub}</span>
           </button>
         );
       })}

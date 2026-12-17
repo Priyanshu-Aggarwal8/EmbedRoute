@@ -268,7 +268,7 @@ export function HubPage() {
                         onClick={() => void triggerDownload(preset.id)}
                       >
                         <DownloadIcon className="h-3.5 w-3.5" />
-                        <span>Fetch Checkpoint (~{preset.approx_mb} MB)</span>
+                        <span>Fetch (~{preset.approx_mb} MB)</span>
                       </Button>
                       {job && job.status === 'failed' && job.error && (
                         <p className="mt-2 font-mono text-[11px]" style={{ color: 'var(--md-sys-color-error)' }}>

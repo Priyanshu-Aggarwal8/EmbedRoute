@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from 'react';
 import { Link, NavLink, Navigate, Route, Routes } from 'react-router';
 import { createEmbeddings, rerankDocuments, streamChatCompletion } from '@/api/client';
+import { MagicBentoCard, Magnet } from '@/components/motion/ReactBits';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ChatIcon, CopyIcon, PlaygroundIcon, SendIcon, TrophyIcon } from '@/components/ui/Icons';
 import {
   Badge,
   Button,
-  Card,
   M3CircularProgress,
   M3LinearProgress,
   M3Switch,
@@ -74,7 +74,7 @@ function EmbeddingsWorkspace() {
 
   return (
     <div className="space-y-6">
-      <Card variant="elevated">
+      <MagicBentoCard className="p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <label
             htmlFor="embed-batch-input"
@@ -160,17 +160,19 @@ function EmbeddingsWorkspace() {
             </select>
           </div>
           <div className="flex items-end">
-            <Button variant="primary" className="w-full" onClick={handleRun} disabled={loading}>
-              {loading ? <M3CircularProgress /> : <PlaygroundIcon className="h-4 w-4" />}
-              <span>Run /v1/embeddings</span>
-            </Button>
+            <Magnet strength={0.14} className="w-full">
+              <Button variant="primary" className="w-full" onClick={handleRun} disabled={loading}>
+                {loading ? <M3CircularProgress /> : <PlaygroundIcon className="h-4 w-4" />}
+                <span>Run /v1/embeddings</span>
+              </Button>
+            </Magnet>
           </div>
         </div>
 
         {resultSummary && (
           <div className="mt-4 space-y-2">
             <div className="flex items-center justify-between">
-              <Badge tone="ok">200 OK</Badge>
+              <Badge tone="ok" className="chamfer-corner-sm">200 OK</Badge>
               {vectors.length > 0 && (
                 <Button
                   size="sm"
@@ -193,10 +195,10 @@ function EmbeddingsWorkspace() {
             </pre>
           </div>
         )}
-      </Card>
+      </MagicBentoCard>
 
       {vectors.length > 1 && (
-        <Card>
+        <MagicBentoCard className="p-5">
           <h2 className="mb-3 text-sm font-semibold">Pairwise Cosine Similarity Matrix</h2>
           <div
             className="overflow-x-auto rounded-xl border"
@@ -243,7 +245,7 @@ function EmbeddingsWorkspace() {
               </tbody>
             </table>
           </div>
-        </Card>
+        </MagicBentoCard>
       )}
     </div>
   );
@@ -300,7 +302,7 @@ function RerankWorkspace() {
   };
 
   return (
-    <Card variant="elevated" className="space-y-4">
+    <MagicBentoCard className="space-y-4 p-5">
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem_auto]">
         <div>
           <label
@@ -341,10 +343,12 @@ function RerankWorkspace() {
           </select>
         </div>
         <div className="flex items-end">
-          <Button variant="primary" onClick={handleRerank} disabled={loading}>
-            {loading ? <M3CircularProgress /> : <TrophyIcon className="h-4 w-4" />}
-            <span>{loading ? 'Scoring...' : 'Run /v1/rerank'}</span>
-          </Button>
+          <Magnet strength={0.14}>
+            <Button variant="primary" onClick={handleRerank} disabled={loading}>
+              {loading ? <M3CircularProgress /> : <TrophyIcon className="h-4 w-4" />}
+              <span>{loading ? 'Scoring...' : 'Run /v1/rerank'}</span>
+            </Button>
+          </Magnet>
         </div>
       </div>
 
@@ -377,7 +381,7 @@ function RerankWorkspace() {
             >
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="flex items-center gap-2 font-semibold">
-                  <Badge tone={rank === 0 ? 'ok' : 'neutral'}>Rank #{rank + 1}</Badge>
+                  <Badge tone={rank === 0 ? 'ok' : 'neutral'} className="chamfer-corner-sm">Rank #{rank + 1}</Badge>
                   <span className="font-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     (doc[{r.index}])
                   </span>
@@ -403,7 +407,7 @@ function RerankWorkspace() {
           description="Enter a search query and candidate lines above, then run Cross-Encoder or ColBERT MaxSim reranking."
         />
       )}
-    </Card>
+    </MagicBentoCard>
   );
 }
 
@@ -497,7 +501,7 @@ function ChatWorkspace() {
         </div>
       )}
 
-      <Card variant="elevated" className="space-y-4">
+      <MagicBentoCard className="space-y-4 p-5">
         <div className="grid gap-3 sm:grid-cols-4">
           <div className="sm:col-span-2">
             <label
@@ -609,12 +613,14 @@ function ChatWorkspace() {
             placeholder="Ask anything..."
             className="m3-input flex-1 rounded-full px-4 py-2 text-xs"
           />
-          <Button type="submit" variant="primary" disabled={generating || !prompt.trim()}>
-            <SendIcon className="h-3.5 w-3.5" />
-            <span>{generating ? 'Generating...' : 'Send'}</span>
-          </Button>
+          <Magnet strength={0.14}>
+            <Button type="submit" variant="primary" disabled={generating || !prompt.trim()}>
+              <SendIcon className="h-3.5 w-3.5" />
+              <span>{generating ? 'Generating...' : 'Send'}</span>
+            </Button>
+          </Magnet>
         </form>
-      </Card>
+      </MagicBentoCard>
     </div>
   );
 }
