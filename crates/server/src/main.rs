@@ -7,9 +7,9 @@ use embedroute_core::{AnyTokenizer, ModelWeights, PoolingStrategy, max_abs_diff}
 use embedroute_router::TextEmbedder;
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::{
-    ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
-    load_model_weights_auto, load_server_components_auto, parse_weight_precision,
-    run_benchmark_matrix, serve_dual_with_config,
+    ModelEntrySpec, ModelRegistry, RetrievalCorpus, RetrievalMode, RoutesManifest, ServerConfig,
+    ServerRuntime, default_retrieval_corpus, load_model_weights_auto, load_server_components_auto,
+    parse_weight_precision, run_benchmark_matrix, run_retrieval_benchmark, serve_dual_with_config,
 };
 
 fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
@@ -100,6 +100,7 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .ok()
             .and_then(|v| v.parse::<f32>().ok()),
         route_index_path: std::env::var_os("EMBEDROUTE_ROUTE_INDEX").map(PathBuf::from),
+        route_state_path: std::env::var_os("EMBEDROUTE_ROUTE_STATE_PATH").map(PathBuf::from),
         max_inflight: std::env::var("EMBEDROUTE_MAX_INFLIGHT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok()),
@@ -299,10 +300,53 @@ fn run_bench_matrix(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bench_retrieval(
+    cfg: &ServerConfig,
+    corpus_path: Option<PathBuf>,
+    iters: usize,
+) -> Result<(), String> {
+    let corpus: RetrievalCorpus = match corpus_path {
+        Some(path) => {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
+        }
+        None => default_retrieval_corpus(),
+    };
+    let spec = ModelEntrySpec {
+        id: cfg.model_name.clone(),
+        model_path: cfg.model_path.clone(),
+        vocab_path: Some(cfg.vocab_path.clone()),
+        config_path: cfg.config_path.clone(),
+        arch: cfg.arch.clone(),
+        precision: Some(cfg.precision.clone()),
+        pooling: cfg.pooling,
+        max_seq_len: Some(cfg.max_seq_len),
+        force_cpu: Some(cfg.force_cpu),
+    };
+    let precisions = ["f32", "f16", "f16_hw", "i8", "i4"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let modes = [
+        RetrievalMode::Dense,
+        RetrievalMode::Ivf {
+            clusters: 4,
+            nprobe: 2,
+        },
+        RetrievalMode::Hybrid { alpha: 0.35 },
+    ];
+    let report =
+        run_retrieval_benchmark(Some(cfg), &spec, &precisions, &modes, &corpus, iters, true)
+            .map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    println!("\n{}", report.markdown);
+    Ok(())
+}
+
 fn print_usage() {
     println!(
-        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | --help]\n\
-         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] | --help]\n\
+         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
     );
 }
 
@@ -365,6 +409,25 @@ async fn main() {
                 .unwrap_or(10);
             if let Err(err) = run_bench_matrix(&cfg, iters) {
                 tracing::error!(error = %err, "benchmark matrix failed");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("bench-retrieval") => {
+            let first = args.next();
+            let (corpus_path, iters) = match first {
+                Some(ref s) if s.parse::<usize>().is_ok() => (None, s.parse::<usize>().unwrap()),
+                Some(p) => {
+                    let n = args
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(3);
+                    (Some(PathBuf::from(p)), n)
+                }
+                None => (None, 3),
+            };
+            if let Err(err) = run_bench_retrieval(&cfg, corpus_path, iters) {
+                tracing::error!(error = %err, "retrieval benchmark failed");
                 std::process::exit(1);
             }
             return;

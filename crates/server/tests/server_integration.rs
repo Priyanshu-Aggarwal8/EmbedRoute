@@ -2467,3 +2467,487 @@ async fn failing_v1_request_preserves_body_and_records_task_audit() {
                 .is_some_and(|s| s.contains("POST /v1/models/load"))
     }));
 }
+
+#[tokio::test]
+async fn stale_generation_reload_cannot_overwrite_newer_reload() {
+    let (router, embedder) = test_components();
+    let app = build_http_router(AppState::new(router, embedder));
+
+    let gen5_body = r#"{
+        "generation": 5,
+        "fallback_route": "general",
+        "routes": [
+            {"name": "gen5_route", "utterances": ["gpu shader"], "threshold": 0.5}
+        ]
+    }"#;
+    let res5 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/reload")
+                .header("content-type", "application/json")
+                .body(Body::from(gen5_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res5.status(), StatusCode::OK);
+    let json5: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res5.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json5["applied"], true);
+    assert_eq!(json5["status"], "reloaded");
+    assert_eq!(json5["generation"], 5);
+    assert!(json5["embed_ms"].as_f64().unwrap() >= 0.0);
+    assert!(json5["accept_to_visible_ms"].as_f64().unwrap() >= json5["embed_ms"].as_f64().unwrap());
+
+    let gen3_body = r#"{
+        "generation": 3,
+        "fallback_route": "general",
+        "routes": [
+            {"name": "stale_gen3", "utterances": ["gpu shader"], "threshold": 0.5}
+        ]
+    }"#;
+    let res3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/reload")
+                .header("content-type", "application/json")
+                .body(Body::from(gen3_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3.status(), StatusCode::OK);
+    let json3: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res3.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json3["applied"], false);
+    assert_eq!(json3["status"], "ignored_stale");
+    assert_eq!(json3["generation"], 5);
+
+    let route_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let route_decision: RouteDecision = serde_json::from_slice(
+        &axum::body::to_bytes(route_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(route_decision.route, "gen5_route");
+}
+
+#[tokio::test]
+async fn route_mutate_handles_stale_upsert_delete_cache_purge_and_restart() {
+    let dir = std::env::temp_dir().join(format!("embedroute_http_mutate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_path = dir.join("routes.state.json");
+
+    let (initial_router, embedder) = test_components();
+    let unconfigured = build_http_router(AppState::new(initial_router, embedder.clone()));
+    let unconfigured_res = unconfigured
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unconfigured_res.status(), StatusCode::NOT_IMPLEMENTED);
+
+    let router_cfg = RouterConfig {
+        fallback_route: "general".to_string(),
+        exact_cache_capacity: 64,
+        normalize_cache_keys: true,
+        ..RouterConfig::default()
+    };
+    let store = Arc::new(embedroute_server::RouteStore::new(
+        embedder.clone(),
+        router_cfg.clone(),
+        Some(state_path.clone()),
+    ));
+    let app = build_http_router(
+        AppState::new(store.current_router().unwrap(), embedder.clone()).with_route_store(store),
+    );
+
+    let upsert1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"upsert","generation":1,"route":{"name":"gpu_ops","utterances":["gpu shader"],"threshold":0.5}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upsert1.status(), StatusCode::OK);
+    let upsert1_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(upsert1.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upsert1_json["applied"], true);
+    assert!(upsert1_json["embed_ms"].as_f64().unwrap() >= 0.0);
+    assert!(
+        upsert1_json["accept_to_visible_ms"].as_f64().unwrap()
+            >= upsert1_json["embed_ms"].as_f64().unwrap()
+    );
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let warm_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let warm_dec: RouteDecision = serde_json::from_slice(
+        &axum::body::to_bytes(warm_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(warm_dec.route, "gpu_ops");
+    assert!(warm_dec.cache_hit);
+
+    let del2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":2,"name":"gpu_ops"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let del2_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(del2.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del2_json["applied"], true);
+    assert_eq!(del2_json["active_generation"], 2);
+
+    let after_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_del_dec: RouteDecision = serde_json::from_slice(
+        &axum::body::to_bytes(after_del.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!after_del_dec.matched);
+    assert!(!after_del_dec.cache_hit);
+    assert_eq!(after_del_dec.route, "general");
+
+    let stale = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"upsert","generation":1,"route":{"name":"gpu_ops","utterances":["gpu shader"],"threshold":0.5}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stale_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(stale.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_json["applied"], false);
+    assert_eq!(stale_json["active_generation"], 2);
+
+    let recovered = Arc::new(
+        embedroute_server::RouteStore::load_or_new(embedder.clone(), router_cfg, state_path)
+            .unwrap(),
+    );
+    let recovered_app = build_http_router(
+        AppState::new(recovered.current_router().unwrap(), embedder).with_route_store(recovered),
+    );
+    let retry_del = recovered_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":2,"name":"gpu_ops"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let retry_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(retry_del.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry_json["applied"], false);
+    assert_eq!(retry_json["active_generation"], 2);
+
+    let post_restart = recovered_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let post_restart_dec: RouteDecision = serde_json::from_slice(
+        &axum::body::to_bytes(post_restart.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!post_restart_dec.matched);
+    assert_eq!(post_restart_dec.route, "general");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn studio_bench_retrieval_reports_recall_ndcg_and_memory() {
+    let (_router, embedder) = test_components();
+    let dir =
+        std::env::temp_dir().join(format!("embedroute_bench_retrieval_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = BertConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 16,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        pooling: PoolingStrategy::Mean,
+        position_offset: 0,
+    };
+    let model_path = dir.join("model.safetensors");
+    let vocab_path = dir.join("vocab.txt");
+    let config_path = dir.join("config.json");
+    std::fs::write(&model_path, synthetic_bert_bytes(&cfg)).unwrap();
+    std::fs::write(&vocab_path, "[PAD]\n[UNK]\n[CLS]\n[SEP]\ngpu\nshader\n").unwrap();
+    std::fs::write(
+        &config_path,
+        r#"{"model_type":"bert","vocab_size":16,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":32,"max_position_embeddings":16}"#,
+    )
+    .unwrap();
+
+    let app = build_http_router(AppState::new(_router, embedder));
+    let body = serde_json::json!({
+        "model_path": model_path,
+        "vocab_path": vocab_path,
+        "config_path": config_path,
+        "precisions": ["f32"],
+        "modes": [{"kind": "dense"}, {"kind": "hybrid", "alpha": 0.35}],
+        "iters": 2,
+        "max_seq_len": 16,
+        "include_cpu": true
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/studio/bench-retrieval")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rows = json["rows"].as_array().unwrap();
+    assert!(rows.len() >= 2);
+    for row in rows {
+        let r1 = row["recall_at_1"].as_f64().unwrap();
+        let r10 = row["recall_at_10"].as_f64().unwrap();
+        let ndcg10 = row["ndcg_at_10"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&r1));
+        assert!((0.0..=1.0).contains(&r10));
+        assert!((0.0..=1.0).contains(&ndcg10));
+        assert!(row["index_bytes"].as_u64().unwrap() > 0);
+        assert!(row["queries_per_sec"].as_f64().unwrap() >= 0.0);
+    }
+    let md = json["markdown"].as_str().unwrap();
+    assert!(md.contains("Recall@1"));
+    assert!(md.contains("NDCG@10"));
+    assert!(md.contains("Index (KB)"));
+
+    let tasks_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tasks_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(tasks_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        tasks_json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| { t["kind"] == "bench_retrieval" && t["status"] == 200 })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn build_route_store_from_manifest_seeds_and_recovers_tombstones() {
+    let (_router, embedder) = test_components();
+    let dir =
+        std::env::temp_dir().join(format!("embedroute_manifest_store_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_path = dir.join("routes.state.json");
+
+    let manifest: embedroute_server::RoutesManifest = serde_json::from_str(
+        r#"{
+            "generation": 1,
+            "fallback_route": "general",
+            "routes": [
+                {"name": "gpu_ops", "utterances": ["gpu shader"], "threshold": 0.5}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let store = embedroute_server::build_route_store_from_manifest(
+        &embedder,
+        manifest,
+        Some(state_path.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        store.active_generation().unwrap(),
+        embedroute_server::Generation(1)
+    );
+    assert!(
+        store
+            .current_router()
+            .unwrap()
+            .route("gpu shader")
+            .unwrap()
+            .matched
+    );
+
+    let del = store
+        .apply(embedroute_server::RouteMutation::Delete {
+            generation: embedroute_server::Generation(2),
+            name: "gpu_ops".to_string(),
+        })
+        .unwrap();
+    assert!(del.applied);
+    drop(store);
+
+    let manifest2: embedroute_server::RoutesManifest = serde_json::from_str(
+        r#"{
+            "generation": 1,
+            "fallback_route": "general",
+            "routes": [
+                {"name": "gpu_ops", "utterances": ["gpu shader"], "threshold": 0.5}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let restarted =
+        embedroute_server::build_route_store_from_manifest(&embedder, manifest2, Some(state_path))
+            .unwrap();
+    assert_eq!(
+        restarted.active_generation().unwrap(),
+        embedroute_server::Generation(2)
+    );
+    assert!(
+        !restarted
+            .current_router()
+            .unwrap()
+            .route("gpu shader")
+            .unwrap()
+            .matched
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

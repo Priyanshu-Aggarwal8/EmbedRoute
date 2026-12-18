@@ -18,6 +18,10 @@ use embedroute_core::{
     load_modernbert_from_gguf_file,
 };
 use embedroute_gpu::WeightPrecision;
+pub use embedroute_router::{
+    Generation, MutationOutcome, RetrievalCorpus, RetrievalMode, RetrievalQualityMetrics,
+    RouteMutation, RouteStore, default_retrieval_corpus, evaluate_retrieval_corpus,
+};
 use embedroute_router::{RouteDefinition, RouterConfig, SemanticRouter, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -42,32 +46,89 @@ pub enum ServerError {
     RouterPoisoned,
 }
 
+struct HotRouterState {
+    router: Arc<SemanticRouter>,
+    generation: u64,
+}
+
 #[derive(Clone)]
 pub struct HotRouter {
-    inner: Arc<RwLock<Arc<SemanticRouter>>>,
+    inner: Arc<RwLock<HotRouterState>>,
 }
 
 impl HotRouter {
     pub fn new(router: Arc<SemanticRouter>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(router)),
+            inner: Arc::new(RwLock::new(HotRouterState {
+                router,
+                generation: 0,
+            })),
+        }
+    }
+
+    pub fn with_generation(router: Arc<SemanticRouter>, generation: u64) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(HotRouterState { router, generation })),
         }
     }
 
     pub fn current(&self) -> Result<Arc<SemanticRouter>, ServerError> {
         self.inner
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.router.clone())
             .map_err(|_| ServerError::RouterPoisoned)
     }
 
-    pub fn swap(&self, next: Arc<SemanticRouter>) -> Result<(), ServerError> {
+    pub fn current_generation(&self) -> Result<u64, ServerError> {
+        self.inner
+            .read()
+            .map(|g| g.generation)
+            .map_err(|_| ServerError::RouterPoisoned)
+    }
+
+    pub fn swap(&self, next: Arc<SemanticRouter>) -> Result<u64, ServerError> {
         let mut guard = self
             .inner
             .write()
             .map_err(|_| ServerError::RouterPoisoned)?;
-        *guard = next;
-        Ok(())
+        let next_gen = guard.generation.saturating_add(1);
+        guard.router = next;
+        guard.generation = next_gen;
+        Ok(next_gen)
+    }
+
+    pub fn swap_if_newer(
+        &self,
+        generation: u64,
+        next: Arc<SemanticRouter>,
+    ) -> Result<(bool, u64), ServerError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        if generation <= guard.generation {
+            return Ok((false, guard.generation));
+        }
+        guard.router = next;
+        guard.generation = generation;
+        Ok((true, generation))
+    }
+
+    pub fn swap_if_at_least(
+        &self,
+        generation: u64,
+        next: Arc<SemanticRouter>,
+    ) -> Result<(bool, u64), ServerError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| ServerError::RouterPoisoned)?;
+        if generation < guard.generation {
+            return Ok((false, guard.generation));
+        }
+        guard.router = next;
+        guard.generation = generation;
+        Ok((true, generation))
     }
 }
 
@@ -231,6 +292,8 @@ pub struct ServerConfig {
     pub semantic_cache_threshold: Option<f32>,
     #[serde(default)]
     pub route_index_path: Option<PathBuf>,
+    #[serde(default)]
+    pub route_state_path: Option<PathBuf>,
     #[serde(default)]
     pub max_inflight: Option<usize>,
     #[serde(default)]
@@ -571,6 +634,7 @@ pub fn build_embedder_from_spec(
         semantic_cache_capacity: None,
         semantic_cache_threshold: None,
         route_index_path: None,
+        route_state_path: None,
         max_inflight: None,
         request_timeout_ms: None,
         api_key: None,
@@ -873,6 +937,161 @@ fn run_vision_benchmark_matrix(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalBenchmarkRow {
+    pub model: String,
+    pub adapter: String,
+    pub backend: String,
+    pub precision: String,
+    pub mode: String,
+    pub documents: usize,
+    pub queries: usize,
+    pub iters: usize,
+    pub recall_at_1: f64,
+    pub recall_at_5: f64,
+    pub recall_at_10: f64,
+    pub ndcg_at_10: f64,
+    pub mrr: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub queries_per_sec: f64,
+    pub weight_bytes: Option<usize>,
+    pub index_bytes: usize,
+    pub process_rss_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalBenchmarkReport {
+    pub model: String,
+    pub dim: usize,
+    pub adapter: String,
+    pub rows: Vec<RetrievalBenchmarkRow>,
+    pub markdown: String,
+}
+
+pub fn run_retrieval_benchmark(
+    base: Option<&ServerConfig>,
+    spec: &ModelEntrySpec,
+    precisions: &[String],
+    modes: &[RetrievalMode],
+    corpus: &RetrievalCorpus,
+    iters: usize,
+    include_cpu: bool,
+) -> Result<RetrievalBenchmarkReport, ServerError> {
+    let mut rows = Vec::new();
+    let mut dim = 0;
+    let mut adapter = "cpu_reference".to_string();
+
+    if include_cpu {
+        let mut cpu_spec = spec.clone();
+        cpu_spec.precision = Some("f32".to_string());
+        cpu_spec.force_cpu = Some(true);
+        let cpu_emb = build_embedder_from_spec(base, &cpu_spec)?;
+        dim = cpu_emb.dim();
+        for &mode in modes {
+            let out = evaluate_retrieval_corpus(&*cpu_emb, corpus, mode, iters.min(5))?;
+            rows.push(RetrievalBenchmarkRow {
+                model: cpu_emb.model_name().to_string(),
+                adapter: "cpu_reference".to_string(),
+                backend: "cpu".to_string(),
+                precision: "cpu_f32".to_string(),
+                mode: out.mode,
+                documents: out.documents,
+                queries: out.queries,
+                iters: out.iters,
+                recall_at_1: out.quality.recall_at_1,
+                recall_at_5: out.quality.recall_at_5,
+                recall_at_10: out.quality.recall_at_10,
+                ndcg_at_10: out.quality.ndcg_at_10,
+                mrr: out.quality.mrr,
+                p50_ms: out.p50_ms,
+                p95_ms: out.p95_ms,
+                queries_per_sec: out.queries_per_sec,
+                weight_bytes: cpu_emb.weight_bytes(),
+                index_bytes: out.index_bytes,
+                process_rss_bytes: out.process_rss_bytes,
+            });
+        }
+    }
+
+    let force_cpu = spec
+        .force_cpu
+        .unwrap_or_else(|| base.is_some_and(|b| b.force_cpu));
+    for prec in precisions {
+        let mut gpu_spec = spec.clone();
+        gpu_spec.precision = Some(prec.clone());
+        gpu_spec.force_cpu = Some(force_cpu);
+        let Ok(emb) = build_embedder_from_spec(base, &gpu_spec) else {
+            continue;
+        };
+        dim = emb.dim();
+        adapter = emb.adapter_name().to_string();
+        for &mode in modes {
+            let out = evaluate_retrieval_corpus(&*emb, corpus, mode, iters)?;
+            rows.push(RetrievalBenchmarkRow {
+                model: emb.model_name().to_string(),
+                adapter: emb.adapter_name().to_string(),
+                backend: emb.backend_kind().to_string(),
+                precision: emb.precision_kind().to_string(),
+                mode: out.mode,
+                documents: out.documents,
+                queries: out.queries,
+                iters: out.iters,
+                recall_at_1: out.quality.recall_at_1,
+                recall_at_5: out.quality.recall_at_5,
+                recall_at_10: out.quality.recall_at_10,
+                ndcg_at_10: out.quality.ndcg_at_10,
+                mrr: out.quality.mrr,
+                p50_ms: out.p50_ms,
+                p95_ms: out.p95_ms,
+                queries_per_sec: out.queries_per_sec,
+                weight_bytes: emb.weight_bytes(),
+                index_bytes: out.index_bytes,
+                process_rss_bytes: out.process_rss_bytes,
+            });
+        }
+    }
+
+    let markdown = format_retrieval_markdown(&rows);
+    Ok(RetrievalBenchmarkReport {
+        model: spec.id.clone(),
+        dim,
+        adapter,
+        rows,
+        markdown,
+    })
+}
+
+fn format_retrieval_markdown(rows: &[RetrievalBenchmarkRow]) -> String {
+    let mut out = String::from(
+        "| Backend | Precision | Mode | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |\n\
+         | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+    for r in rows {
+        let weights_mb = r
+            .weight_bytes
+            .map(|b| format!("{:.2}", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".to_string());
+        out.push_str(&format!(
+            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {:.2} | {:.1} | {} | {:.1} |\n",
+            r.backend,
+            r.precision,
+            r.mode,
+            r.recall_at_1,
+            r.recall_at_5,
+            r.recall_at_10,
+            r.ndcg_at_10,
+            r.mrr,
+            r.p50_ms,
+            r.p95_ms,
+            r.queries_per_sec,
+            weights_mb,
+            r.index_bytes as f64 / 1024.0,
+        ));
+    }
+    out
+}
+
 pub fn run_benchmark_matrix(
     base: Option<&ServerConfig>,
     spec: &ModelEntrySpec,
@@ -980,6 +1199,8 @@ pub fn run_benchmark_matrix(
 
 #[derive(Debug, Deserialize)]
 pub struct RoutesManifest {
+    #[serde(default)]
+    pub generation: Option<u64>,
     pub fallback_route: Option<String>,
     pub exact_cache_capacity: Option<usize>,
     pub semantic_cache_capacity: Option<usize>,
@@ -1168,6 +1389,40 @@ pub fn build_router_from_manifest(
     manifest: RoutesManifest,
 ) -> Result<(Arc<SemanticRouter>, bool), ServerError> {
     build_router_from_manifest_with_index(embedder, manifest, None)
+}
+
+pub fn build_route_store_from_manifest(
+    embedder: &Arc<backend::BertEmbedder>,
+    manifest: RoutesManifest,
+    state_path: Option<PathBuf>,
+) -> Result<Arc<RouteStore>, ServerError> {
+    let router_cfg = RouterConfig {
+        fallback_route: manifest
+            .fallback_route
+            .unwrap_or_else(|| "fallback".to_string()),
+        exact_cache_capacity: manifest.exact_cache_capacity.unwrap_or(1024),
+        normalize_cache_keys: true,
+        query_prefix: manifest.query_prefix,
+        document_prefix: manifest.document_prefix,
+        ivf_clusters: manifest.ivf_clusters.unwrap_or(0),
+        ivf_nprobe: manifest.ivf_nprobe.unwrap_or(0),
+        hybrid_alpha: manifest.hybrid_alpha.unwrap_or(0.0),
+    };
+    let mut store = match state_path {
+        Some(path) => RouteStore::load_or_new(embedder.clone(), router_cfg, path)?,
+        None => RouteStore::new(embedder.clone(), router_cfg, None),
+    };
+    if let Some(sem_cap) = manifest.semantic_cache_capacity.filter(|&c| c > 0) {
+        let threshold = manifest.semantic_cache_threshold.unwrap_or(0.96);
+        store = store.with_semantic_cache(sem_cap, threshold)?;
+    }
+    let scorer_embedder = embedder.clone();
+    store = store.with_matrix_scorer_factory(Arc::new(move |matrix, num_utt| {
+        scorer_embedder.create_cosine_scorer(matrix, num_utt)
+    }))?;
+    let seed_gen = Generation(manifest.generation.unwrap_or(1));
+    store.seed_if_empty(manifest.routes, seed_gen)?;
+    Ok(Arc::new(store))
 }
 
 pub fn build_router_from_manifest_with_index(
@@ -1384,11 +1639,49 @@ pub async fn serve_dual_with_config(
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
 
-    let hot_router = HotRouter::new(router);
     let embedder = registry.default_embedder();
+    let (hot_router, route_store) = if let Some(cfg) = base_config.as_deref()
+        && let Some(state_path) = cfg.route_state_path.clone()
+        && let Some(rp) = routes_path.as_deref()
+    {
+        let manifest_bytes = std::fs::read(rp)?;
+        let mut manifest: RoutesManifest = serde_json::from_slice(&manifest_bytes)?;
+        if cfg.query_prefix.is_some() {
+            manifest.query_prefix = cfg.query_prefix.clone();
+        }
+        if cfg.document_prefix.is_some() {
+            manifest.document_prefix = cfg.document_prefix.clone();
+        }
+        if cfg.exact_cache_capacity.is_some() {
+            manifest.exact_cache_capacity = cfg.exact_cache_capacity;
+        }
+        if cfg.semantic_cache_capacity.is_some() {
+            manifest.semantic_cache_capacity = cfg.semantic_cache_capacity;
+        }
+        if cfg.semantic_cache_threshold.is_some() {
+            manifest.semantic_cache_threshold = cfg.semantic_cache_threshold;
+        }
+        if cfg.ivf_clusters.is_some() {
+            manifest.ivf_clusters = cfg.ivf_clusters;
+        }
+        if cfg.ivf_nprobe.is_some() {
+            manifest.ivf_nprobe = cfg.ivf_nprobe;
+        }
+        if cfg.hybrid_alpha.is_some() {
+            manifest.hybrid_alpha = cfg.hybrid_alpha;
+        }
+        let store = build_route_store_from_manifest(&embedder, manifest, Some(state_path))?;
+        let hr = HotRouter::with_generation(store.current_router()?, store.active_generation()?.0);
+        (hr, Some(store))
+    } else {
+        (HotRouter::new(router), None)
+    };
     let mut app_state = http::AppState::new(hot_router.clone(), embedder)
         .with_registry(registry.clone())
         .with_runtime(runtime.clone());
+    if let Some(store) = route_store {
+        app_state = app_state.with_route_store(store);
+    }
     app_state.routes_path = routes_path;
     if let Some(cfg) = base_config {
         app_state = app_state.with_base_config(cfg);

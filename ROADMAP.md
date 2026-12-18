@@ -19,7 +19,17 @@
 - **`v4.2.0` (Cross-Hardware Benchmark Matrix & Studio Telemetry):** Unified `run_benchmark_matrix` engine powering `embedroute-server bench-matrix` CLI, `POST /v1/studio/bench`, Studio's live **Hardware Benchmarks** tab, and verified multi-precision (`390.5 vec/s` / `22.50x` on `bge-small-en-v1.5` `f16_hw`) telemetry tables.
 - **`v4.3.0` (Multimodal Vision Patch Encoders `ViT` / `CLIP` / `SigLIP`):** Pure-Rust `extract_patches_im2col_cpu`, `VitWeights`, `GpuVitModel` across `F32`/`F16Packed`/`I8Packed`, `POST /v1/vision/load`, `POST /v1/embeddings/image`, and Studio's HTML5 Canvas image embedding tab.
 - **`v5.0.0` (Enterprise Major Release — Fused WGSL `Q4_K`, Rate Limiting, CORS & Audit Plane):** Native `matmul_bias_q4_k.wgsl` fused K-quant matmul (`33` `naga`-validated shaders), `TokenBucketLimiter` (`EMBEDROUTE_RATE_LIMIT_RPS`), `EMBEDROUTE_CORS_ORIGINS`, gateway audit headers (`x-embedroute-version`, `x-embedroute-adapter`, `x-embedroute-precision`), and expanded `/metrics` fleet gauges.
+- **`v5.1.0` (Unreleased on `main` — Durable Incremental Routing, Retrieval Quality Harness & DX12 Runtime Parity):**
+  - Generation-fenced `RouteStore` (`Generation(u64)`, `Upsert`/`Delete` tombstones, cache purging on rebuild, `write_atomic` temp + `sync_all` + rename commits), `EMBEDROUTE_ROUTE_STATE_PATH` startup seeding/recovery, `POST /v1/routes/mutate`, GPU cosine scorer factory wiring, and generation-fenced `POST /v1/routes/reload` reporting `embed_ms` separately from `accept_to_visible_ms`.
+  - End-to-end retrieval benchmark module (`crates/router/src/eval.rs`), `embedroute-server bench-retrieval [corpus.json] [iters]` CLI, and `POST /v1/studio/bench-retrieval` measuring `Recall@1/5/10`, `NDCG@10`, `MRR`, latency (`p50`/`p95`), throughput (`q/s`), `weight_bytes`, `index_bytes`, and Linux `VmRSS` across precisions and `dense`/`ivf`/`hybrid` modes (verified on `bge-small-en-v1.5` Vulkan).
+  - Windows DX12 CI runtime job (`test-windows-dx12` in `.github/workflows/ci.yml`) and HLSL FXC `X3663` uniform-loop fix in `attention.wgsl` and `attention_varlen.wgsl` (`41/41` DX12 differential tests passing locally).
 
-## What's Next (`v5.1+` & Ecosystem)
-- **`crates.io` Ecosystem Publish & Pre-Compiled Pipeline Cache:** Publish `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` to `crates.io` and persist WGSL pipeline caches across cold starts.
-- **Automated Cross-Vendor Metal / AMD RDNA CI Telemetry:** Gather community Metal (`M1`–`M4`) and AMD RDNA (`RADV`) `bench-matrix` reports.
+## Deferred & Future Enhancements (`v5.2+` & Ecosystem)
+- **`crates.io` Ecosystem Publish:** Publish `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` (requires `crates.io` API token and release tag).
+- **Pre-Compiled WGSL Pipeline Cache:** Persist compiled `wgpu` pipeline caches to disk across cold starts where supported by backend drivers.
+- **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal).
+- **Large-Scale BEIR / MTEB Corpus Evaluation & Rerank Stage:** Add reproducible external BEIR/MTEB corpus loaders and include cross-encoder / ColBERT `MaxSim` reranking inside `bench-retrieval`.
+- **Cross-Platform Process Memory & True GPU VRAM Reporting:** Add Windows/macOS process RSS reporting alongside Linux `VmRSS`, plus `weight_bytes()` tracking for `Nomic`, `ModernBERT`, and CPU backends and `wgpu` allocation tracking for scratch/KV buffers.
+- **Full Incremental Document Store (Beyond Route Manifests):** Extend `RouteStore` semantics with crash-injected WAL/append-log recovery tests, tombstone compaction/GC watermarks, and incremental IVF/BM25 delta updates without full matrix rebuilds.
+- **Studio UI Tabs for Retrieval Benchmarks & Route Mutations:** Surface `POST /v1/studio/bench-retrieval` and `POST /v1/routes/mutate` directly in the web Studio frontend.
+- **Distributed Routing & HA Control Plane:** Replicated generation log / consensus across multiple EmbedRoute nodes for multi-replica cache and tombstone consistency.

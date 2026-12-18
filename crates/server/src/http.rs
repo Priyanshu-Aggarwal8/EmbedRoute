@@ -14,7 +14,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use embedroute_core::{SamplingParams, max_abs_diff};
-use embedroute_router::{RouteDecision, TextEmbedder};
+use embedroute_router::{RouteDecision, RouteMutation, RouteStore, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -25,7 +25,8 @@ use crate::{
     HotRouter, ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
     VisionEntrySpec, VisionRegistry, apply_matryoshka, build_embedder_from_spec,
     build_router_from_manifest, build_vision_embedder_from_spec, deterministic_vision_pixels,
-    encode_f32_base64, inspect_checkpoint_arch, run_benchmark_matrix, verify_bearer,
+    encode_f32_base64, inspect_checkpoint_arch, run_benchmark_matrix, run_retrieval_benchmark,
+    verify_bearer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -91,6 +92,7 @@ impl TaskLog {
 #[derive(Clone)]
 pub struct AppState {
     pub router: HotRouter,
+    pub route_store: Option<Arc<RouteStore>>,
     pub embedder: Arc<BertEmbedder>,
     pub registry: ModelRegistry,
     pub vision_registry: VisionRegistry,
@@ -106,6 +108,7 @@ impl AppState {
         let registry = ModelRegistry::new(embedder.clone());
         Self {
             router: router.into(),
+            route_store: None,
             embedder,
             registry,
             vision_registry: VisionRegistry::default(),
@@ -115,6 +118,11 @@ impl AppState {
             tasks: TaskLog::default(),
             downloads: DownloadManager::default(),
         }
+    }
+
+    pub fn with_route_store(mut self, store: Arc<RouteStore>) -> Self {
+        self.route_store = Some(store);
+        self
     }
 
     pub fn with_registry(mut self, registry: ModelRegistry) -> Self {
@@ -390,6 +398,10 @@ struct ReloadRoutesResponse {
     status: &'static str,
     utterances: usize,
     gpu_scorer: bool,
+    applied: bool,
+    generation: u64,
+    embed_ms: f64,
+    accept_to_visible_ms: f64,
 }
 
 #[derive(Serialize)]
@@ -414,6 +426,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/studio/routes", get(studio_routes))
         .route("/v1/studio/verify", post(studio_verify))
         .route("/v1/studio/bench", post(studio_bench))
+        .route("/v1/studio/bench-retrieval", post(studio_bench_retrieval))
         .route("/v1/models", get(models))
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/{id}", delete(unload_model))
@@ -428,6 +441,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
+        .route("/v1/routes/mutate", post(mutate_route))
         .fallback(get(studio_spa_fallback))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -718,6 +732,7 @@ async fn reload_routes(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<ReloadRoutesResponse>, (StatusCode, Json<ErrorBody>)> {
+    let accepted_at = std::time::Instant::now();
     let manifest: RoutesManifest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         let Some(path) = state.routes_path.clone() else {
             return Err((
@@ -754,13 +769,114 @@ async fn reload_routes(
         })?
     };
 
+    let req_generation = manifest.generation;
     let embedder = state.embedder.clone();
     let router_handle = state.router.clone();
-    let (utterances, gpu_scorer) = tokio::task::spawn_blocking(move || {
-        let (next, uses_gpu) = build_router_from_manifest(&embedder, manifest)?;
-        let num_utt = next.num_utterances();
-        router_handle.swap(next)?;
-        Ok::<_, crate::ServerError>((num_utt, uses_gpu))
+    let (utterances, gpu_scorer, applied, active_generation, embed_ms) =
+        tokio::task::spawn_blocking(move || {
+            if let Some(req_gen) = req_generation
+                && req_gen <= router_handle.current_generation()?
+            {
+                return Ok::<_, crate::ServerError>((
+                    0,
+                    false,
+                    false,
+                    router_handle.current_generation()?,
+                    0.0,
+                ));
+            }
+            let embed_start = std::time::Instant::now();
+            let (next, uses_gpu) = build_router_from_manifest(&embedder, manifest)?;
+            let embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
+            let num_utt = next.num_utterances();
+            let (applied, active_gen) = match req_generation {
+                Some(req_gen) => router_handle.swap_if_newer(req_gen, next)?,
+                None => {
+                    let g = router_handle.swap(next)?;
+                    (true, g)
+                }
+            };
+            Ok::<_, crate::ServerError>((num_utt, uses_gpu, applied, active_gen, embed_ms))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+    let accept_to_visible_ms = accepted_at.elapsed().as_secs_f64() * 1000.0;
+    let status = if applied { "reloaded" } else { "ignored_stale" };
+
+    tracing::info!(
+        endpoint = "/v1/routes/reload",
+        status,
+        utterances,
+        gpu_scorer,
+        generation = active_generation,
+        embed_ms,
+        accept_to_visible_ms,
+        "processed semantic route reload"
+    );
+    state.tasks.record(
+        "routes_reload",
+        state.embedder.model_name(),
+        state.embedder.precision_kind(),
+        200,
+        accept_to_visible_ms,
+        format!(
+            "status={status}, gen={active_generation}, utterances={utterances}, embed_ms={embed_ms:.3}"
+        ),
+    );
+
+    Ok(Json(ReloadRoutesResponse {
+        status,
+        utterances,
+        gpu_scorer,
+        applied,
+        generation: active_generation,
+        embed_ms,
+        accept_to_visible_ms,
+    }))
+}
+
+async fn mutate_route(
+    State(state): State<AppState>,
+    Json(mutation): Json<RouteMutation>,
+) -> Result<Json<crate::MutationOutcome>, (StatusCode, Json<ErrorBody>)> {
+    let accepted_at = std::time::Instant::now();
+    let Some(store) = state.route_store.clone() else {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorBody {
+                error: "incremental route mutations require a configured RouteStore".to_string(),
+            }),
+        ));
+    };
+    let router_handle = state.router.clone();
+    let mut outcome = tokio::task::spawn_blocking(move || {
+        let outcome = store.apply(mutation)?;
+        if outcome.applied {
+            let next = store.current_router()?;
+            let (swapped, active_gen) =
+                router_handle.swap_if_at_least(outcome.active_generation.0, next)?;
+            let mut adjusted = outcome;
+            adjusted.applied = swapped;
+            adjusted.active_generation = crate::Generation(active_gen);
+            Ok::<_, crate::ServerError>(adjusted)
+        } else {
+            Ok::<_, crate::ServerError>(outcome)
+        }
     })
     .await
     .map_err(|e| {
@@ -779,27 +895,33 @@ async fn reload_routes(
             }),
         )
     })?;
+    outcome.accept_to_visible_ms = accepted_at.elapsed().as_secs_f64() * 1000.0;
 
     tracing::info!(
-        endpoint = "/v1/routes/reload",
-        utterances,
-        gpu_scorer,
-        "reloaded semantic routes"
+        endpoint = "/v1/routes/mutate",
+        applied = outcome.applied,
+        accepted_generation = outcome.accepted_generation.0,
+        active_generation = outcome.active_generation.0,
+        embed_ms = outcome.embed_ms,
+        accept_to_visible_ms = outcome.accept_to_visible_ms,
+        "processed incremental route mutation"
     );
     state.tasks.record(
-        "routes_reload",
+        "routes_mutate",
         state.embedder.model_name(),
         state.embedder.precision_kind(),
         200,
-        0.0,
-        format!("utterances={utterances}, gpu_scorer={gpu_scorer}"),
+        outcome.accept_to_visible_ms,
+        format!(
+            "applied={}, accepted_gen={}, active_gen={}, embed_ms={:.3}",
+            outcome.applied,
+            outcome.accepted_generation.0,
+            outcome.active_generation.0,
+            outcome.embed_ms
+        ),
     );
 
-    Ok(Json(ReloadRoutesResponse {
-        status: "reloaded",
-        utterances,
-        gpu_scorer,
-    }))
+    Ok(Json(outcome))
 }
 
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1907,6 +2029,115 @@ async fn studio_bench(
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
     state.tasks.record(
         "bench_matrix",
+        &model_name,
+        "multi",
+        200,
+        latency_ms,
+        format!("rows={}, iters={iters}", report.rows.len()),
+    );
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct StudioRetrievalBenchRequest {
+    model_path: PathBuf,
+    #[serde(default)]
+    vocab_path: Option<PathBuf>,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    precisions: Option<Vec<String>>,
+    #[serde(default)]
+    modes: Option<Vec<crate::RetrievalMode>>,
+    #[serde(default)]
+    corpus: Option<crate::RetrievalCorpus>,
+    #[serde(default)]
+    iters: Option<usize>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    include_cpu: Option<bool>,
+}
+
+async fn studio_bench_retrieval(
+    State(state): State<AppState>,
+    Json(req): Json<StudioRetrievalBenchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    let model_name = req
+        .model_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("retrieval-model")
+        .to_string();
+    let precisions = req.precisions.filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        vec![
+            "f32".to_string(),
+            "f16".to_string(),
+            "i8".to_string(),
+            "i4".to_string(),
+        ]
+    });
+    let modes = req.modes.filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        vec![
+            crate::RetrievalMode::Dense,
+            crate::RetrievalMode::Hybrid { alpha: 0.35 },
+        ]
+    });
+    let corpus = req.corpus.unwrap_or_else(crate::default_retrieval_corpus);
+    let iters = req.iters.unwrap_or(3).clamp(1, 20);
+    let include_cpu = req.include_cpu.unwrap_or(true);
+    let base_cfg = state.base_config.clone();
+    let spec = ModelEntrySpec {
+        id: model_name.clone(),
+        model_path: req.model_path,
+        vocab_path: req.vocab_path,
+        config_path: req.config_path,
+        arch: req.arch,
+        precision: None,
+        pooling: None,
+        max_seq_len: req.max_seq_len,
+        force_cpu: base_cfg.as_deref().map(|c| c.force_cpu),
+    };
+
+    let report = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            run_retrieval_benchmark(
+                base_cfg.as_deref(),
+                &spec,
+                &precisions,
+                &modes,
+                &corpus,
+                iters,
+                include_cpu,
+            )
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })
+    })
+    .await?;
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    state.tasks.record(
+        "bench_retrieval",
         &model_name,
         "multi",
         200,

@@ -690,6 +690,17 @@ impl BertEmbedder {
         }
     }
 
+    pub fn weight_bytes(&self) -> Option<usize> {
+        match &*self.engine {
+            ComputeEngine::BertGpu(inner) => Some(inner.1.weight_bytes()),
+            ComputeEngine::NomicGpu(_)
+            | ComputeEngine::ModernBertGpu(_)
+            | ComputeEngine::BertCpu(_)
+            | ComputeEngine::NomicCpu(_)
+            | ComputeEngine::ModernBertCpu(_) => None,
+        }
+    }
+
     pub fn create_cosine_scorer(
         &self,
         utterances: &[f32],

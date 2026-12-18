@@ -47,9 +47,13 @@ fn main(
     let q_base = qi * params.hidden_size + head_offset;
     let scale = inverseSqrt(f32(params.head_dim));
 
-    for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
-        wg_q[d] = q[q_base + d];
-        wg_out[d] = 0.0;
+    let head_iters = (params.head_dim + WG_SIZE - 1u) / WG_SIZE;
+    for (var it: u32 = 0u; it < head_iters; it = it + 1u) {
+        let d = it * WG_SIZE + tid;
+        if (d < params.head_dim) {
+            wg_q[d] = q[q_base + d];
+            wg_out[d] = 0.0;
+        }
     }
     var running_m: f32 = -1e30;
     var running_l: f32 = 0.0;
@@ -64,11 +68,15 @@ fn main(
         for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {
             let chunk_d = min(TILE_D, params.head_dim - d_start);
             let total_elems = tile_count * chunk_d;
-            for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
-                let tok = idx / chunk_d;
-                let dl = idx % chunk_d;
-                let k_tok = tile_start + tok;
-                wg_kv[tok * STRIDE_D + dl] = k[k_tok * kv_stride + kv_head_offset + d_start + dl];
+            let copy_iters = (total_elems + WG_SIZE - 1u) / WG_SIZE;
+            for (var ci: u32 = 0u; ci < copy_iters; ci = ci + 1u) {
+                let idx = ci * WG_SIZE + tid;
+                if (idx < total_elems) {
+                    let tok = idx / chunk_d;
+                    let dl = idx % chunk_d;
+                    let k_tok = tile_start + tok;
+                    wg_kv[tok * STRIDE_D + dl] = k[k_tok * kv_stride + kv_head_offset + d_start + dl];
+                }
             }
             workgroupBarrier();
 
@@ -113,16 +121,19 @@ fn main(
         let tile_l = wg_red[0];
         let alpha = select(exp(running_m - m_new), 0.0, running_m < -1e20);
 
-        for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
-            var acc = wg_out[d] * alpha;
-            for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
-                let w = wg_scores[j];
-                if (w > 0.0) {
-                    let v_idx = (tile_start + j) * kv_stride + kv_head_offset + d;
-                    acc = acc + w * v[v_idx];
+        for (var it: u32 = 0u; it < head_iters; it = it + 1u) {
+            let d = it * WG_SIZE + tid;
+            if (d < params.head_dim) {
+                var acc = wg_out[d] * alpha;
+                for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
+                    let w = wg_scores[j];
+                    if (w > 0.0) {
+                        let v_idx = (tile_start + j) * kv_stride + kv_head_offset + d;
+                        acc = acc + w * v[v_idx];
+                    }
                 }
+                wg_out[d] = acc;
             }
-            wg_out[d] = acc;
         }
 
         running_m = m_new;
@@ -131,7 +142,10 @@ fn main(
     }
 
     let inv_l = select(1.0 / running_l, 0.0, running_l <= 0.0);
-    for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
-        out[q_base + d] = wg_out[d] * inv_l;
+    for (var it: u32 = 0u; it < head_iters; it = it + 1u) {
+        let d = it * WG_SIZE + tid;
+        if (d < params.head_dim) {
+            out[q_base + d] = wg_out[d] * inv_l;
+        }
     }
 }

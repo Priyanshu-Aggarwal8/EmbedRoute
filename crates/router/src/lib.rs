@@ -1,13 +1,21 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use embedroute_core::l2_normalize_cpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod eval;
+pub use eval::{
+    RetrievalCorpus, RetrievalDocument, RetrievalEvalOutput, RetrievalMode,
+    RetrievalQualityMetrics, RetrievalQuery, default_retrieval_corpus, evaluate_ranked_lists,
+    evaluate_retrieval_corpus, ndcg_at_k, process_rss_bytes, recall_at_k, reciprocal_rank,
+};
 
 const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
 const INDEX_MAGIC_V2: &[u8; 8] = b"EMRTIDX2";
@@ -29,6 +37,40 @@ pub enum RouterError {
     CachePoisoned,
     #[error("index io failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid route state snapshot: {0}")]
+    InvalidState(String),
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| Cow::Borrowed("index"));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub trait TextEmbedder: Send + Sync {
@@ -620,11 +662,6 @@ impl SemanticRouter {
 
     pub fn save_index(&self, path: impl AsRef<Path>, model_tag: &str) -> Result<(), RouterError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let fingerprint =
             route_manifest_fingerprint(model_tag, self.dim, &self.routes, &self.config);
         let num_utt = self.utterance_route_idx.len();
@@ -689,7 +726,7 @@ impl SemanticRouter {
                 buf.extend_from_slice(&val.to_le_bytes());
             }
         }
-        std::fs::write(path, &buf)?;
+        write_atomic(path, &buf)?;
         Ok(())
     }
 
@@ -841,6 +878,19 @@ impl SemanticRouter {
         ))
     }
 
+    pub fn empty(embedder: Arc<dyn TextEmbedder>, config: RouterConfig) -> Self {
+        let dim = embedder.dim();
+        Self::assemble_with_ivf(
+            embedder,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            dim,
+            config,
+            None,
+        )
+    }
+
     pub fn from_index_or_build(
         embedder: Arc<dyn TextEmbedder>,
         routes: Vec<RouteDefinition>,
@@ -961,6 +1011,16 @@ impl SemanticRouter {
         top_k: usize,
         elapsed_ms: f64,
     ) -> RouteDecision {
+        if self.routes.is_empty() {
+            return RouteDecision {
+                matched: false,
+                route: self.config.fallback_route.clone(),
+                score: 0.0,
+                cache_hit: false,
+                latency_ms: elapsed_ms,
+                top_k: Vec::new(),
+            };
+        }
         let mut route_max = vec![f32::NEG_INFINITY; self.routes.len()];
         for (&route_idx, &score) in self.utterance_route_idx.iter().zip(utterance_scores.iter()) {
             if score > route_max[route_idx] {
@@ -1138,57 +1198,67 @@ impl SemanticRouter {
 
         if !l2_indices.is_empty() {
             let num_utt = self.utterance_route_idx.len();
-            let batch_scores = if let Some(ivf) = &self.ivf {
-                let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
-                for (_, v) in &l2_vecs {
-                    flat.extend(ivf.score_query(&self.utterance_matrix, num_utt, self.dim, v));
+            if num_utt == 0 {
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                for (orig_idx, (_, query_vec)) in l2_indices.into_iter().zip(l2_vecs) {
+                    let fresh = self.decision_from_utterance_scores(&[], effective_top_k, elapsed);
+                    new_exact.push((keys[orig_idx].clone(), fresh.clone()));
+                    new_semantic.push((query_vec, fresh.clone()));
+                    out[orig_idx] = Some(fresh);
                 }
-                flat
-            } else if let Some(scorer) = &self.matrix_scorer {
-                let mut flat = Vec::with_capacity(l2_vecs.len() * self.dim);
-                for (_, v) in &l2_vecs {
-                    flat.extend_from_slice(v);
-                }
-                scorer.score_queries(&flat, l2_vecs.len())?
             } else {
-                let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
-                for (_, v) in &l2_vecs {
-                    flat.extend(self.cpu_utterance_scores(v));
-                }
-                flat
-            };
-
-            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            let alpha = self.config.hybrid_alpha.clamp(0.0, 1.0);
-            for (pos, (orig_idx, (raw_query, query_vec))) in
-                l2_indices.into_iter().zip(l2_vecs).enumerate()
-            {
-                let row = &batch_scores[pos * num_utt..(pos + 1) * num_utt];
-                let blended_owned: Vec<f32>;
-                let final_row = if let Some(sparse) = &self.sparse
-                    && alpha > 0.0
-                {
-                    let sp = sparse.score_query(raw_query);
-                    blended_owned = row
-                        .iter()
-                        .zip(sp.iter())
-                        .map(|(&dense, &lexical)| {
-                            if dense.is_finite() {
-                                (1.0 - alpha) * dense + alpha * lexical
-                            } else {
-                                alpha * lexical
-                            }
-                        })
-                        .collect();
-                    blended_owned.as_slice()
+                let batch_scores = if let Some(ivf) = &self.ivf {
+                    let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
+                    for (_, v) in &l2_vecs {
+                        flat.extend(ivf.score_query(&self.utterance_matrix, num_utt, self.dim, v));
+                    }
+                    flat
+                } else if let Some(scorer) = &self.matrix_scorer {
+                    let mut flat = Vec::with_capacity(l2_vecs.len() * self.dim);
+                    for (_, v) in &l2_vecs {
+                        flat.extend_from_slice(v);
+                    }
+                    scorer.score_queries(&flat, l2_vecs.len())?
                 } else {
-                    row
+                    let mut flat = Vec::with_capacity(l2_vecs.len() * num_utt);
+                    for (_, v) in &l2_vecs {
+                        flat.extend(self.cpu_utterance_scores(v));
+                    }
+                    flat
                 };
-                let fresh =
-                    self.decision_from_utterance_scores(final_row, effective_top_k, elapsed);
-                new_exact.push((keys[orig_idx].clone(), fresh.clone()));
-                new_semantic.push((query_vec, fresh.clone()));
-                out[orig_idx] = Some(fresh);
+
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                let alpha = self.config.hybrid_alpha.clamp(0.0, 1.0);
+                for (pos, (orig_idx, (raw_query, query_vec))) in
+                    l2_indices.into_iter().zip(l2_vecs).enumerate()
+                {
+                    let row = &batch_scores[pos * num_utt..(pos + 1) * num_utt];
+                    let blended_owned: Vec<f32>;
+                    let final_row = if let Some(sparse) = &self.sparse
+                        && alpha > 0.0
+                    {
+                        let sp = sparse.score_query(raw_query);
+                        blended_owned = row
+                            .iter()
+                            .zip(sp.iter())
+                            .map(|(&dense, &lexical)| {
+                                if dense.is_finite() {
+                                    (1.0 - alpha) * dense + alpha * lexical
+                                } else {
+                                    alpha * lexical
+                                }
+                            })
+                            .collect();
+                        blended_owned.as_slice()
+                    } else {
+                        row
+                    };
+                    let fresh =
+                        self.decision_from_utterance_scores(final_row, effective_top_k, elapsed);
+                    new_exact.push((keys[orig_idx].clone(), fresh.clone()));
+                    new_semantic.push((query_vec, fresh.clone()));
+                    out[orig_idx] = Some(fresh);
+                }
             }
         }
 
@@ -1214,6 +1284,373 @@ impl SemanticRouter {
     pub fn embedder(&self) -> &Arc<dyn TextEmbedder> {
         &self.embedder
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub struct Generation(pub u64);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RouteMutation {
+    Upsert {
+        generation: Generation,
+        route: RouteDefinition,
+    },
+    Delete {
+        generation: Generation,
+        name: String,
+    },
+}
+
+impl RouteMutation {
+    pub fn generation(&self) -> Generation {
+        match self {
+            Self::Upsert { generation, .. } | Self::Delete { generation, .. } => *generation,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Upsert { route, .. } => &route.name,
+            Self::Delete { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutationOutcome {
+    pub applied: bool,
+    pub accepted_generation: Generation,
+    pub active_generation: Generation,
+    pub embed_ms: f64,
+    pub accept_to_visible_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RouteRecord {
+    Active {
+        generation: Generation,
+        route: RouteDefinition,
+    },
+    Tombstone {
+        generation: Generation,
+    },
+}
+
+impl RouteRecord {
+    pub fn generation(&self) -> Generation {
+        match self {
+            Self::Active { generation, .. } | Self::Tombstone { generation } => *generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteStateSnapshot {
+    pub generation: Generation,
+    pub records: BTreeMap<String, RouteRecord>,
+}
+
+struct RouteStoreState {
+    records: BTreeMap<String, RouteRecord>,
+    active_generation: Generation,
+}
+
+pub type MatrixScorerFactory =
+    Arc<dyn Fn(&[f32], usize) -> Option<Arc<dyn MatrixScorer>> + Send + Sync>;
+
+pub struct RouteStore {
+    embedder: Arc<dyn TextEmbedder>,
+    config: RouterConfig,
+    semantic_cache: Option<(usize, f32)>,
+    scorer_factory: Option<MatrixScorerFactory>,
+    state_path: Option<PathBuf>,
+    state: Mutex<RouteStoreState>,
+    router: RwLock<Arc<SemanticRouter>>,
+    active_gen: AtomicU64,
+}
+
+impl RouteStore {
+    pub fn new(
+        embedder: Arc<dyn TextEmbedder>,
+        config: RouterConfig,
+        state_path: Option<PathBuf>,
+    ) -> Self {
+        let router = Arc::new(SemanticRouter::empty(embedder.clone(), config.clone()));
+        Self {
+            embedder,
+            config,
+            semantic_cache: None,
+            scorer_factory: None,
+            state_path,
+            state: Mutex::new(RouteStoreState {
+                records: BTreeMap::new(),
+                active_generation: Generation(0),
+            }),
+            router: RwLock::new(router),
+            active_gen: AtomicU64::new(0),
+        }
+    }
+
+    pub fn load_or_new(
+        embedder: Arc<dyn TextEmbedder>,
+        config: RouterConfig,
+        state_path: PathBuf,
+    ) -> Result<Self, RouterError> {
+        if !state_path.exists() {
+            return Ok(Self::new(embedder, config, Some(state_path)));
+        }
+        let bytes = std::fs::read(&state_path)?;
+        let snapshot: RouteStateSnapshot =
+            serde_json::from_slice(&bytes).map_err(|e| RouterError::InvalidState(e.to_string()))?;
+        let (router, _) =
+            build_router_from_records(embedder.clone(), &config, None, None, &snapshot.records)?;
+        let active_gen = snapshot.generation.0;
+        Ok(Self {
+            embedder,
+            config,
+            semantic_cache: None,
+            scorer_factory: None,
+            state_path: Some(state_path),
+            state: Mutex::new(RouteStoreState {
+                records: snapshot.records,
+                active_generation: snapshot.generation,
+            }),
+            router: RwLock::new(Arc::new(router)),
+            active_gen: AtomicU64::new(active_gen),
+        })
+    }
+
+    pub fn with_matrix_scorer_factory(
+        mut self,
+        factory: MatrixScorerFactory,
+    ) -> Result<Self, RouterError> {
+        self.scorer_factory = Some(factory);
+        let next = {
+            let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+            build_router_from_records(
+                self.embedder.clone(),
+                &self.config,
+                self.semantic_cache,
+                self.scorer_factory.as_ref(),
+                &guard.records,
+            )?
+            .0
+        };
+        {
+            let mut router_guard = self
+                .router
+                .write()
+                .map_err(|_| RouterError::CachePoisoned)?;
+            *router_guard = Arc::new(next);
+        }
+        Ok(self)
+    }
+
+    pub fn with_semantic_cache(
+        mut self,
+        capacity: usize,
+        threshold: f32,
+    ) -> Result<Self, RouterError> {
+        if !threshold.is_finite() || !(-1.0..=1.0).contains(&threshold) {
+            return Err(RouterError::InvalidThreshold {
+                name: "semantic_cache".to_string(),
+                threshold,
+            });
+        }
+        self.semantic_cache = Some((capacity, threshold));
+        let next = {
+            let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+            build_router_from_records(
+                self.embedder.clone(),
+                &self.config,
+                self.semantic_cache,
+                self.scorer_factory.as_ref(),
+                &guard.records,
+            )?
+            .0
+        };
+        {
+            let mut router_guard = self
+                .router
+                .write()
+                .map_err(|_| RouterError::CachePoisoned)?;
+            *router_guard = Arc::new(next);
+        }
+        Ok(self)
+    }
+
+    pub fn current_router(&self) -> Result<Arc<SemanticRouter>, RouterError> {
+        self.router
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| RouterError::CachePoisoned)
+    }
+
+    pub fn active_generation(&self) -> Result<Generation, RouterError> {
+        Ok(Generation(self.active_gen.load(Ordering::Acquire)))
+    }
+
+    pub fn active_routes(&self) -> Result<Vec<RouteDefinition>, RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        Ok(guard
+            .records
+            .values()
+            .filter_map(|r| match r {
+                RouteRecord::Active { route, .. } => Some(route.clone()),
+                RouteRecord::Tombstone { .. } => None,
+            })
+            .collect())
+    }
+
+    pub fn seed_if_empty(
+        &self,
+        routes: Vec<RouteDefinition>,
+        generation: Generation,
+    ) -> Result<bool, RouterError> {
+        let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        if !guard.records.is_empty() {
+            return Ok(false);
+        }
+        let mut next_records = BTreeMap::new();
+        for route in routes {
+            next_records.insert(
+                route.name.clone(),
+                RouteRecord::Active { generation, route },
+            );
+        }
+        let (next_router, _) = build_router_from_records(
+            self.embedder.clone(),
+            &self.config,
+            self.semantic_cache,
+            self.scorer_factory.as_ref(),
+            &next_records,
+        )?;
+        let next_gen = guard.active_generation.max(generation);
+        if let Some(path) = &self.state_path {
+            persist_route_state(path, next_gen, &next_records)?;
+        }
+        let mut router_guard = self
+            .router
+            .write()
+            .map_err(|_| RouterError::CachePoisoned)?;
+        *router_guard = Arc::new(next_router);
+        guard.records = next_records;
+        guard.active_generation = next_gen;
+        self.active_gen.store(next_gen.0, Ordering::Release);
+        Ok(true)
+    }
+
+    pub fn apply(&self, mutation: RouteMutation) -> Result<MutationOutcome, RouterError> {
+        let accepted_at = Instant::now();
+        let incoming_gen = mutation.generation();
+        let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+
+        if let Some(existing) = guard.records.get(mutation.name())
+            && incoming_gen <= existing.generation()
+        {
+            return Ok(MutationOutcome {
+                applied: false,
+                accepted_generation: incoming_gen,
+                active_generation: guard.active_generation,
+                embed_ms: 0.0,
+                accept_to_visible_ms: accepted_at.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let mut next_records = guard.records.clone();
+        match mutation {
+            RouteMutation::Upsert { generation, route } => {
+                next_records.insert(
+                    route.name.clone(),
+                    RouteRecord::Active { generation, route },
+                );
+            }
+            RouteMutation::Delete { generation, name } => {
+                next_records.insert(name, RouteRecord::Tombstone { generation });
+            }
+        }
+
+        let (next_router, embed_ms) = build_router_from_records(
+            self.embedder.clone(),
+            &self.config,
+            self.semantic_cache,
+            self.scorer_factory.as_ref(),
+            &next_records,
+        )?;
+        let next_gen = guard.active_generation.max(incoming_gen);
+        if let Some(path) = &self.state_path {
+            persist_route_state(path, next_gen, &next_records)?;
+        }
+
+        let mut router_guard = self
+            .router
+            .write()
+            .map_err(|_| RouterError::CachePoisoned)?;
+        *router_guard = Arc::new(next_router);
+        drop(router_guard);
+
+        guard.records = next_records;
+        guard.active_generation = next_gen;
+        self.active_gen.store(next_gen.0, Ordering::Release);
+
+        let accept_to_visible_ms = accepted_at.elapsed().as_secs_f64() * 1000.0;
+        Ok(MutationOutcome {
+            applied: true,
+            accepted_generation: incoming_gen,
+            active_generation: next_gen,
+            embed_ms,
+            accept_to_visible_ms,
+        })
+    }
+}
+
+fn build_router_from_records(
+    embedder: Arc<dyn TextEmbedder>,
+    config: &RouterConfig,
+    semantic_cache: Option<(usize, f32)>,
+    scorer_factory: Option<&MatrixScorerFactory>,
+    records: &BTreeMap<String, RouteRecord>,
+) -> Result<(SemanticRouter, f64), RouterError> {
+    let routes: Vec<RouteDefinition> = records
+        .values()
+        .filter_map(|r| match r {
+            RouteRecord::Active { route, .. } => Some(route.clone()),
+            RouteRecord::Tombstone { .. } => None,
+        })
+        .collect();
+    let embed_start = Instant::now();
+    let mut router = if routes.is_empty() {
+        SemanticRouter::empty(embedder, config.clone())
+    } else {
+        SemanticRouter::new(embedder, routes, config.clone())?
+    };
+    let embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
+    if let Some((cap, threshold)) = semantic_cache {
+        router = router.with_semantic_cache(cap, threshold)?;
+    }
+    if let Some(factory) = scorer_factory
+        && router.num_utterances() >= 64
+        && let Some(scorer) = factory(router.utterance_matrix(), router.num_utterances())
+    {
+        router = router.with_matrix_scorer(scorer);
+    }
+    Ok((router, embed_ms))
+}
+
+fn persist_route_state(
+    path: &Path,
+    generation: Generation,
+    records: &BTreeMap<String, RouteRecord>,
+) -> Result<(), RouterError> {
+    let snapshot = RouteStateSnapshot {
+        generation,
+        records: records.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| RouterError::InvalidState(e.to_string()))?;
+    write_atomic(path, &bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1801,5 +2238,226 @@ mod tests {
         assert!(second.cache_hit);
         assert_eq!(second.route, "billing");
         assert_eq!(embedder.call_count(), after_init + 1);
+    }
+
+    #[test]
+    fn delayed_old_upsert_does_not_overwrite_newer_generation() {
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::new(embedder, RouterConfig::default(), None);
+
+        let newer = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(newer.applied);
+        assert_eq!(newer.active_generation, Generation(2));
+        assert!(newer.embed_ms >= 0.0);
+        assert!(newer.accept_to_visible_ms >= newer.embed_ms);
+
+        let stale = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!stale.applied);
+        assert_eq!(stale.active_generation, Generation(2));
+
+        let router = store.current_router().unwrap();
+        let gpu_hit = router.route("gpu shader task").unwrap();
+        assert!(gpu_hit.matched);
+        assert_eq!(gpu_hit.route, "billing");
+
+        let stale_miss = router.route("check my invoice").unwrap();
+        assert!(!stale_miss.matched);
+        assert_eq!(stale_miss.route, "fallback");
+    }
+
+    #[test]
+    fn deleted_route_stays_absent_after_old_upsert_and_purges_caches() {
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::new(embedder, RouterConfig::default(), None)
+            .with_semantic_cache(16, 0.95)
+            .unwrap();
+
+        let created = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(created.applied);
+
+        let before_delete = store.current_router().unwrap();
+        let warm = before_delete.route("check my invoice").unwrap();
+        assert!(warm.matched);
+        assert_eq!(warm.route, "billing");
+        let cached = before_delete.route("check my invoice").unwrap();
+        assert!(cached.cache_hit);
+
+        let deleted = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(2),
+                name: "billing".to_string(),
+            })
+            .unwrap();
+        assert!(deleted.applied);
+        assert_eq!(deleted.active_generation, Generation(2));
+
+        let after_delete = store.current_router().unwrap();
+        let absent = after_delete.route("check my invoice").unwrap();
+        assert!(!absent.matched);
+        assert!(!absent.cache_hit);
+        assert_eq!(absent.route, "fallback");
+
+        let replayed = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!replayed.applied);
+        assert_eq!(replayed.active_generation, Generation(2));
+
+        let after_replay = store.current_router().unwrap();
+        let still_absent = after_replay.route("check my invoice").unwrap();
+        assert!(!still_absent.matched);
+        assert_eq!(still_absent.route, "fallback");
+    }
+
+    #[test]
+    fn restart_after_commit_preserves_generation_and_tombstones_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_routestore_restart_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("routes.state.json");
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::new(
+            embedder.clone(),
+            RouterConfig::default(),
+            Some(state_path.clone()),
+        );
+        assert!(
+            store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(1),
+                    route: RouteDefinition {
+                        name: "billing".to_string(),
+                        utterances: vec!["check my invoice".to_string()],
+                        threshold: 0.8,
+                    },
+                })
+                .unwrap()
+                .applied
+        );
+        assert!(
+            store
+                .apply(RouteMutation::Delete {
+                    generation: Generation(2),
+                    name: "billing".to_string(),
+                })
+                .unwrap()
+                .applied
+        );
+        drop(store);
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let recovered =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
+        assert_eq!(recovered.active_generation().unwrap(), Generation(2));
+
+        let retry_delete = recovered
+            .apply(RouteMutation::Delete {
+                generation: Generation(2),
+                name: "billing".to_string(),
+            })
+            .unwrap();
+        assert!(!retry_delete.applied);
+
+        let stale_upsert = recovered
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!stale_upsert.applied);
+
+        let router = recovered.current_router().unwrap();
+        assert!(!router.route("check my invoice").unwrap().matched);
+
+        let resurrect = recovered
+            .apply(RouteMutation::Upsert {
+                generation: Generation(3),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(resurrect.applied);
+        assert_eq!(resurrect.active_generation, Generation(3));
+        assert!(
+            recovered
+                .current_router()
+                .unwrap()
+                .route("check my invoice")
+                .unwrap()
+                .matched
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_index_writes_atomically_without_leaving_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_atomic_idx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx_path = dir.join("routes.idx");
+
+        let (router, _) = build_router();
+        router.save_index(&idx_path, "kw").unwrap();
+        assert!(idx_path.exists());
+
+        let tmp_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

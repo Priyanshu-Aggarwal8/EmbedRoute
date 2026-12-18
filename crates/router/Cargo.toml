@@ -15,4 +15,5 @@ description = "Semantic routing engine with L1 exact cache and L2 cosine similar
 embedroute-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true

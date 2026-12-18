@@ -78,3 +78,16 @@ jobs:
         env:
           WGPU_BACKEND: metal
         run: cargo test --workspace
+
+  test-windows-dx12:
+    name: Workspace tests (Windows DX12)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on DX12
+        env:
+          WGPU_BACKEND: dx12
+          RUST_TEST_THREADS: 1
+        run: cargo test --workspace
