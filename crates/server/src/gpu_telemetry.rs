@@ -243,7 +243,7 @@ fn query_nvidia_telemetry(self_pid: u32) -> Option<NvidiaTelemetry> {
 }
 
 #[cfg(target_os = "windows")]
-fn current_process_memory() -> (Option<u64>, Option<u64>) {
+fn current_process_commit_bytes() -> Option<u64> {
     #[repr(C)]
     #[derive(Default)]
     struct ProcessMemoryCounters {
@@ -274,19 +274,19 @@ fn current_process_memory() -> (Option<u64>, Option<u64>) {
         ..Default::default()
     };
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    if ok != 0 {
-        (
-            Some(counters.working_set_size as u64),
-            Some(counters.pagefile_usage as u64),
-        )
-    } else {
-        (None, None)
-    }
+    (ok != 0).then_some(counters.pagefile_usage as u64)
 }
 
 #[cfg(not(target_os = "windows"))]
+fn current_process_commit_bytes() -> Option<u64> {
+    None
+}
+
 fn current_process_memory() -> (Option<u64>, Option<u64>) {
-    (embedroute_router::process_rss_bytes(), None)
+    (
+        embedroute_router::process_rss_bytes(),
+        current_process_commit_bytes(),
+    )
 }
 
 pub fn collect_gpu_status(
