@@ -193,7 +193,7 @@ const { data } = await res.json();`,
               <TerminalIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
               <h2 className="text-sm font-semibold">Client Integration Snippets</h2>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { id: 'curl', label: 'cURL' },

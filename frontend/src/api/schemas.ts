@@ -44,6 +44,7 @@ export const LoadedModelSchema = z.object({
   dim: z.number(),
   is_default: z.boolean(),
   supports_chat: z.boolean().optional().default(false),
+  weight_bytes: z.number().nullable().optional(),
 });
 export type LoadedModel = z.infer<typeof LoadedModelSchema>;
 
@@ -210,6 +211,100 @@ export const BenchmarkReportSchema = z.object({
   markdown: z.string(),
 });
 export type BenchmarkReport = z.infer<typeof BenchmarkReportSchema>;
+
+export const RetrievalBenchmarkRowSchema = z.object({
+  model: z.string(),
+  adapter: z.string(),
+  backend: z.string(),
+  precision: z.string(),
+  mode: z.string(),
+  documents: z.number(),
+  queries: z.number(),
+  iters: z.number(),
+  recall_at_1: z.number(),
+  recall_at_5: z.number(),
+  recall_at_10: z.number(),
+  ndcg_at_10: z.number(),
+  mrr: z.number(),
+  p50_ms: z.number(),
+  p95_ms: z.number(),
+  queries_per_sec: z.number(),
+  weight_bytes: z.number().nullable().optional(),
+  index_bytes: z.number(),
+  process_rss_bytes: z.number().nullable().optional(),
+});
+export type RetrievalBenchmarkRow = z.infer<typeof RetrievalBenchmarkRowSchema>;
+
+export const RetrievalBenchmarkReportSchema = z.object({
+  model: z.string(),
+  dim: z.number(),
+  adapter: z.string(),
+  rows: z.array(RetrievalBenchmarkRowSchema),
+  markdown: z.string(),
+});
+export type RetrievalBenchmarkReport = z.infer<typeof RetrievalBenchmarkReportSchema>;
+
+export const GpuAdapterEntrySchema = z.object({
+  index: z.number(),
+  name: z.string(),
+  backend: z.string(),
+  device_type: z.string(),
+  vendor: z.number(),
+  device: z.number(),
+  driver: z.string(),
+  supports_shader_f16: z.boolean(),
+  selector: z.string(),
+});
+export type GpuAdapterEntry = z.infer<typeof GpuAdapterEntrySchema>;
+
+export const NvidiaGpuSampleSchema = z.object({
+  index: z.number(),
+  name: z.string(),
+  utilization_gpu_pct: z.number().nullable().optional(),
+  utilization_mem_pct: z.number().nullable().optional(),
+  memory_used_mb: z.number().nullable().optional(),
+  memory_total_mb: z.number().nullable().optional(),
+  memory_free_mb: z.number().nullable().optional(),
+  temperature_c: z.number().nullable().optional(),
+  power_draw_w: z.number().nullable().optional(),
+  power_limit_w: z.number().nullable().optional(),
+  driver_version: z.string().nullable().optional(),
+  pci_bus_id: z.string().nullable().optional(),
+  clock_graphics_mhz: z.number().nullable().optional(),
+  clock_memory_mhz: z.number().nullable().optional(),
+  pstate: z.string().nullable().optional(),
+});
+export type NvidiaGpuSample = z.infer<typeof NvidiaGpuSampleSchema>;
+
+export const NvidiaProcessSampleSchema = z.object({
+  pid: z.number(),
+  process_name: z.string(),
+  used_memory_mb: z.number().nullable().optional(),
+  is_self: z.boolean(),
+});
+export type NvidiaProcessSample = z.infer<typeof NvidiaProcessSampleSchema>;
+
+export const NvidiaTelemetrySchema = z.object({
+  gpus: z.array(NvidiaGpuSampleSchema),
+  processes: z.array(NvidiaProcessSampleSchema),
+  self_memory_mb: z.number().nullable().optional(),
+});
+
+export const GpuStatusResponseSchema = z.object({
+  timestamp_ms: z.number(),
+  pid: z.number(),
+  active_adapter: z.string(),
+  active_backend: z.string(),
+  active_precision: z.string(),
+  telemetry_source: z.enum(['nvidia-smi', 'process+weights']),
+  adapters: z.array(GpuAdapterEntrySchema),
+  loaded_models: z.array(LoadedModelSchema),
+  total_weight_bytes: z.number(),
+  process_rss_bytes: z.number().nullable().optional(),
+  process_commit_bytes: z.number().nullable().optional(),
+  nvidia: NvidiaTelemetrySchema.nullable().optional(),
+});
+export type GpuStatusResponse = z.infer<typeof GpuStatusResponseSchema>;
 
 export const VisionModelInfoSchema = z.object({
   id: z.string(),

@@ -862,7 +862,7 @@ export function PipelinePage() {
 
                         {/* Quiet Turn Actions */}
                         <div
-                          className="flex items-center gap-4 pt-0.5 font-mono text-[11px]"
+                          className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 font-mono text-[11px]"
                           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                         >
                           <button
@@ -1047,10 +1047,10 @@ export function PipelinePage() {
 
             {/* Clean Underline Inspector Tabs */}
             <div
-              className="flex shrink-0 items-center justify-between border-b pt-2.5"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pt-2.5"
               style={{ borderColor: dividerColor }}
             >
-              <div className="flex gap-4">
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
                 {(
                   [
                     ['trace', 'Trace'],
@@ -1102,7 +1102,7 @@ export function PipelinePage() {
               ) : inspectorTab === 'trace' ? (
                 <div className="space-y-4">
                   {/* Top-Left Anchor: Studio Chamfered Hero Metrics */}
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div
                       style={{ backgroundColor: subtleSurface, borderColor: dividerColor }}
                       className="chamfer-corner-sm rounded-2xl border p-3.5"
@@ -1270,7 +1270,7 @@ export function PipelinePage() {
                   >
                     <VectorOscilloscope vector={inspectedTrace.embeddingVector} height={96} />
                   </div>
-                  <div className="grid grid-cols-4 gap-1.5 font-mono text-[11px]">
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] sm:grid-cols-3 md:grid-cols-4">
                     {inspectedTrace.embeddingVector.slice(0, 24).map((val, i) => (
                       <div
                         key={i}
@@ -1289,7 +1289,7 @@ export function PipelinePage() {
                     style={{ backgroundColor: subtleSurface, borderColor: dividerColor }}
                     className="space-y-1.5 rounded-2xl border p-3 text-xs"
                   >
-                    <div className="flex items-center justify-between font-mono">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
                       <span>Policy: route == "{inspectedTrace.appliedPolicy.route}"</span>
                       <Badge>
                         {inspectedTrace.dispatchedModel?.id ?? inspectedTrace.rerankModel}
@@ -1408,7 +1408,7 @@ export function PipelinePage() {
                         }}
                         className="space-y-2.5 rounded-2xl border p-4 text-xs"
                       >
-                        <div className="flex items-center justify-between gap-2 font-mono">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
                           <span className="font-bold uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
                             route == "{rName}"
                           </span>

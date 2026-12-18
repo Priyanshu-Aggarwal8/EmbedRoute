@@ -65,7 +65,7 @@ export function CommandPalette({
       { id: 'hub', title: 'HuggingFace Model Hub', subtitle: 'Download SafeTensors presets in 1 click', group: 'Navigate', icon: HubIcon, run: () => go('/hub') },
       { id: 'models', title: 'Models & Quantization', subtitle: 'Pack weights f16/i8/i4 and run CPU parity', group: 'Navigate', icon: ModelsIcon, run: () => go('/models') },
       { id: 'vision', title: 'Vision Lab', subtitle: 'ViT / CLIP / SigLIP image embeddings', group: 'Navigate', icon: VisionIcon, run: () => go('/vision') },
-      { id: 'bench', title: 'Hardware Benchmarks', subtitle: 'Throughput matrix & CPU speedup', group: 'Navigate', icon: BenchmarksIcon, run: () => go('/benchmarks') },
+      { id: 'bench', title: 'Hardware Benchmarks', subtitle: 'Live GPU monitor, throughput matrix & verified baselines', group: 'Navigate', icon: BenchmarksIcon, run: () => go('/benchmarks') },
       { id: 'activity', title: 'Telemetry & API', subtitle: 'Task audit stream, /metrics, & SDK code', group: 'Navigate', icon: ActivityIcon, run: () => go('/activity') },
       {
         id: 'theme',

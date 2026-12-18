@@ -288,6 +288,7 @@ fn run_bench_matrix(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
         pooling: cfg.pooling,
         max_seq_len: Some(cfg.max_seq_len),
         force_cpu: Some(cfg.force_cpu),
+        adapter: None,
     };
     let precisions = ["f32", "f16", "f16_hw", "i8", "i4"]
         .into_iter()
@@ -322,6 +323,7 @@ fn run_bench_retrieval(
         pooling: cfg.pooling,
         max_seq_len: Some(cfg.max_seq_len),
         force_cpu: Some(cfg.force_cpu),
+        adapter: None,
     };
     let precisions = ["f32", "f16", "f16_hw", "i8", "i4"]
         .into_iter()

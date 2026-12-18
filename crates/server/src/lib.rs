@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod batcher;
+pub mod gpu_telemetry;
 pub mod grpc;
 pub mod hf_hub;
 pub mod http;
@@ -336,6 +337,8 @@ pub struct ModelEntrySpec {
     pub max_seq_len: Option<usize>,
     #[serde(default)]
     pub force_cpu: Option<bool>,
+    #[serde(default)]
+    pub adapter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -346,6 +349,7 @@ pub struct LoadedModelInfo {
     pub dim: usize,
     pub is_default: bool,
     pub supports_chat: bool,
+    pub weight_bytes: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -495,6 +499,7 @@ impl ModelRegistry {
                 dim: emb.dim(),
                 is_default: id == &default_id,
                 supports_chat: emb.supports_chat(),
+                weight_bytes: emb.weight_bytes(),
             })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -647,7 +652,10 @@ pub fn build_embedder_from_spec(
         rate_limit_rps: None,
         cors_origins: None,
     };
-    Ok(Arc::new(build_embedder_from_config(&entry_cfg)?))
+    Ok(Arc::new(build_embedder_from_config_with_adapter(
+        &entry_cfg,
+        spec.adapter.as_deref(),
+    )?))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -722,6 +730,8 @@ pub struct VisionEntrySpec {
     pub precision: Option<String>,
     #[serde(default)]
     pub force_cpu: Option<bool>,
+    #[serde(default)]
+    pub adapter: Option<String>,
 }
 
 pub fn build_vision_embedder_from_spec(
@@ -734,11 +744,12 @@ pub fn build_vision_embedder_from_spec(
     let cfg = VitConfig::from_hf_config_file(&cfg_path)?;
     let weights = VitWeights::from_safetensors_file(&spec.model_path, cfg)?;
     let precision = parse_weight_precision(spec.precision.as_deref().unwrap_or("f32"))?;
-    let emb = backend::VisionEmbedder::from_vit_weights(
+    let emb = backend::VisionEmbedder::from_vit_weights_with_adapter(
         weights,
         &spec.id,
         precision,
         spec.force_cpu.unwrap_or(false),
+        spec.adapter.as_deref(),
     )?;
     Ok(Arc::new(emb))
 }
@@ -850,6 +861,7 @@ fn run_vision_benchmark_matrix(
         config_path: spec.config_path.clone(),
         precision: Some("f32".to_string()),
         force_cpu: Some(true),
+        adapter: None,
     };
     let cpu_ref = build_vision_embedder_from_spec(&cpu_spec)?;
     let pixels = deterministic_vision_pixels(cpu_ref.num_channels(), cpu_ref.image_size());
@@ -896,6 +908,7 @@ fn run_vision_benchmark_matrix(
             config_path: spec.config_path.clone(),
             precision: Some(prec.clone()),
             force_cpu: Some(force_cpu),
+            adapter: spec.adapter.clone(),
         };
         let Ok(emb) = build_vision_embedder_from_spec(&gpu_spec) else {
             continue;
@@ -1465,10 +1478,13 @@ pub fn build_router_from_manifest_with_index(
     Ok((Arc::new(router), uses_gpu_scorer))
 }
 
-fn build_embedder_from_config(cfg: &ServerConfig) -> Result<backend::BertEmbedder, ServerError> {
+fn build_embedder_from_config_with_adapter(
+    cfg: &ServerConfig,
+    adapter_selector: Option<&str>,
+) -> Result<backend::BertEmbedder, ServerError> {
     let precision = parse_weight_precision(&cfg.precision)?;
     let weights = load_model_weights_auto(cfg)?;
-    build_embedder_with_weights(cfg, weights, precision)
+    build_embedder_with_weights_and_adapter(cfg, weights, precision, adapter_selector)
 }
 
 fn build_embedder_with_weights(
@@ -1476,18 +1492,28 @@ fn build_embedder_with_weights(
     weights: ModelWeights,
     precision: WeightPrecision,
 ) -> Result<backend::BertEmbedder, ServerError> {
+    build_embedder_with_weights_and_adapter(cfg, weights, precision, None)
+}
+
+fn build_embedder_with_weights_and_adapter(
+    cfg: &ServerConfig,
+    weights: ModelWeights,
+    precision: WeightPrecision,
+    adapter_selector: Option<&str>,
+) -> Result<backend::BertEmbedder, ServerError> {
     let tokenizer = Arc::new(AnyTokenizer::from_file(&cfg.vocab_path)?);
     let mb_ref = match &weights {
         ModelWeights::ModernBert(mb) => Some((**mb).clone()),
         _ => None,
     };
-    let mut raw_embedder = backend::BertEmbedder::from_model_weights(
+    let mut raw_embedder = backend::BertEmbedder::from_model_weights_with_adapter(
         weights,
         tokenizer,
         cfg.max_seq_len,
         &cfg.model_name,
         precision,
         cfg.force_cpu,
+        adapter_selector,
     )?
     .with_continuous_batching(
         cfg.batch_max_size,

@@ -240,7 +240,7 @@ export function VisionPage() {
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl p-3 text-xs"
                 >
                   <span className="font-mono font-semibold">{vm.id}</span>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     <Badge>{vm.arch}</Badge>
                     <Badge tone="warn">{vm.precision}</Badge>
                     <Badge>
@@ -304,7 +304,7 @@ export function VisionPage() {
             </Button>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
             <canvas
               ref={canvasRef}
               width={224}

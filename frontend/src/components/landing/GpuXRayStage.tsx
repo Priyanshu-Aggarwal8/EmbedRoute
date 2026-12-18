@@ -41,7 +41,7 @@ export function GpuXRayStage({
         backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
         borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
       }}
-      className="relative mx-auto w-full max-w-5xl overflow-hidden rounded-3xl border shadow-2xl select-none"
+      className="relative w-full overflow-hidden rounded-3xl border shadow-2xl select-none"
     >
       {/* Top interactive strip bar */}
       <div
@@ -79,7 +79,7 @@ export function GpuXRayStage({
       </div>
 
       {/* Stage Area */}
-      <div className="relative h-[340px] sm:h-[380px]">
+      <div className="relative aspect-[960/380] min-h-[190px] w-full">
         {/* Layer 1: Blueprint Wireframe Architecture */}
         <svg
           viewBox="0 0 960 380"
@@ -267,7 +267,7 @@ export function GpuXRayStage({
             backgroundColor: 'var(--md-sys-color-surface-container-low)',
             borderColor: 'var(--md-sys-color-outline-variant)',
           }}
-          className="chamfer-corner-sm absolute bottom-3 left-3 border px-3.5 py-2.5 shadow-lg backdrop-blur-md"
+          className="chamfer-corner-sm hidden border px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:absolute sm:bottom-3 sm:left-3 sm:block"
         >
           <div className="flex items-center gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
             <BoltIcon className="h-3.5 w-3.5" />
@@ -275,7 +275,7 @@ export function GpuXRayStage({
           </div>
           <div className="mt-0.5 font-mono text-xs font-bold">{adapter}</div>
           <div
-            className="mt-1 flex items-center gap-3 font-mono text-[10px]"
+            className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[10px]"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
             <span className="inline-flex items-center gap-1">
@@ -291,6 +291,27 @@ export function GpuXRayStage({
               {activeRoute ?? 'ready'}
             </span>
           </div>
+        </div>
+      </div>
+
+      <div
+        style={{
+          backgroundColor: 'var(--md-sys-color-surface-container-low)',
+          borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
+        }}
+        className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5 sm:hidden"
+      >
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 font-mono text-[9.5px] font-semibold tracking-wider uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+            <BoltIcon className="h-3 w-3" />
+            <span>Active Hardware</span>
+          </div>
+          <div className="truncate font-mono text-[11px] font-bold">{adapter}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+          <span>{backend.toUpperCase()}</span>
+          <span>{precision}</span>
+          <span>{activeRoute ?? 'ready'}</span>
         </div>
       </div>
     </div>

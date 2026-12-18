@@ -39,7 +39,7 @@ export function LandingTopBar({
           backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-lowest) 76%, transparent)',
           borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
         }}
-        className="mx-auto flex max-w-7xl items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 backdrop-blur-xl"
+        className="flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 backdrop-blur-xl sm:px-6"
       >
         {/* Left: Stacked Condensed Wordmark + Hardware Dot */}
         <Link to="/" className="group flex items-center gap-3">
@@ -202,7 +202,7 @@ export function LandingMenuOverlay({
             >
               <span className="flex items-baseline gap-4">
                 <span className="font-mono text-xs opacity-50">{item.tag}</span>
-                <span className="text-3xl font-extrabold tracking-tight transition-transform duration-200 group-hover:translate-x-3 sm:text-5xl">
+                <span className="text-2xl font-extrabold tracking-tight transition-transform duration-200 group-hover:translate-x-3 sm:text-4xl md:text-5xl">
                   {item.label}
                 </span>
               </span>
@@ -239,7 +239,7 @@ export function LandingNotchedFooter({
       className="relative px-3 pt-6 pb-5 sm:px-6 sm:pt-8 sm:pb-6"
     >
       {/* Top Architectural Notch Card Frame */}
-      <div className="mx-auto max-w-6xl">
+      <div className="w-full">
         <div
           className="mx-auto h-4 w-40 rounded-t-2xl sm:w-56"
           style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
@@ -371,7 +371,7 @@ export function LandingNotchedFooter({
       </div>
 
       <div
-        className="mx-auto mt-4 flex max-w-6xl flex-wrap items-center justify-between gap-2 px-2 font-mono text-[11px]"
+        className="mt-4 flex w-full flex-wrap items-center justify-between gap-2 px-2 font-mono text-[11px]"
         style={{ color: 'var(--md-sys-color-on-primary-container)' }}
       >
         <span>EMBEDROUTE v5.0 // OPEN-SOURCE RUST + WGPU</span>

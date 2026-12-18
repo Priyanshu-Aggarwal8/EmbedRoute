@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 # EmbedRoute
 
@@ -12,7 +12,7 @@ Run **BERT**, **RoBERTa / XLM-RoBERTa**, **Nomic**, **ModernBERT**, **ViT / CLIP
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 [![Zero CUDA](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-6f42c1.svg)](ARCHITECTURE.md)
 
-[Quickstart](#5-minute-quickstart) · [OpenAI Drop-In](#openai-compatible-api-drop-in) · [Architecture](#architecture) · [Benchmarks](#verified-benchmarks) · [CLI Diagnostics](#built-in-cli-diagnostics) · [AI Agents (`llms.txt`)](llms.txt)
+[Quickstart](#5-minute-quickstart) · [OpenAI Drop-In](#openai-compatible-api-drop-in) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [CLI Diagnostics](#built-in-cli-diagnostics) · [AI Agents (`llms.txt`)](llms.txt)
 
 </div>
 
@@ -221,40 +221,6 @@ embedroute-server serve            # Run dual HTTP + gRPC server + Studio UI at 
 
 ---
 
-## Verified Benchmarks
-
-Measured end-to-end via `embedroute-server bench-matrix 10` on real **`BAAI/bge-small-en-v1.5`** (`384`-dim) and **`NVIDIA GeForce MX450` (Vulkan)**:
-
-| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
-| --- | --- | --- | --- | --- | --- | --- |
-| `cpu_f32` | `32` | `1841.52` | `1861.54` | `17.4` | `1.00x` | `1.00000` |
-| `f32` | `32` | `96.13` | `96.38` | `333.5` | `19.16x` | `1.00000` |
-| `f16_packed` | `32` | `95.23` | `96.68` | `335.6` | `19.34x` | `1.00000` |
-| **`f16_hw`** | **`32`** | **`81.86`** | **`82.65`** | **`390.5`** | **`22.50x`** | **`1.00000`** |
-| `i8_packed` (`4x`) | `32` | `93.80` | `94.41` | `341.6` | `19.63x` | `0.99985` |
-| `i4_packed` (`8x`) | `32` | `97.67` | `98.33` | `328.0` | `18.86x` | `0.98096` |
-
-Kernel-level microbenchmarks measured via `cargo bench -p embedroute-benches --bench kernels` on the same **`NVIDIA GeForce MX450` (Vulkan)**:
-
-| Workload | CPU golden | `wgpu` GPU | Speedup |
-| --- | --- | --- | --- |
-| `384`-dim `6L` (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
-| `384`-dim `6L` (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
-| `384`-dim `6L` (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
-| `384`-dim `6L` batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
-| `768`-dim `6L` (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
-| `768`-dim `6L` (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
-| `768`-dim `6L` (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
-| **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `556.57 ms` | **`17.53 ms`** | **`31.8x`** |
-| **`384`-dim `6L` real `bge-small-en-v1.5` (`i4_packed` `8x` compressed)** | `cos = 0.9826` vs CPU | **`17.95 ms` (`p50`) / `65.6 vec/s`** | `100%` route accuracy |
-| Shared-KV FlashAttention (`seq512`, `768`-dim) | `159.12 ms` | `36.86 ms` | `4.32x` |
-| Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
-| Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
-| Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
-| Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `169.04 µs` (vs `1.15 ms` flat) | n/a | `6.82x` |
-
----
-
 ## Verification Gates
 
 Run all three verification gates locally (identical to CI on Linux Mesa Lavapipe Vulkan and macOS Metal):
@@ -277,6 +243,7 @@ for s in crates/gpu-kernels/src/shaders/*.wgsl; do naga "$s"; done
 ## Documentation & Governance
 
 - [Architecture overview](ARCHITECTURE.md)
+- [Verified benchmarks](BENCHMARKS.md)
 - [Domain glossary](GLOSSARY.md)
 - [AI agent index (`llms.txt`)](llms.txt)
 - [Roadmap](ROADMAP.md)

@@ -32,7 +32,8 @@ EmbedRoute (`v5.0.0`) replaces multi-container Python/CUDA microservices with on
 
 ## Key Files
 
-- [README](README.md): Quickstart, OpenAI SDK examples, Docker, configuration, and benchmarks
+- [README](README.md): Quickstart, OpenAI SDK examples, Docker, and configuration
+- [Benchmarks](BENCHMARKS.md): Verified RTX 4050, Intel(R) Graphics iGPU, and MX450 telemetry
 - [ARCHITECTURE](ARCHITECTURE.md): Crate boundaries, buffer invariants, and data flow
 - [GLOSSARY](GLOSSARY.md): Domain terminology and tensor definitions
 - [ROADMAP](ROADMAP.md): Completed `v0.1.0`–`v4.0.0` milestones

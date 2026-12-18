@@ -145,7 +145,7 @@ export function ModelsPage() {
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
         <MagicBentoCard className="p-5">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">Configure & Quantize Checkpoint</h2>
             <Button size="sm" variant="outlined" onClick={() => void refreshAll()}>
               Scan Disk
@@ -205,7 +205,7 @@ export function ModelsPage() {
               />
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-[1fr_8rem]">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_8rem]">
               <div>
                 <label
                   htmlFor="model-alias-input"
@@ -254,7 +254,7 @@ export function ModelsPage() {
                 className="mt-3 rounded-xl p-3"
                 style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
               >
-                <div className="mb-1.5 flex items-center justify-between font-mono text-[11px]">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[11px]">
                   <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     Estimated GPU Weight Buffer ({quant})
                   </span>
@@ -267,7 +267,7 @@ export function ModelsPage() {
             </div>
 
             <div className="flex flex-wrap gap-2.5 pt-2">
-              <Magnet strength={0.12} className="flex-1">
+              <Magnet strength={0.12} className="min-w-[10.5rem] flex-1">
                 <Button
                   variant="primary"
                   onClick={handleLoadAndQuantize}
@@ -278,7 +278,7 @@ export function ModelsPage() {
                   <span>{loadingModel ? 'Quantizing & Loading...' : 'Quantize & Load'}</span>
                 </Button>
               </Magnet>
-              <Button variant="tonal" onClick={handleVerify} disabled={verifying} className="flex-1">
+              <Button variant="tonal" onClick={handleVerify} disabled={verifying} className="min-w-[10.5rem] flex-1">
                 {verifying ? <M3CircularProgress /> : <VerifyIcon className="h-4 w-4" />}
                 <span>{verifying ? 'Verifying Parity...' : 'Verify GPU Parity'}</span>
               </Button>
@@ -343,7 +343,7 @@ export function ModelsPage() {
         </MagicBentoCard>
 
         <MagicBentoCard className="p-5">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ModelsIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
               <h2 className="text-sm font-semibold">Loaded GPU Registry</h2>

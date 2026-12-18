@@ -687,8 +687,8 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="mx-auto flex w-full max-w-[92rem] min-w-0 flex-1 flex-col p-4 sm:p-6">
-          <div className="flex-1">{children}</div>
+        <main id="main-content" tabIndex={-1} className="flex w-full min-w-0 flex-1 flex-col p-3 sm:p-6">
+          <div className="min-w-0 flex-1">{children}</div>
 
           {/* Signature Lando Miniature Notched Console Footer */}
           <footer
@@ -725,7 +725,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
       <div
         aria-live="polite"
         aria-atomic="true"
-        className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2"
+        className="pointer-events-none fixed right-3 bottom-3 left-3 z-50 flex flex-col gap-2 sm:right-4 sm:bottom-4 sm:left-auto sm:max-w-md"
       >
         {toasts.map((t) => {
           const style: React.CSSProperties =

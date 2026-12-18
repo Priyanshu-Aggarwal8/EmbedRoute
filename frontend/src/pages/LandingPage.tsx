@@ -174,8 +174,8 @@ export function LandingPage() {
       <section className="relative flex min-h-screen flex-col justify-center px-4 pt-28 pb-16 sm:px-8">
         <AuroraContourCanvas mode={themeMode} />
 
-        <div className="relative z-1 mx-auto w-full max-w-6xl">
-          <div className="mx-auto max-w-4xl text-center">
+        <div className="relative z-1 w-full">
+          <div className="mx-auto max-w-5xl text-center">
             <div
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 80%, transparent)',
@@ -229,7 +229,7 @@ export function LandingPage() {
                   style={{ color: 'var(--md-sys-color-on-surface)' }}
                 />
 
-                <Magnet strength={0.16}>
+                <Magnet strength={0.16} className="flex justify-center sm:block">
                   <BeamButton type="submit" disabled={!online || routingBusy}>
                     {routingBusy ? <M3CircularProgress /> : <SendIcon className="h-4 w-4" />}
                     <span>{routingBusy ? 'Routing...' : 'Route Live'}</span>
@@ -321,7 +321,7 @@ export function LandingPage() {
         style={{ backgroundColor: 'var(--md-sys-color-surface-container-low)' }}
         className="relative border-y py-20"
       >
-        <div className="mx-auto max-w-7xl px-4 sm:px-8">
+        <div className="w-full px-4 sm:px-8">
           <KineticMarquee />
 
           <div className="mx-auto mt-14 max-w-4xl text-center">
@@ -335,7 +335,7 @@ export function LandingPage() {
       </section>
 
       {/* BAND 3: SPLIT ARCHITECTURAL PORTAL WITH REACTBITS TILTED CARDS */}
-      <section className="mx-auto max-w-6xl px-4 py-24 sm:px-8">
+      <section className="w-full px-4 py-24 sm:px-8">
         <div className="grid items-center gap-8 lg:grid-cols-2">
           <TiltedCard className="p-7 sm:p-9">
             <div className="flex items-center justify-between">
@@ -358,7 +358,7 @@ export function LandingPage() {
               Trace input tokenization, OpenAI-compatible embeddings, cosine semantic routing,
               reranking, and causal or grounded output in one unified Pipeline Studio.
             </p>
-            <div className="mt-7 flex items-center gap-3">
+            <div className="mt-7 flex flex-wrap items-center gap-3">
               <Link
                 to="/pipeline"
                 style={{
@@ -401,7 +401,7 @@ export function LandingPage() {
               Load SafeTensors &amp; GGUF checkpoints, pack weights to f16/i8/i4 on Vulkan, Metal,
               or DX12, hot-reload semantic manifests, and monitor Prometheus telemetry live.
             </p>
-            <div className="mt-7 flex items-center gap-3">
+            <div className="mt-7 flex flex-wrap items-center gap-3">
               <Link
                 to="/models"
                 style={{
@@ -431,7 +431,7 @@ export function LandingPage() {
         style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
         className="border-t py-24"
       >
-        <div className="mx-auto max-w-6xl px-4 sm:px-8">
+        <div className="w-full px-4 sm:px-8">
           <div className="mb-14 flex flex-wrap items-end justify-between gap-4">
             <div>
               <div
@@ -479,7 +479,7 @@ export function LandingPage() {
                       ? 'color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent)'
                       : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
                   }}
-                  className="chamfer-tile relative flex h-64 flex-col justify-between border p-5 transition-transform duration-300 group-hover:-translate-y-1.5"
+                  className="chamfer-tile relative flex min-h-64 flex-col justify-between border p-5 transition-transform duration-300 group-hover:-translate-y-1.5"
                 >
                   <div className="flex items-center justify-between font-mono text-[10px]">
                     <span className="opacity-65">{item.arch}</span>
@@ -516,7 +516,7 @@ export function LandingPage() {
       </section>
 
       {/* BAND 5: REACTBITS MAGIC BENTO ARCHITECTURE MATRIX + COUNTUP */}
-      <section id="architecture" className="mx-auto max-w-6xl px-4 py-24 sm:px-8">
+      <section id="architecture" className="w-full px-4 py-24 sm:px-8">
         <div className="mb-10 grid gap-6 lg:grid-cols-12 lg:items-end">
           <div className="lg:col-span-7">
             <div
@@ -536,21 +536,21 @@ export function LandingPage() {
             </h2>
           </div>
 
-          <div className="grid grid-cols-3 gap-4 lg:col-span-5">
-            <div className="border-l pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
-              <div className="font-mono text-2xl font-black" style={{ color: 'var(--md-sys-color-primary)' }}>
+          <div className="grid grid-cols-3 gap-2 sm:gap-4 lg:col-span-5">
+            <div className="border-l pl-2.5 sm:pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+              <div className="font-mono text-xl font-black sm:text-2xl" style={{ color: 'var(--md-sys-color-primary)' }}>
                 <CountUp to={metrics.vectorsTotal} />
               </div>
               <div className="font-mono text-[10px] uppercase opacity-70">Vectors Run</div>
             </div>
-            <div className="border-l pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
-              <div className="font-mono text-2xl font-black">
+            <div className="border-l pl-2.5 sm:pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+              <div className="font-mono text-xl font-black sm:text-2xl">
                 <CountUp to={loadedModels.length} />
               </div>
               <div className="font-mono text-[10px] uppercase opacity-70">VRAM Loaded</div>
             </div>
-            <div className="border-l pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
-              <div className="font-mono text-2xl font-black">
+            <div className="border-l pl-2.5 sm:pl-4" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+              <div className="font-mono text-xl font-black sm:text-2xl">
                 <CountUp to={presets.length} />
               </div>
               <div className="font-mono text-[10px] uppercase opacity-70">Hub Presets</div>
@@ -599,7 +599,7 @@ export function LandingPage() {
               </span>
             </div>
           </div>
-          <div className="flex items-center gap-3 font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
             <Link to="/models" className="inline-flex items-center gap-1 hover:underline" style={{ color: 'var(--md-sys-color-primary)' }}>
               <ModelsIcon className="h-3.5 w-3.5" />
               <span>Quantization</span>

@@ -233,7 +233,7 @@ export function HubPage() {
                         )}
                       </div>
                       <M3LinearProgress value={ratio} indeterminate={ratio === undefined} />
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span
                           className="font-mono text-[11px] tabular-nums"
                           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}

@@ -2,6 +2,19 @@ use embedroute_core::CoreError;
 
 use crate::GpuError;
 
+#[derive(Debug, Clone)]
+pub struct AdapterInfoSummary {
+    pub index: usize,
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub supports_shader_f16: bool,
+    pub selector: String,
+}
+
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -10,6 +23,35 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    pub fn enumerate_adapters_sync() -> Vec<AdapterInfoSummary> {
+        pollster::block_on(async {
+            let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            let instance = wgpu::Instance::new(desc);
+            let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+            adapters
+                .into_iter()
+                .enumerate()
+                .map(|(index, adapter)| {
+                    let info = adapter.get_info();
+                    let supports_shader_f16 =
+                        adapter.features().contains(wgpu::Features::SHADER_F16);
+                    let selector = format!("{} {:?}", info.name, info.backend).to_ascii_lowercase();
+                    AdapterInfoSummary {
+                        index,
+                        name: info.name,
+                        backend: format!("{:?}", info.backend),
+                        device_type: format!("{:?}", info.device_type),
+                        vendor: info.vendor,
+                        device: info.device,
+                        driver: info.driver_info,
+                        supports_shader_f16,
+                        selector,
+                    }
+                })
+                .collect()
+        })
+    }
+
     pub fn new() -> Result<Self, GpuError> {
         let selector = std::env::var("EMBEDROUTE_ADAPTER").ok();
         Self::from_adapter_selector(selector.as_deref())

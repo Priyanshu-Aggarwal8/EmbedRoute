@@ -449,8 +449,33 @@ impl BertEmbedder {
         precision: WeightPrecision,
         force_cpu: bool,
     ) -> Result<Self, RouterError> {
+        Self::from_model_weights_with_adapter(
+            weights,
+            tokenizer,
+            max_seq_len,
+            model_name,
+            precision,
+            force_cpu,
+            None,
+        )
+    }
+
+    pub fn from_model_weights_with_adapter(
+        weights: ModelWeights,
+        tokenizer: Arc<dyn Tokenizer>,
+        max_seq_len: usize,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+        adapter_selector: Option<&str>,
+    ) -> Result<Self, RouterError> {
         let model_name = model_name.into();
         let stats = Arc::new(AtomicEmbedStats::default());
+        let env_selector = std::env::var("EMBEDROUTE_ADAPTER").ok();
+        let effective_selector = adapter_selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_selector.as_deref());
 
         let resolve_precision = |ctx: &GpuContext| match precision {
             WeightPrecision::F32 => "f32",
@@ -470,7 +495,7 @@ impl BertEmbedder {
                     "bert"
                 };
                 if !force_cpu
-                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
                     && let Ok(model) =
                         GpuBertModel::from_weights_with_precision(&ctx, &bert, precision)
                 {
@@ -514,7 +539,7 @@ impl BertEmbedder {
             ModelWeights::Nomic(nomic) => {
                 let dim = nomic.config.hidden_size;
                 if !force_cpu
-                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
                     && let Ok(model) =
                         GpuNomicModel::from_weights_with_precision(&ctx, &nomic, precision)
                 {
@@ -563,7 +588,7 @@ impl BertEmbedder {
                     "modernbert"
                 };
                 if !force_cpu
-                    && let Ok(ctx) = GpuContext::new()
+                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
                     && let Ok(model) =
                         GpuModernBertModel::from_weights_with_precision(&ctx, &mb, precision)
                 {
@@ -1263,6 +1288,16 @@ impl VisionEmbedder {
         precision: WeightPrecision,
         force_cpu: bool,
     ) -> Result<Self, RouterError> {
+        Self::from_vit_weights_with_adapter(weights, model_name, precision, force_cpu, None)
+    }
+
+    pub fn from_vit_weights_with_adapter(
+        weights: VitWeights,
+        model_name: impl Into<String>,
+        precision: WeightPrecision,
+        force_cpu: bool,
+        adapter_selector: Option<&str>,
+    ) -> Result<Self, RouterError> {
         let image_size = weights.config.image_size;
         let patch_size = weights.config.patch_size;
         let num_channels = weights.config.num_channels;
@@ -1282,7 +1317,15 @@ impl VisionEmbedder {
                 dim,
             });
         }
-        let ctx = Arc::new(GpuContext::new().map_err(|e| RouterError::EmbedFailed(e.to_string()))?);
+        let env_selector = std::env::var("EMBEDROUTE_ADAPTER").ok();
+        let effective_selector = adapter_selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_selector.as_deref());
+        let ctx = Arc::new(
+            GpuContext::from_adapter_selector(effective_selector)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?,
+        );
         let gpu = GpuVitModel::from_weights_with_precision(&ctx, &weights, precision)
             .map_err(|e| RouterError::EmbedFailed(e.to_string()))?;
         let precision_kind = match gpu.precision {

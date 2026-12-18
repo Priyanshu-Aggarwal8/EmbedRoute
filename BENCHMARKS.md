@@ -1,0 +1,312 @@
+# Verified Benchmarks
+
+All bare-metal and baseline GPU/CPU benchmarks for **EmbedRoute** are consolidated here.
+
+- **RTX 4050 & Intel(R) Graphics:** Measured on `main` @ `71bcbc8` (Windows `x86_64`, compiled with `cargo 1.100.1` `x86_64-pc-windows-gnu` release profile) using `BAAI/bge-small-en-v1.5` (`384`-dim) and `cargo bench -p embedroute-benches --bench kernels`.
+- **GeForce MX450 Baseline:** Historical `v4.2.0`/`v5.0.0` Vulkan reference originally recorded on `NVIDIA GeForce MX450`.
+
+---
+
+## Side-by-Side Hardware Comparison
+
+| Metric / Workload | `Intel Core 5 210H` (CPU) | `Intel(R) Graphics` (iGPU) | `NVIDIA MX450` (Baseline) | `NVIDIA RTX 4050 Laptop` (6 GB) |
+| --- | --- | --- | --- | --- |
+| **`bge-small` `batch=32` (Vulkan best)** | `12.1–18.1 vec/s` | `127.5 vec/s` (`f16_hw`, `6.42x`) | `390.5 vec/s` (`f16_hw`, `22.50x`) | **`1779.4 vec/s`** (`i8_packed`, `147.78x`) |
+| **`bge-small` `batch=32` (DX12 best)** | `12.1–22.0 vec/s` | `170.8 vec/s` (`f16_packed`, `7.71x`) | n/a | **`2066.3 vec/s`** (`f16_packed`, `162.66x`) |
+| **`bge-small` `batch=1` (Vulkan best)** | `9.5–9.7 vec/s` | `23.2 vec/s` (`f16_hw`, `43.77 ms`) | n/a | **`90.9 vec/s`** (`i8_packed`, `10.92 ms`) |
+| **`bge-small` `batch=1` (DX12 best)** | `10.1–17.3 vec/s` | `33.4 vec/s` (`f16_packed`, `27.89 ms`) | n/a | **`65.1 vec/s`** (`f32`, `15.65 ms`) |
+| **Warmed `bench 50` (`i8_packed`, Vulkan)** | — | `33.77 ms` (`29.6 vec/s`) | — | **`6.92 ms`** (`132.2 vec/s`) |
+| **Warmed `bench 50` (`i4_packed`, Vulkan)** | — | `38.69 ms` (`25.9 vec/s`) | `17.95 ms` (`65.6 vec/s`) | **`8.86 ms`** (`114.9 vec/s`) |
+| **`bench-retrieval` dense (`i8_packed`, Vulkan)** | `14.2–14.4 q/s` | `24.1 q/s` (`40.94 ms`) | — | **`96.0 q/s`** (`10.53 ms`) |
+| **`384`-dim `6L` (`seq64`, `F16Auto` kernel)** | `83.65–85.20 ms` | `23.84 ms` (`3.57x`) | `8.71 ms` (`10.3x`) | **`4.64 ms`** (`18.0x`) |
+| **`384`-dim `6L` (`batch=8`, `F16Packed`)** | `673.88–705.97 ms` | `166.82 ms` (`4.23x`) | `33.55 ms` (`21.3x`) | **`10.91 ms`** (`61.8x`) |
+| **`768`-dim `6L` (`seq64`, `I8Packed` kernel)** | `494.26–539.28 ms` | `60.71 ms` (`8.88x`) | `17.53 ms` (`31.8x`) | **`7.87 ms`** (`62.8x`) |
+| **Shared-KV FlashAttention (`seq512`, `768d`)** | `109.71–126.15 ms` | `164.97 ms` (`0.67x`) | `36.86 ms` (`4.32x`) | **`12.15 ms`** (`10.38x`) |
+| **Cosine Matrix (`4096 x 384`)** | `774.53–776.71 µs` | `1.30 ms` (`0.60x`) | `1.02 ms` (`1.14x`) | **`186.35 µs`** (`4.17x`) |
+
+---
+
+## 1. NVIDIA GeForce RTX 4050 Laptop GPU (`6 GB`, Vulkan & DX12)
+
+### Environment
+
+| Component | Measured Value |
+| --- | --- |
+| **GPU Adapter** | `NVIDIA GeForce RTX 4050 Laptop GPU` (`DiscreteGpu`, `6141 MiB` VRAM, driver `616.64`) |
+| **CPU Reference** | `Intel(R) Core(TM) 5 210H` (`8` cores / `12` logical processors) |
+| **Backends** | `wgpu` **Vulkan** (`supports_shader_f16=true`) and **DirectX 12 (`Dx12`)** (`supports_shader_f16=false`) |
+| **Checkpoint** | `BAAI/bge-small-en-v1.5` (`384`-dim, `model.safetensors` + `tokenizer.json`) |
+
+### 1.1 End-to-End Matrix — Vulkan (`embedroute-server bench-matrix 10`)
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu_f32` | `1` | `106.46` | `114.85` | `9.5` | `1.00x` | `1.00000` |
+| `cpu_f32` | `8` | `673.11` | `698.93` | `11.9` | `1.00x` | `1.00000` |
+| `cpu_f32` | `32` | `2670.98` | `2721.53` | `12.1` | `1.00x` | `1.00000` |
+| `f32` | `1` | `14.25` | `15.49` | `71.5` | `7.47x` | `1.00000` |
+| `f32` | `8` | `13.75` | `17.13` | `558.3` | `48.95x` | `1.00000` |
+| `f32` | `32` | `18.88` | `20.20` | `1689.4` | `141.48x` | `1.00000` |
+| `f16_packed` | `1` | `12.23` | `13.02` | `82.7` | `8.71x` | `1.00000` |
+| `f16_packed` | `8` | `13.06` | `13.93` | `603.9` | `51.54x` | `1.00000` |
+| `f16_packed` | `32` | `19.45` | `20.25` | `1658.4` | `137.33x` | `1.00000` |
+| `f16_hw` | `1` | `11.80` | `13.80` | `83.6` | `9.02x` | `1.00000` |
+| `f16_hw` | `8` | `13.86` | `14.74` | `583.8` | `48.57x` | `1.00000` |
+| `f16_hw` | `32` | `18.47` | `19.60` | `1740.8` | `144.59x` | `1.00000` |
+| **`i8_packed` (`4x`)** | `1` | **`10.92`** | `12.70` | **`90.9`** | **`9.75x`** | `0.99985` |
+| **`i8_packed` (`4x`)** | `8` | **`12.51`** | `13.30` | **`644.0`** | **`53.80x`** | `0.99985` |
+| **`i8_packed` (`4x`)** | **`32`** | **`18.07`** | `19.15` | **`1779.4`** | **`147.78x`** | `0.99985` |
+| `i4_packed` (`8x`) | `1` | `13.06` | `14.28` | `78.5` | `8.15x` | `0.98096` |
+| `i4_packed` (`8x`) | `8` | `13.80` | `14.44` | `582.0` | `48.77x` | `0.98096` |
+| `i4_packed` (`8x`) | `32` | `22.90` | `23.55` | `1421.6` | `116.64x` | `0.98096` |
+
+### 1.2 End-to-End Matrix — DirectX 12 (`WGPU_BACKEND=dx12`)
+
+On DX12, `wgpu` reports `supports_shader_f16=false`, so `f16_hw` falls back to `f16_packed`.
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu_f32` | `1` | `96.49` | `118.11` | `10.1` | `1.00x` | `1.00000` |
+| `cpu_f32` | `8` | `637.19` | `645.09` | `12.7` | `1.00x` | `1.00000` |
+| `cpu_f32` | `32` | `2599.24` | `2786.72` | `12.1` | `1.00x` | `1.00000` |
+| `f32` | `1` | `15.65` | `17.96` | `65.1` | `6.17x` | `1.00000` |
+| `f32` | `8` | `15.92` | `23.95` | `471.4` | `40.02x` | `1.00000` |
+| `f32` | `32` | `16.31` | `21.89` | `1823.7` | `159.32x` | `1.00000` |
+| `f16_packed` | `1` | `16.59` | `19.24` | `62.3` | `5.82x` | `1.00000` |
+| `f16_packed` | `8` | `16.07` | `16.40` | `515.0` | `39.64x` | `1.00000` |
+| `f16_packed` | `32` | `17.19` | `19.46` | `1942.7` | `151.17x` | `1.00000` |
+| `f16_packed` (`f16_hw` fallback) | `1` | `15.72` | `19.24` | `64.4` | `6.14x` | `1.00000` |
+| `f16_packed` (`f16_hw` fallback) | `8` | `15.94` | `18.48` | `506.9` | `39.97x` | `1.00000` |
+| **`f16_packed` (`f16_hw` fallback)** | **`32`** | **`15.98`** | `17.72` | **`2066.3`** | **`162.66x`** | `1.00000` |
+| `i8_packed` (`4x`) | `1` | `16.09` | `17.26` | `64.6` | `6.00x` | `0.99985` |
+| `i8_packed` (`4x`) | `8` | `15.64` | `20.24` | `512.5` | `40.73x` | `0.99985` |
+| `i8_packed` (`4x`) | `32` | `16.12` | `19.02` | `1925.3` | `161.19x` | `0.99985` |
+| `i4_packed` (`8x`) | `1` | `16.14` | `17.86` | `63.6` | `5.98x` | `0.98096` |
+| `i4_packed` (`8x`) | `8` | **`15.57`** | `18.66` | **`515.2`** | **`40.94x`** | `0.98096` |
+| `i4_packed` (`8x`) | `32` | `18.90` | `20.34` | `1762.2` | `137.56x` | `0.98096` |
+
+### 1.3 Single-Request Parity, Routing & Warmed Latency (`verify`, `eval-routes`, `bench 50`)
+
+Measured on Vulkan against [examples/routes.json](examples/routes.json) (`3` routes, `9` utterances):
+
+| Precision | Verify Cosine | Max Abs Diff | Route Accuracy | Warmed `p50` (ms) | Warmed `p95` (ms) | Single-Stream (`vec/s`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f32` (`verify`) | `1.00000` | `1.42e-7` | — | — | — | — |
+| `f16_hw` | `1.00000` | `4.91e-5` | `100%` (`9/9`, `126.86 ms`) | `8.00` | `9.51` | `121.9` |
+| **`i8_packed`** | `0.99985` | `2.63e-3` | `100%` (`9/9`, `105.81 ms`) | **`6.92`** | `9.75` | **`132.2`** |
+| `i4_packed` | `0.98264` | `3.10e-2` | `100%` (`9/9`, `114.68 ms`) | `8.86` | `9.98` | `114.9` |
+
+*(DX12 `verify` at `f32` passed with `cosine_similarity = 1.00000`, `max_abs_diff = 1.19e-7`.)*
+
+### 1.4 Retrieval Quality & Footprint (`embedroute-server bench-retrieval`, Vulkan)
+
+Default corpus (`16` documents, `8` queries, `iters=3`):
+
+| Backend | Precision | Mode | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu` | `cpu_f32` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `73.37` | `80.68` | `14.4` | `n/a` | `24.0` |
+| `cpu` | `cpu_f32` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `76.72` | `92.44` | `13.2` | `n/a` | `30.2` |
+| `cpu` | `cpu_f32` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `74.79` | `92.34` | `13.7` | `n/a` | `24.0` |
+| `gpu` | `f32` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `12.98` | `14.64` | `76.4` | `126.46` | `24.0` |
+| `gpu` | `f32` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `11.75` | `13.58` | `84.9` | `126.46` | `30.2` |
+| `gpu` | `f32` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `12.10` | `13.97` | `81.4` | `126.46` | `24.0` |
+| `gpu` | `f16_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `10.94` | `12.36` | `89.9` | `85.96` | `24.0` |
+| `gpu` | `f16_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `11.20` | `12.73` | `90.6` | `85.96` | `30.2` |
+| `gpu` | `f16_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `11.17` | `12.85` | `89.7` | `85.96` | `24.0` |
+| `gpu` | `f16_hw` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `11.14` | `12.27` | `90.9` | `85.96` | `24.0` |
+| `gpu` | `f16_hw` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `11.74` | `13.51` | `86.4` | `85.96` | `30.2` |
+| `gpu` | `f16_hw` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `11.02` | `12.52` | `91.3` | `85.96` | `24.0` |
+| `gpu` | `i8_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | **`10.53`** | `12.23` | **`96.0`** | `65.71` | `24.0` |
+| `gpu` | `i8_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `10.87` | `11.97` | `94.1` | `65.71` | `30.2` |
+| `gpu` | `i8_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `10.76` | `12.26` | `91.8` | `65.71` | `24.0` |
+| `gpu` | `i4_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.886` | `0.854` | `11.08` | `12.85` | `89.8` | **`55.59`** | `24.0` |
+| `gpu` | `i4_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.840` | `0.813` | `10.82` | `12.56` | `92.1` | **`55.59`** | `30.2` |
+| `gpu` | `i4_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `10.92` | `12.83` | `90.5` | **`55.59`** | `24.0` |
+
+### 1.5 Kernel Microbenchmarks (`cargo bench -p embedroute-benches --bench kernels`, Vulkan)
+
+| Workload | CPU golden | `wgpu` GPU | Speedup |
+| --- | --- | --- | --- |
+| `matmul_256x256` | `2.29 ms` | `1.15 ms` | `2.00x` |
+| `384`-dim `6L` (`seq64`, `F32`) | `83.65 ms` | `5.12 ms` | `16.3x` |
+| `384`-dim `6L` (`seq64`, `F16Packed`) | `83.65 ms` | `4.85 ms` | `17.3x` |
+| **`384`-dim `6L` (`seq64`, `F16Auto`)** | `83.65 ms` | **`4.64 ms`** | **`18.0x`** |
+| **`384`-dim `6L` batched (`batch=8`, `seq64`, `F16Packed`)** | `673.88 ms` | **`10.91 ms`** (`1.36 ms/item`) | **`61.8x`** |
+| `384`-dim `6L` skewed varlen (`1x128 + 7x8`, `F16Packed`) | n/a | **`6.56 ms`** | n/a |
+| `768`-dim `6L` (`seq64`, `F32`) | `494.26 ms` | `8.49 ms` | `58.2x` |
+| `768`-dim `6L` (`seq64`, `F16Packed`) | `494.26 ms` | `8.49 ms` | `58.2x` |
+| `768`-dim `6L` (`seq64`, `F16Auto`) | `494.26 ms` | `8.25 ms` | `59.9x` |
+| **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `494.26 ms` | **`7.87 ms`** | **`62.8x`** |
+| Shared-KV FlashAttention (`seq512`, `768`-dim) | `126.15 ms` | **`12.15 ms`** | **`10.38x`** |
+| Utterance matrix cosine (`4096` x `384`) | `776.71 µs` | **`186.35 µs`** | **`4.17x`** |
+| Router L1 exact cache hit | `341.14 ns` | n/a | n/a |
+| Router L2 cosine lookup (`64` routes) | `12.79 µs` | n/a | n/a |
+| Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `112.38 µs` (vs `765.46 µs` flat) | n/a | `6.81x` |
+
+### 1.6 How the RTX 4050 (6 GB) Performs
+
+1. **4.5x–5.3x faster than the MX450 baseline:** At `batch=32`, the RTX 4050 hits **`1779.4 vec/s`** (`i8_packed`) / **`1740.8 vec/s`** (`f16_hw`) on Vulkan and **`2066.3 vec/s`** (`f16_packed`) on DX12, up to `162.66x` over CPU.
+2. **Vulkan vs. DX12 trade-off:** Vulkan delivers lower single-request latency (`6.92 ms` in `bench 50`, `10.92 ms` at `batch=1`) and hardware `SHADER_F16` (`supports_shader_f16=true`), while DX12 reaches higher `batch=32` throughput (`15.98–18.90 ms` vs `18.07–22.90 ms`).
+3. **Quantization balance:** `i8_packed` trims `bge-small-en-v1.5` weights from `126.46 MB` to `65.71 MB` while hitting top Vulkan speed (`1779.4 vec/s`, `96.0 q/s` retrieval, `cos = 0.99985`, `100%` route accuracy). `i4_packed` compresses further to `55.59 MB` (`1421.6` Vulkan / `1762.2` DX12 `vec/s`, `100%` route accuracy).
+
+---
+
+## 2. Intel(R) Graphics (Integrated GPU, Vulkan & DX12)
+
+### Environment & Direct Adapter Pinning
+
+The integrated GPU is selected directly without switching Windows/BIOS display GPUs using `EMBEDROUTE_ADAPTER`:
+- `EMBEDROUTE_ADAPTER="intel(r) graphics vulkan"` (`IntegratedGpu`, `supports_shader_f16=true`)
+- `EMBEDROUTE_ADAPTER="intel(r) graphics dx12"` (`IntegratedGpu`, `supports_shader_f16=false`)
+
+| Component | Measured Value |
+| --- | --- |
+| **GPU Adapter** | `Intel(R) Graphics` (`IntegratedGpu`, driver `32.0.101.7076`) |
+| **CPU Reference** | `Intel(R) Core(TM) 5 210H` (`8` cores / `12` logical processors) |
+| **Checkpoint** | `BAAI/bge-small-en-v1.5` (`384`-dim, `model.safetensors` + `tokenizer.json`) |
+
+### 2.1 End-to-End Matrix — Vulkan (`EMBEDROUTE_ADAPTER="intel(r) graphics vulkan"`)
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu_f32` | `1` | `104.39` | `107.07` | `9.7` | `1.00x` | `1.00000` |
+| `cpu_f32` | `8` | `694.27` | `721.74` | `11.5` | `1.00x` | `1.00000` |
+| `cpu_f32` | `32` | `1614.08` | `2369.93` | `18.1` | `1.00x` | `1.00000` |
+| `f32` | `1` | `47.08` | `52.20` | `21.8` | `2.22x` | `1.00000` |
+| `f32` | `8` | `101.88` | `104.60` | `79.2` | `6.81x` | `1.00000` |
+| `f32` | `32` | `294.25` | `299.75` | `108.6` | `5.49x` | `1.00000` |
+| `f16_packed` | `1` | `46.86` | `54.30` | `21.7` | `2.23x` | `1.00000` |
+| `f16_packed` | `8` | `102.97` | `110.81` | `78.7` | `6.74x` | `1.00000` |
+| `f16_packed` | `32` | `289.38` | `290.29` | `110.7` | `5.58x` | `1.00000` |
+| **`f16_hw`** | `1` | `43.77` | `46.66` | **`23.2`** | `2.39x` | `1.00000` |
+| **`f16_hw`** | `8` | **`91.00`** | `99.06` | **`88.6`** | **`7.63x`** | `1.00000` |
+| **`f16_hw`** | **`32`** | **`251.26`** | `252.43` | **`127.5`** | **`6.42x`** | `1.00000` |
+| `i8_packed` (`4x`) | `1` | **`43.14`** | `49.73` | `23.1` | **`2.42x`** | `0.99985` |
+| `i8_packed` (`4x`) | `8` | `92.81` | `97.97` | `86.6` | `7.48x` | `0.99985` |
+| `i8_packed` (`4x`) | `32` | `276.73` | `277.69` | `115.6` | `5.83x` | `0.99985` |
+| `i4_packed` (`8x`) | `1` | `48.59` | `54.03` | `20.8` | `2.15x` | `0.98096` |
+| `i4_packed` (`8x`) | `8` | `102.92` | `112.77` | `77.8` | `6.75x` | `0.98096` |
+| `i4_packed` (`8x`) | `32` | `301.63` | `303.53` | `106.3` | `5.35x` | `0.98096` |
+
+### 2.2 End-to-End Matrix — DirectX 12 (`EMBEDROUTE_ADAPTER="intel(r) graphics dx12"`)
+
+On DX12, `wgpu` reports `supports_shader_f16=false`, so `f16_hw` falls back to `f16_packed`.
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu_f32` | `1` | `58.96` | `59.92` | `17.3` | `1.00x` | `1.00000` |
+| `cpu_f32` | `8` | `384.31` | `415.45` | `20.6` | `1.00x` | `1.00000` |
+| `cpu_f32` | `32` | `1445.44` | `1488.17` | `22.0` | `1.00x` | `1.00000` |
+| `f32` | `1` | `36.12` | `48.01` | `27.9` | `1.63x` | `1.00000` |
+| `f32` | `8` | `64.35` | `72.05` | `123.8` | `5.97x` | `1.00000` |
+| `f32` | `32` | `195.37` | `197.53` | `163.9` | `7.40x` | `1.00000` |
+| **`f16_packed`** | `1` | **`27.89`** | `42.23` | **`33.4`** | **`2.11x`** | `1.00000` |
+| **`f16_packed`** | `8` | `62.94` | `71.12` | **`126.3`** | `6.11x` | `1.00000` |
+| **`f16_packed`** | **`32`** | **`187.43`** | `188.25` | **`170.8`** | **`7.71x`** | `1.00000` |
+| `f16_packed` (`f16_hw` fallback) | `1` | `28.76` | `40.60` | `33.3` | `2.05x` | `1.00000` |
+| `f16_packed` (`f16_hw` fallback) | `8` | **`62.61`** | `71.26` | `124.7` | **`6.14x`** | `1.00000` |
+| `f16_packed` (`f16_hw` fallback) | `32` | `189.26` | `189.99` | `169.3` | `7.64x` | `1.00000` |
+| `i8_packed` (`4x`) | `1` | `31.98` | `33.10` | `31.3` | `1.84x` | `0.99985` |
+| `i8_packed` (`4x`) | `8` | `62.78` | `71.27` | `125.2` | `6.12x` | `0.99985` |
+| `i8_packed` (`4x`) | `32` | `188.50` | `190.04` | `169.7` | `7.67x` | `0.99985` |
+| `i4_packed` (`8x`) | `1` | `35.04` | `43.22` | `29.0` | `1.68x` | `0.98096` |
+| `i4_packed` (`8x`) | `8` | `66.37` | `74.95` | `120.0` | `5.79x` | `0.98096` |
+| `i4_packed` (`8x`) | `32` | `197.07` | `198.28` | `162.3` | `7.33x` | `0.98096` |
+
+### 2.3 Single-Request Parity, Routing & Warmed Latency (`verify`, `eval-routes`, `bench 50`)
+
+Measured on Vulkan against [examples/routes.json](examples/routes.json) (`3` routes, `9` utterances):
+
+| Precision | Verify Cosine | Max Abs Diff | Route Accuracy | Warmed `p50` (ms) | Warmed `p95` (ms) | Single-Stream (`vec/s`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f32` (`verify`) | `1.00000` | `1.49e-7` | — | — | — | — |
+| `f16_hw` | `1.00000` | `5.26e-5` | `100%` (`9/9`, `384.92 ms`) | `37.17` | `38.91` | `26.9` |
+| **`i8_packed`** | `0.99985` | `2.63e-3` | `100%` (`9/9`, `356.52 ms`) | **`33.77`** | `35.00` | **`29.6`** |
+| `i4_packed` | `0.98264` | `3.10e-2` | `100%` (`9/9`, `430.86 ms`) | `38.69` | `40.43` | `25.9` |
+
+*(DX12 `verify` at `f32` passed with `cosine_similarity = 1.00000`, `max_abs_diff = 1.12e-7`.)*
+
+### 2.4 Retrieval Quality & Footprint (`embedroute-server bench-retrieval`, Vulkan)
+
+Default corpus (`16` documents, `8` queries, `iters=3`):
+
+| Backend | Precision | Mode | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu` | `cpu_f32` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `70.44` | `88.52` | `14.2` | `n/a` | `24.0` |
+| `cpu` | `cpu_f32` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `71.79` | `86.96` | `13.7` | `n/a` | `30.2` |
+| `cpu` | `cpu_f32` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `64.08` | `73.04` | `16.3` | `n/a` | `24.0` |
+| `gpu` | `f32` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `45.43` | `54.46` | `21.9` | `126.46` | `24.0` |
+| `gpu` | `f32` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `45.70` | `55.32` | `21.9` | `126.46` | `30.2` |
+| `gpu` | `f32` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `43.73` | `53.88` | `22.2` | `126.46` | `24.0` |
+| `gpu` | `f16_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `46.55` | `49.52` | `21.9` | `85.96` | `24.0` |
+| `gpu` | `f16_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `42.42` | `53.71` | `22.1` | `85.96` | `30.2` |
+| `gpu` | `f16_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `40.76` | `52.44` | `23.2` | `85.96` | `24.0` |
+| `gpu` | `f16_hw` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `45.20` | `51.98` | `22.3` | `85.96` | `24.0` |
+| `gpu` | `f16_hw` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `46.63` | `50.78` | `21.4` | `85.96` | `30.2` |
+| `gpu` | `f16_hw` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `43.04` | `50.35` | `22.8` | `85.96` | `24.0` |
+| `gpu` | `i8_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | **`40.94`** | `51.23` | **`24.1`** | `65.71` | `24.0` |
+| `gpu` | `i8_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `45.49` | `49.58` | `22.9` | `65.71` | `30.2` |
+| `gpu` | `i8_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `42.98` | `50.01` | `23.3` | `65.71` | `24.0` |
+| `gpu` | `i4_packed` | `dense` | `0.500` | `0.938` | `1.000` | `0.886` | `0.854` | `44.39` | `50.28` | `22.4` | **`55.59`** | `24.0` |
+| `gpu` | `i4_packed` | `ivf(c=4,p=2)` | `0.500` | `0.875` | `0.938` | `0.840` | `0.813` | `44.61` | `51.04` | `22.1` | **`55.59`** | `30.2` |
+| `gpu` | `i4_packed` | `hybrid(a=0.35)` | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `43.23` | `50.30` | `22.5` | **`55.59`** | `24.0` |
+
+### 2.5 Kernel Microbenchmarks (`cargo bench -p embedroute-benches --bench kernels`, Vulkan)
+
+| Workload | CPU golden | `wgpu` GPU | Speedup |
+| --- | --- | --- | --- |
+| `matmul_256x256` | `1.28 ms` | `4.34 ms` | `0.30x` (CPU faster) |
+| `384`-dim `6L` (`seq64`, `F32`) | `85.20 ms` | `28.71 ms` | `2.97x` |
+| `384`-dim `6L` (`seq64`, `F16Packed`) | `85.20 ms` | `28.60 ms` | `2.98x` |
+| **`384`-dim `6L` (`seq64`, `F16Auto`)** | `85.20 ms` | **`23.84 ms`** | **`3.57x`** |
+| `384`-dim `6L` batched (`batch=8`, `seq64`, `F16Packed`) | `705.97 ms` | `166.82 ms` (`20.85 ms/item`) | `4.23x` |
+| `384`-dim `6L` skewed varlen (`1x128 + 7x8`, `F16Packed`) | n/a | `78.99 ms` | n/a |
+| `768`-dim `6L` (`seq64`, `F32`) | `539.28 ms` | `70.21 ms` | `7.68x` |
+| `768`-dim `6L` (`seq64`, `F16Packed`) | `539.28 ms` | `65.85 ms` | `8.19x` |
+| **`768`-dim `6L` (`seq64`, `F16Auto`)** | `539.28 ms` | **`59.38 ms`** | **`9.08x`** |
+| `768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed) | `539.28 ms` | `60.71 ms` | `8.88x` |
+| Shared-KV FlashAttention (`seq512`, `768`-dim) | `109.71 ms` | `164.97 ms` | `0.67x` (CPU faster) |
+| Utterance matrix cosine (`4096` x `384`) | `774.53 µs` | `1.30 ms` | `0.60x` (CPU faster) |
+| Router L1 exact cache hit | `314.41 ns` | n/a | n/a |
+| Router L2 cosine lookup (`64` routes) | `12.62 µs` | n/a | n/a |
+| Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `110.20 µs` (vs `773.69 µs` flat) | n/a | `7.02x` |
+
+### 2.6 How the Intel(R) Graphics Integrated GPU Performs
+
+1. **DX12 beats Vulkan by ~34% on Intel(R) Graphics:** On integrated graphics, DX12 reaches **`170.8 vec/s`** (`187.43 ms` p50, **`7.71x`** vs CPU) at `batch=32` (`f16_packed`) and **`27.89 ms`** at `batch=1`, versus `127.5 vec/s` (`f16_hw`) and `43.77 ms` on Vulkan.
+2. **Solid speedup over CPU on batched transformer workloads:** Despite sharing system RAM with the CPU, the iGPU delivers `5.35x–7.71x` speedup on `bge-small-en-v1.5` (`batch=32`) and **`9.08x`** on `768`-dim `6L` (`59.38 ms` vs `539.28 ms` CPU).
+3. **Small/single-dispatch kernels favor CPU or discrete GPU:** Tiny `256x256` matmul (`4.34 ms` iGPU vs `1.28 ms` CPU), `4096 x 384` cosine scoring (`1.30 ms` iGPU vs `774.53 µs` CPU), and `seq512` tiled-KV attention (`164.97 ms` iGPU vs `109.71 ms` CPU) are slower on the iGPU due to shared memory bandwidth and dispatch overhead.
+
+---
+
+## 3. NVIDIA GeForce MX450 (Historical Reference Baseline, Vulkan)
+
+Measured end-to-end via `embedroute-server bench-matrix 10` on **`BAAI/bge-small-en-v1.5`** (`384`-dim) and **`NVIDIA GeForce MX450` (Vulkan)**:
+
+| Precision | Batch | p50 (ms) | p95 (ms) | Throughput (vec/s) | vs CPU | Cos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu_f32` | `32` | `1841.52` | `1861.54` | `17.4` | `1.00x` | `1.00000` |
+| `f32` | `32` | `96.13` | `96.38` | `333.5` | `19.16x` | `1.00000` |
+| `f16_packed` | `32` | `95.23` | `96.68` | `335.6` | `19.34x` | `1.00000` |
+| **`f16_hw`** | **`32`** | **`81.86`** | **`82.65`** | **`390.5`** | **`22.50x`** | **`1.00000`** |
+| `i8_packed` (`4x`) | `32` | `93.80` | `94.41` | `341.6` | `19.63x` | `0.99985` |
+| `i4_packed` (`8x`) | `32` | `97.67` | `98.33` | `328.0` | `18.86x` | `0.98096` |
+
+Kernel-level microbenchmarks (`cargo bench -p embedroute-benches --bench kernels`) on **`NVIDIA GeForce MX450` (Vulkan)**:
+
+| Workload | CPU golden | `wgpu` GPU | Speedup |
+| --- | --- | --- | --- |
+| `384`-dim `6L` (`seq64`, `F32`) | `89.52 ms` | `8.46 ms` | `10.6x` |
+| `384`-dim `6L` (`seq64`, `F16Packed`) | `89.52 ms` | `8.65 ms` | `10.3x` |
+| `384`-dim `6L` (`seq64`, `F16Auto`) | `89.52 ms` | `8.71 ms` | `10.3x` |
+| `384`-dim `6L` batched (`batch=8`, `seq64`, `F16Packed`) | `714.10 ms` | `33.55 ms` (`4.19 ms/item`) | `21.3x` |
+| `768`-dim `6L` (`seq64`, `F32`) | `556.57 ms` | `18.38 ms` | `30.3x` |
+| `768`-dim `6L` (`seq64`, `F16Packed`) | `556.57 ms` | `18.20 ms` | `30.6x` |
+| `768`-dim `6L` (`seq64`, `F16Auto`) | `556.57 ms` | `17.96 ms` | `31.0x` |
+| **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `556.57 ms` | **`17.53 ms`** | **`31.8x`** |
+| **`384`-dim `6L` real `bge-small-en-v1.5` (`i4_packed` `8x` compressed)** | `cos = 0.9826` vs CPU | **`17.95 ms` (`p50`) / `65.6 vec/s`** | `100%` route accuracy |
+| Shared-KV FlashAttention (`seq512`, `768`-dim) | `159.12 ms` | `36.86 ms` | `4.32x` |
+| Utterance matrix cosine (`4096` x `384`) | `1.16 ms` | `1.02 ms` | `1.14x` |
+| Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
+| Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
+| Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `169.04 µs` (vs `1.15 ms` flat) | n/a | `6.82x` |

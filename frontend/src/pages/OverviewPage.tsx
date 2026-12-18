@@ -376,7 +376,7 @@ export function OverviewPage() {
           backgroundColor: 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 84%, transparent)',
           borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
         }}
-        className="er-lando-reveal relative overflow-hidden rounded-3xl border p-6 backdrop-blur-xl sm:p-8"
+        className="er-lando-reveal relative overflow-hidden rounded-3xl border p-4 backdrop-blur-xl sm:p-8"
       >
         {/* Topographic Contour Lines Watermark SVG (Lando aesthetic) */}
         <svg
@@ -474,7 +474,7 @@ export function OverviewPage() {
                   style={{ color: 'var(--md-sys-color-on-surface)' }}
                 />
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div
                     className="inline-flex rounded-xl border p-0.5 font-mono text-[10px]"
                     style={{
@@ -538,7 +538,7 @@ export function OverviewPage() {
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <Link
                     to="/pipeline"
                     className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold hover:underline"
@@ -597,11 +597,11 @@ export function OverviewPage() {
                   }}
                   className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 font-mono text-[11px]"
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Badge tone="ok" className="chamfer-corner-sm">
                       {embedPreview.dim}D L2 VECTOR
                     </Badge>
-                    <span className="opacity-80">[{embedPreview.head}, ...]</span>
+                    <span className="truncate opacity-80">[{embedPreview.head}, ...]</span>
                   </div>
                   <span style={{ color: 'var(--md-sys-color-primary)' }} className="font-bold">
                     {embedPreview.tokens} tok · {formatMs(embedPreview.latencyMs)}
@@ -756,7 +756,7 @@ export function OverviewPage() {
                 className={idx % 2 === 1 ? 'lg:mt-7' : ''}
               >
                 <MagicBentoCard
-                  className={`chamfer-tile flex h-56 flex-col justify-between p-5 ${
+                  className={`chamfer-tile flex min-h-56 flex-col justify-between p-5 ${
                     isRun ? 'ring-1 ring-[var(--md-sys-color-primary)]' : ''
                   }`}
                 >
@@ -927,7 +927,7 @@ export function OverviewPage() {
                         ? 'color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent)'
                         : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
                     }}
-                    className="chamfer-tile flex h-32 flex-col justify-between rounded-2xl border p-3.5 transition-transform duration-200 group-hover:-translate-y-0.5"
+                    className="chamfer-tile flex min-h-32 flex-col justify-between rounded-2xl border p-3.5 transition-transform duration-200 group-hover:-translate-y-0.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span
@@ -988,7 +988,7 @@ export function OverviewPage() {
           />
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           {[
             {
               code: '01 // PIPELINE',
@@ -1011,7 +1011,7 @@ export function OverviewPage() {
               to: '/benchmarks',
               lead: 'HARDWARE',
               tail: 'benchmarks.',
-              desc: 'Measure GPU vs CPU vec/s and cosine parity across batch sizes.',
+              desc: 'Live Task Manager-style GPU monitor, benchmarks, and verified baseline graphs.',
               Icon: BenchmarksIcon,
             },
           ].map(({ code, to, lead, tail, desc, Icon }) => (

@@ -58,13 +58,13 @@ export function ThemeToggleSwitch({
           : 'linear-gradient(135deg, #161D38 0%, #273469 100%)',
         borderColor: isLight ? '#4DB6AC' : '#4F74FF',
       }}
-      className="m3-interactive relative inline-flex h-9 w-[124px] shrink-0 cursor-pointer items-center rounded-full border p-1 transition-all duration-300"
+      className="m3-interactive relative inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-1 transition-all duration-300 sm:w-[124px] sm:justify-start"
     >
       <md-ripple />
       <span
         aria-hidden="true"
         className={cn(
-          'pointer-events-none absolute inset-y-0 flex items-center font-mono text-[10px] font-semibold tracking-tight transition-opacity duration-200',
+          'pointer-events-none absolute inset-y-0 hidden items-center font-mono text-[10px] font-semibold tracking-tight transition-opacity duration-200 sm:flex',
           isLight ? 'left-3 text-white' : 'right-3 text-slate-200',
         )}
       >
@@ -74,12 +74,14 @@ export function ThemeToggleSwitch({
       <span
         aria-hidden="true"
         style={{
-          transform: isLight ? 'translateX(86px)' : 'translateX(0px)',
           transitionTimingFunction: 'cubic-bezier(0.34, 1.56, 0.64, 1)',
           backgroundColor: isLight ? '#FFFBEB' : '#B8C4FF',
           color: isLight ? '#B45309' : '#142778',
         }}
-        className="relative z-1 grid h-7 w-7 place-items-center rounded-full shadow-md transition-transform duration-300"
+        className={cn(
+          'relative z-1 grid h-7 w-7 place-items-center rounded-full shadow-md transition-transform duration-300',
+          isLight ? 'sm:translate-x-[86px]' : 'sm:translate-x-0',
+        )}
       >
         {isLight ? <LightModeIcon className="h-4 w-4" /> : <DarkModeIcon className="h-4 w-4" />}
       </span>

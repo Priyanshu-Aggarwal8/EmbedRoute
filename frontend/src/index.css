@@ -52,14 +52,22 @@
     --md-ext-warn: #f8bd6f;
     --md-ext-warn-container: #633f00;
     --md-ext-on-warn-container: #ffddb4;
+    --er-series-1: var(--md-sys-color-primary);
+    --er-series-2: color-mix(in srgb, var(--md-sys-color-primary) 58%, var(--md-sys-color-secondary));
+    --er-series-3: var(--md-ext-success);
+    --er-series-4: color-mix(in srgb, var(--md-ext-success) 62%, var(--md-sys-color-primary));
+    --er-series-5: var(--md-ext-warn);
+    --er-series-6: var(--md-sys-color-tertiary);
   }
 
   html {
     scrollbar-gutter: stable;
+    overflow-x: clip;
   }
 
   body {
     margin: 0;
+    overflow-x: clip;
     font-family: var(--font-sans);
     background-color: var(--md-sys-color-background);
     color: var(--md-sys-color-on-surface);

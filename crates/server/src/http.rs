@@ -417,6 +417,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/studio/catalog", get(studio_catalog))
+        .route("/v1/studio/gpu-status", get(studio_gpu_status))
         .route(
             "/v1/studio/downloads",
             get(studio_downloads).post(studio_start_download),
@@ -1954,6 +1955,8 @@ struct StudioBenchRequest {
     max_seq_len: Option<usize>,
     #[serde(default)]
     include_cpu: Option<bool>,
+    #[serde(default)]
+    adapter: Option<String>,
 }
 
 async fn studio_bench(
@@ -1982,7 +1985,13 @@ async fn studio_bench(
         .unwrap_or_else(|| vec![1, 8]);
     let iters = req.iters.unwrap_or(5).clamp(1, 50);
     let include_cpu = req.include_cpu.unwrap_or(true);
+    let adapter_override = req.adapter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let base_cfg = state.base_config.clone();
+    let force_cpu = if adapter_override.is_some() {
+        Some(false)
+    } else {
+        base_cfg.as_deref().map(|c| c.force_cpu)
+    };
     let spec = ModelEntrySpec {
         id: model_name.clone(),
         model_path: req.model_path,
@@ -1992,7 +2001,8 @@ async fn studio_bench(
         precision: None,
         pooling: None,
         max_seq_len: req.max_seq_len,
-        force_cpu: base_cfg.as_deref().map(|c| c.force_cpu),
+        force_cpu,
+        adapter: adapter_override,
     };
 
     let report = run_guarded(&state, async move {
@@ -2059,6 +2069,8 @@ struct StudioRetrievalBenchRequest {
     max_seq_len: Option<usize>,
     #[serde(default)]
     include_cpu: Option<bool>,
+    #[serde(default)]
+    adapter: Option<String>,
 }
 
 async fn studio_bench_retrieval(
@@ -2090,7 +2102,13 @@ async fn studio_bench_retrieval(
     let corpus = req.corpus.unwrap_or_else(crate::default_retrieval_corpus);
     let iters = req.iters.unwrap_or(3).clamp(1, 20);
     let include_cpu = req.include_cpu.unwrap_or(true);
+    let adapter_override = req.adapter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let base_cfg = state.base_config.clone();
+    let force_cpu = if adapter_override.is_some() {
+        Some(false)
+    } else {
+        base_cfg.as_deref().map(|c| c.force_cpu)
+    };
     let spec = ModelEntrySpec {
         id: model_name.clone(),
         model_path: req.model_path,
@@ -2100,7 +2118,8 @@ async fn studio_bench_retrieval(
         precision: None,
         pooling: None,
         max_seq_len: req.max_seq_len,
-        force_cpu: base_cfg.as_deref().map(|c| c.force_cpu),
+        force_cpu,
+        adapter: adapter_override,
     };
 
     let report = run_guarded(&state, async move {
@@ -2239,6 +2258,33 @@ async fn studio_spa_fallback(uri: axum::http::Uri) -> Response {
     Html(web_assets::INDEX_HTML).into_response()
 }
 
+async fn studio_gpu_status(
+    State(state): State<AppState>,
+) -> Result<Json<crate::gpu_telemetry::GpuStatusResponse>, (StatusCode, Json<ErrorBody>)> {
+    let active_adapter = state.embedder.adapter_name().to_string();
+    let active_backend = state.embedder.backend_kind().to_string();
+    let active_precision = state.embedder.precision_kind().to_string();
+    let loaded_models = state.registry.details();
+    let status = tokio::task::spawn_blocking(move || {
+        crate::gpu_telemetry::collect_gpu_status(
+            active_adapter,
+            active_backend,
+            active_precision,
+            loaded_models,
+        )
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    Ok(Json(status))
+}
+
 async fn studio_catalog(State(state): State<AppState>) -> Json<serde_json::Value> {
     let mut on_disk = Vec::new();
     let models_dir = state.downloads.models_root();
@@ -2366,6 +2412,7 @@ async fn studio_verify(
         pooling: None,
         max_seq_len: req.max_seq_len,
         force_cpu: Some(true),
+        adapter: None,
     };
     let gpu_spec = ModelEntrySpec {
         id: "verify-gpu".to_string(),
@@ -2402,6 +2449,7 @@ async fn studio_verify(
                         config_path: cpu_spec.config_path.clone(),
                         precision: Some("f32".to_string()),
                         force_cpu: Some(true),
+                        adapter: None,
                     })?;
                     let gpu = build_vision_embedder_from_spec(&VisionEntrySpec {
                         id: "verify-gpu".to_string(),
@@ -2409,6 +2457,7 @@ async fn studio_verify(
                         config_path: gpu_spec.config_path.clone(),
                         precision: Some(precision_str.clone()),
                         force_cpu: Some(false),
+                        adapter: None,
                     })?;
                     let pixels = deterministic_vision_pixels(cpu.num_channels(), cpu.image_size());
                     let expected = cpu

@@ -5,6 +5,8 @@ import {
   ChatCompletionsResponseSchema,
   EmbeddingsResponseSchema,
   type EmbeddingsResponse,
+  GpuStatusResponseSchema,
+  type GpuStatusResponse,
   HealthResponseSchema,
   type HealthResponse,
   type HfDownloadJob,
@@ -18,6 +20,8 @@ import {
   RerankResponseSchema,
   type RerankResponse,
   ReloadRoutesResponseSchema,
+  RetrievalBenchmarkReportSchema,
+  type RetrievalBenchmarkReport,
   RouteDecisionSchema,
   type RouteDecision,
   SseChunkSchema,
@@ -240,6 +244,11 @@ export async function reloadRoutesManifest(
   return data;
 }
 
+export async function fetchGpuStatus(apiKey?: string): Promise<GpuStatusResponse> {
+  const { data } = await requestJson('/v1/studio/gpu-status', GpuStatusResponseSchema, { apiKey });
+  return data;
+}
+
 export async function runBenchmarkMatrix(
   payload: {
     model_path: string;
@@ -248,10 +257,29 @@ export async function runBenchmarkMatrix(
     iters: number;
     max_seq_len: number;
     include_cpu: boolean;
+    adapter?: string;
   },
   apiKey?: string,
 ): Promise<{ data: BenchmarkReport; latencyMs: number }> {
   return requestJson('/v1/studio/bench', BenchmarkReportSchema, {
+    method: 'POST',
+    body: payload,
+    apiKey,
+  });
+}
+
+export async function runRetrievalBenchmark(
+  payload: {
+    model_path: string;
+    precisions: PrecisionChoice[];
+    iters: number;
+    max_seq_len: number;
+    include_cpu: boolean;
+    adapter?: string;
+  },
+  apiKey?: string,
+): Promise<{ data: RetrievalBenchmarkReport; latencyMs: number }> {
+  return requestJson('/v1/studio/bench-retrieval', RetrievalBenchmarkReportSchema, {
     method: 'POST',
     body: payload,
     apiKey,

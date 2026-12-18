@@ -22,6 +22,7 @@ function ConsoleRoutes() {
         <Route path="/router" element={<Navigate to="/pipeline" replace />} />
         <Route path="/vision" element={<VisionPage />} />
         <Route path="/benchmarks" element={<BenchmarksPage />} />
+        <Route path="/benchmark-lab" element={<Navigate to="/benchmarks" replace />} />
         <Route path="/activity" element={<ActivityPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

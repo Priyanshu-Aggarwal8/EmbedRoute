@@ -12,7 +12,7 @@ pub mod speculative;
 pub mod vit;
 
 pub use bert::{GpuBertModel, WeightPrecision};
-pub use context::GpuContext;
+pub use context::{AdapterInfoSummary, GpuContext};
 pub use decoder::{DecodeActiveSlot, GpuCausalDecoder};
 pub use error::GpuError;
 pub use kernels::argmax::argmax_vocab_gpu;

@@ -95,7 +95,7 @@ export function PageHeader({
           {description}
         </p>
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:shrink-0">{actions}</div>}
     </div>
   );
 }
@@ -324,7 +324,7 @@ export function PrecisionPicker({
 }) {
   return (
     <div
-      className="grid grid-cols-5 gap-1.5"
+      className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-5"
       role="radiogroup"
       aria-label="Target weight precision"
     >
