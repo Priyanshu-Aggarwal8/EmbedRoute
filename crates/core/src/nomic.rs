@@ -225,6 +225,38 @@ impl NomicWeights {
         })
     }
 
+    pub fn weight_bytes(&self) -> usize {
+        let top = self.word_embeddings.as_slice().len()
+            + self.token_type_embeddings.as_slice().len()
+            + self.emb_ln_gamma.as_slice().len()
+            + self.emb_ln_beta.as_slice().len();
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                l.w_q.as_slice().len()
+                    + l.b_q.as_slice().len()
+                    + l.w_k.as_slice().len()
+                    + l.b_k.as_slice().len()
+                    + l.w_v.as_slice().len()
+                    + l.b_v.as_slice().len()
+                    + l.w_o.as_slice().len()
+                    + l.b_o.as_slice().len()
+                    + l.attn_ln_gamma.as_slice().len()
+                    + l.attn_ln_beta.as_slice().len()
+                    + l.w_gate.as_slice().len()
+                    + l.b_gate.as_slice().len()
+                    + l.w_up.as_slice().len()
+                    + l.b_up.as_slice().len()
+                    + l.w_down.as_slice().len()
+                    + l.b_down.as_slice().len()
+                    + l.ffn_ln_gamma.as_slice().len()
+                    + l.ffn_ln_beta.as_slice().len()
+            })
+            .sum();
+        (top + layers) * std::mem::size_of::<f32>()
+    }
+
     pub fn forward_cpu(
         &self,
         input_ids: &[u32],
@@ -503,5 +535,35 @@ mod tests {
         assert_eq!(emb.len(), 16);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn weight_bytes_matches_exact_f32_buffer_count() {
+        let cfg = NomicConfig {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            max_seq_len: 32,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            rope_theta: 10_000.0,
+            pooling: PoolingStrategy::Mean,
+        };
+        let bytes = synthetic_nomic_safetensors(&cfg);
+        let weights = NomicWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+        let h = 16;
+        let inter = 32;
+        let emb_elems = 32 * h + 2 * h + 2 * h;
+        let layer_elems = 4 * h * h + 3 * inter * h + 9 * h + 2 * inter;
+        let expected_elems = emb_elems + 2 * layer_elems;
+        assert_eq!(expected_elems, 6112);
+        assert_eq!(
+            weights.weight_bytes(),
+            expected_elems * std::mem::size_of::<f32>()
+        );
+        assert!(weights.weight_bytes() > 0);
     }
 }

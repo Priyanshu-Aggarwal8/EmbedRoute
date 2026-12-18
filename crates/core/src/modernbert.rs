@@ -545,6 +545,35 @@ impl ModernBertWeights {
         })
     }
 
+    pub fn weight_bytes(&self) -> usize {
+        let top = self.word_embeddings.as_slice().len()
+            + self.final_norm_w.as_slice().len()
+            + self.lm_head_w.as_ref().map_or(0, |t| t.as_slice().len());
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                l.attn_norm_w.as_slice().len()
+                    + l.w_q.as_slice().len()
+                    + l.b_q.as_slice().len()
+                    + l.w_k.as_slice().len()
+                    + l.b_k.as_slice().len()
+                    + l.w_v.as_slice().len()
+                    + l.b_v.as_slice().len()
+                    + l.w_o.as_slice().len()
+                    + l.b_o.as_slice().len()
+                    + l.ffn_norm_w.as_slice().len()
+                    + l.w_gate.as_slice().len()
+                    + l.b_gate.as_slice().len()
+                    + l.w_up.as_slice().len()
+                    + l.b_up.as_slice().len()
+                    + l.w_down.as_slice().len()
+                    + l.b_down.as_slice().len()
+            })
+            .sum();
+        (top + layers) * std::mem::size_of::<f32>()
+    }
+
     pub fn effective_lm_head(&self) -> Result<Tensor, CoreError> {
         if let Some(w) = &self.lm_head_w {
             return Ok(w.clone());
@@ -890,5 +919,43 @@ pub(crate) mod tests {
             );
             assert!(pick == 1 || pick == 2, "top_k=2 picked {pick}");
         }
+    }
+
+    #[test]
+    fn weight_bytes_matches_exact_f32_buffer_count() {
+        let cfg = ModernBertConfig {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: 32,
+            max_seq_len: 16,
+            norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            pooling: PoolingStrategy::LastToken,
+            is_causal: true,
+        };
+        let bytes = build_synthetic_modernbert_safetensors(&cfg);
+        let mut weights = ModernBertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+        let h = 16;
+        let kv_h = 8;
+        let inter = 32;
+        let top_elems = 32 * h + h;
+        let layer_elems = 2 * h * h + 2 * kv_h * h + 3 * inter * h + 5 * h + 2 * kv_h + 2 * inter;
+        let expected_elems = top_elems + 2 * layer_elems;
+        assert_eq!(expected_elems, 5456);
+        assert_eq!(
+            weights.weight_bytes(),
+            expected_elems * std::mem::size_of::<f32>()
+        );
+        assert!(weights.weight_bytes() > 0);
+
+        weights.lm_head_w = Some(Tensor::zeros(TensorShape::new(vec![h, 32]).unwrap()));
+        assert_eq!(
+            weights.weight_bytes(),
+            (expected_elems + h * 32) * std::mem::size_of::<f32>()
+        );
     }
 }

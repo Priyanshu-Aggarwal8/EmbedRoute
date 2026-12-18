@@ -220,6 +220,37 @@ impl BertWeights {
         })
     }
 
+    pub fn weight_bytes(&self) -> usize {
+        let top = self.word_embeddings.as_slice().len()
+            + self.position_embeddings.as_slice().len()
+            + self.token_type_embeddings.as_slice().len()
+            + self.emb_ln_gamma.as_slice().len()
+            + self.emb_ln_beta.as_slice().len();
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                l.w_q.as_slice().len()
+                    + l.b_q.as_slice().len()
+                    + l.w_k.as_slice().len()
+                    + l.b_k.as_slice().len()
+                    + l.w_v.as_slice().len()
+                    + l.b_v.as_slice().len()
+                    + l.w_o.as_slice().len()
+                    + l.b_o.as_slice().len()
+                    + l.attn_ln_gamma.as_slice().len()
+                    + l.attn_ln_beta.as_slice().len()
+                    + l.w_1.as_slice().len()
+                    + l.b_1.as_slice().len()
+                    + l.w_2.as_slice().len()
+                    + l.b_2.as_slice().len()
+                    + l.ffn_ln_gamma.as_slice().len()
+                    + l.ffn_ln_beta.as_slice().len()
+            })
+            .sum();
+        (top + layers) * std::mem::size_of::<f32>()
+    }
+
     pub fn forward_cpu(
         &self,
         input_ids: &[u32],
@@ -802,5 +833,35 @@ mod tests {
         let norm: f32 = shifted_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
         assert!(roberta.forward_cpu(&[2; 17], &[1; 17]).is_err());
+    }
+
+    #[test]
+    fn weight_bytes_matches_exact_f32_buffer_count() {
+        let cfg = BertConfig {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            max_position_embeddings: 16,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pooling: PoolingStrategy::Mean,
+            position_offset: 0,
+        };
+        let bytes = build_synthetic_bert_safetensors(&cfg);
+        let weights = BertWeights::from_safetensors_bytes(&bytes, cfg).unwrap();
+
+        let h = 16;
+        let inter = 32;
+        let emb_elems = 32 * h + 16 * h + 2 * h + 2 * h;
+        let layer_elems = 4 * h * h + 2 * h * inter + 9 * h + inter;
+        let expected_elems = emb_elems + 2 * layer_elems;
+        assert_eq!(expected_elems, 5280);
+        assert_eq!(
+            weights.weight_bytes(),
+            expected_elems * std::mem::size_of::<f32>()
+        );
+        assert!(weights.weight_bytes() > 0);
     }
 }

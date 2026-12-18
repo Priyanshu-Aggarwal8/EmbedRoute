@@ -585,6 +585,43 @@ impl VitWeights {
             .map_or(self.config.hidden_size, |p| p.shape().dims()[1])
     }
 
+    pub fn weight_bytes(&self) -> usize {
+        let opt_tensor_len = |t: &Option<Tensor>| t.as_ref().map_or(0, |x| x.as_slice().len());
+        let top = self.patch_proj_weight.as_slice().len()
+            + self.patch_proj_bias.as_slice().len()
+            + self.cls_token.as_ref().map_or(0, Vec::len)
+            + self.pos_embedding.as_slice().len()
+            + opt_tensor_len(&self.pre_ln_weight)
+            + opt_tensor_len(&self.pre_ln_bias)
+            + self.post_ln_weight.as_slice().len()
+            + self.post_ln_bias.as_slice().len()
+            + opt_tensor_len(&self.proj_weight)
+            + opt_tensor_len(&self.proj_bias);
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                l.ln1_weight.as_slice().len()
+                    + l.ln1_bias.as_slice().len()
+                    + l.q_weight.as_slice().len()
+                    + l.q_bias.as_slice().len()
+                    + l.k_weight.as_slice().len()
+                    + l.k_bias.as_slice().len()
+                    + l.v_weight.as_slice().len()
+                    + l.v_bias.as_slice().len()
+                    + l.o_weight.as_slice().len()
+                    + l.o_bias.as_slice().len()
+                    + l.ln2_weight.as_slice().len()
+                    + l.ln2_bias.as_slice().len()
+                    + l.fc1_weight.as_slice().len()
+                    + l.fc1_bias.as_slice().len()
+                    + l.fc2_weight.as_slice().len()
+                    + l.fc2_bias.as_slice().len()
+            })
+            .sum();
+        (top + layers) * std::mem::size_of::<f32>()
+    }
+
     pub fn forward_image_cpu(&self, image_chw: &[f32]) -> Result<Vec<f32>, CoreError> {
         let patches = extract_patches_im2col_cpu(
             image_chw,
@@ -831,7 +868,7 @@ mod tests {
             );
         }
         let st_bytes = serialize(&map, None).unwrap();
-        let weights = VitWeights::from_safetensors_bytes(&st_bytes, cfg).unwrap();
+        let mut weights = VitWeights::from_safetensors_bytes(&st_bytes, cfg).unwrap();
         assert_eq!(weights.output_dim(), 8);
 
         let img: Vec<f32> = (0..3 * 8 * 8).map(|i| ((i % 23) as f32) * 0.05).collect();
@@ -839,6 +876,33 @@ mod tests {
         assert_eq!(emb.len(), 8);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+
+        let h = 16;
+        let inter = 32;
+        let patch_dim = 3 * 4 * 4;
+        let emb_elems = h * patch_dim + h + h + 5 * h;
+        let layer_elems = 4 * h * h + 2 * h * inter + 9 * h + inter;
+        let tail_elems = 2 * h + 8 * h;
+        let expected_elems = emb_elems + layer_elems + tail_elems;
+        assert_eq!(expected_elems, 3264);
+        assert_eq!(
+            weights.weight_bytes(),
+            expected_elems * std::mem::size_of::<f32>()
+        );
+        assert!(weights.weight_bytes() > 0);
+
+        weights.pre_ln_weight = Some(Tensor::zeros(TensorShape::new(vec![h]).unwrap()));
+        weights.pre_ln_bias = Some(Tensor::zeros(TensorShape::new(vec![h]).unwrap()));
+        weights.proj_bias = Some(Tensor::zeros(TensorShape::new(vec![8]).unwrap()));
+        assert_eq!(
+            weights.weight_bytes(),
+            (expected_elems + 2 * h + 8) * std::mem::size_of::<f32>()
+        );
+        weights.cls_token = None;
+        assert_eq!(
+            weights.weight_bytes(),
+            (expected_elems + h + 8) * std::mem::size_of::<f32>()
+        );
     }
 
     #[test]
