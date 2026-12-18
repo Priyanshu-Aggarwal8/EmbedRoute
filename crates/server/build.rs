@@ -46,7 +46,13 @@ fn mime_for(path: &str) -> &'static str {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let dist_dir = manifest_dir.join("../../frontend/dist");
+    let workspace_dist = manifest_dir.join("../../frontend/dist");
+    let bundled_dist = manifest_dir.join("web_dist");
+    let dist_dir = if workspace_dist.join("index.html").is_file() {
+        workspace_dist
+    } else {
+        bundled_dist
+    };
     println!("cargo:rerun-if-changed={}", dist_dir.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -55,17 +61,17 @@ fn main() {
     let mut files = Vec::new();
     collect_files(&dist_dir, &dist_dir, &mut files);
 
-    let index_path = files
-        .iter()
-        .find(|(k, _)| k == "index.html")
-        .map(|(_, p)| p.clone())
-        .expect("frontend/dist/index.html missing; run `npm run build` inside frontend/");
-
     let mut code = String::new();
-    let index_literal = index_path.to_string_lossy().replace('\\', "/");
-    code.push_str(&format!(
-        "pub const INDEX_HTML: &str = include_str!(\"{index_literal}\");\n\n"
-    ));
+    if let Some((_, index_path)) = files.iter().find(|(k, _)| k == "index.html") {
+        let index_literal = index_path.to_string_lossy().replace('\\', "/");
+        code.push_str(&format!(
+            "pub const INDEX_HTML: &str = include_str!(\"{index_literal}\");\n\n"
+        ));
+    } else {
+        code.push_str(
+            "pub const INDEX_HTML: &str = \"<!doctype html><html><body><h1>EmbedRoute API Server</h1><p>API endpoints are active under /v1/*. Build frontend/dist for the Studio UI.</p></body></html>\";\n\n",
+        );
+    }
     code.push_str("pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n");
     code.push_str("    match path {\n");
     for (web_path, disk_path) in &files {

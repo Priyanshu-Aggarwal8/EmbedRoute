@@ -2,7 +2,7 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
-## [Unreleased]
+## [5.1.0] - 2026-12-18
 - **Durable Generation-Fenced Routing (`RouteStore` + `POST /v1/routes/mutate`):** Added `write_atomic` (temp file + `sync_all` + rename) for `save_index` and route snapshots, typed `Generation(u64)`, `RouteMutation` (`Upsert`/`Delete`), `RouteRecord::Tombstone`, cache purging on rebuild, `MatrixScorerFactory` GPU cosine scorer attachment (`>= 64` utterances), `EMBEDROUTE_ROUTE_STATE_PATH` startup seeding/recovery, and generation-fenced `POST /v1/routes/reload` returning `embed_ms` separately from `accept_to_visible_ms`.
 - **Retrieval Quality & Memory Benchmark Harness (`bench-retrieval` + `POST /v1/studio/bench-retrieval`):** Added `crates/router/src/eval.rs` (`Recall@1/5/10`, `NDCG@10`, `MRR`, latency, throughput, `index_bytes`, Linux `VmRSS`), `BertEmbedder::weight_bytes()` for `BertGpu`, and verified `bge-small-en-v1.5` Vulkan telemetry (`i4_packed` `55.59 MB` weights vs `126.46 MB` `f32`; `hybrid(a=0.35)` lifted `Recall@1` `0.500 -> 0.688` and `NDCG@10` `0.893 -> 0.966`).
 - **Windows DX12 CI Job & FXC `X3663` Shader Fix:** Added `test-windows-dx12` (`windows-latest`, `WGPU_BACKEND=dx12`, `RUST_TEST_THREADS=1`) in `.github/workflows/ci.yml` and replaced `tid`-bounded loops with uniform iteration bounds in `attention.wgsl` and `attention_varlen.wgsl`, taking local DX12 differential tests from `22/41` passing to `41/41` passing.
