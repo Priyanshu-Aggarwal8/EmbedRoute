@@ -35,9 +35,9 @@ import {
   BenchmarksIcon,
   CancelCircleIcon,
   CheckCircleIcon,
+  LayersIcon,
+  ModelsIcon,
   PlayIcon,
-  PlaygroundIcon,
-  RouterIcon,
   SendIcon,
   VerifyIcon,
 } from '@/components/ui/Icons';
@@ -340,17 +340,17 @@ export function OverviewPage() {
       meta: `${m.arch.toUpperCase()} · ${m.dim}D`,
       status: m.is_default ? 'ACTIVE DEFAULT' : 'LOADED VRAM',
       active: true,
-      to: '/playground',
+      to: '/pipeline',
     }));
 
     for (const d of modelsOnDisk) {
       if (blades.some((b) => b.id === d.name)) continue;
       blades.push({
         id: d.name,
-        meta: `${d.format.toUpperCase()} · ${d.size_mb.toFixed(0)} MB`,
+        meta: `${d.kind.toUpperCase()} · ${d.size_mb.toFixed(0)} MB`,
         status: 'READY ON DISK',
         active: true,
-        to: '/models',
+        to: d.kind === 'vision' ? '/vision' : '/models',
       });
     }
 
@@ -538,14 +538,24 @@ export function OverviewPage() {
                     </button>
                   ))}
                 </div>
-                <Link
-                  to="/hub"
-                  className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold hover:underline"
-                  style={{ color: 'var(--md-sys-color-primary)' }}
-                >
-                  <span>Model Hub</span>
-                  <ArrowOutwardIcon className="h-3.5 w-3.5" />
-                </Link>
+                <div className="flex items-center gap-3">
+                  <Link
+                    to="/pipeline"
+                    className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold hover:underline"
+                    style={{ color: 'var(--md-sys-color-primary)' }}
+                  >
+                    <span>Pipeline Studio</span>
+                    <ArrowOutwardIcon className="h-3.5 w-3.5" />
+                  </Link>
+                  <Link
+                    to="/hub"
+                    className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold opacity-80 hover:underline"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    <span>Model Hub</span>
+                    <ArrowOutwardIcon className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
               </div>
 
               {lastProbe && (
@@ -981,20 +991,20 @@ export function OverviewPage() {
         <div className="grid gap-4 sm:grid-cols-3">
           {[
             {
-              code: '01 // LAB',
-              to: '/playground',
-              lead: 'INFERENCE',
-              tail: 'playground.',
-              desc: 'Batch embeddings, ColBERT MaxSim rerank & streaming SSE chat.',
-              Icon: PlaygroundIcon,
+              code: '01 // PIPELINE',
+              to: '/pipeline',
+              lead: 'PIPELINE',
+              tail: 'studio.',
+              desc: 'Single-screen input, GPU embeddings, routing, model dispatch & generation.',
+              Icon: LayersIcon,
             },
             {
-              code: '02 // ROUTING',
-              to: '/router',
-              lead: 'SEMANTIC',
-              tail: 'router.',
-              desc: 'Hot-reload intent policies and inspect HNSW top-k scores.',
-              Icon: RouterIcon,
+              code: '02 // WEIGHTS',
+              to: '/models',
+              lead: 'MODELS &',
+              tail: 'quantize.',
+              desc: 'Load SafeTensors/GGUF models, pack f16/i8/i4 weights, and verify parity.',
+              Icon: ModelsIcon,
             },
             {
               code: '03 // TELEMETRY',

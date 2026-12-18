@@ -7,8 +7,7 @@ import { HubPage } from '@/pages/HubPage';
 import { LandingPage } from '@/pages/LandingPage';
 import { ModelsPage } from '@/pages/ModelsPage';
 import { OverviewPage } from '@/pages/OverviewPage';
-import { PlaygroundPage } from '@/pages/PlaygroundPage';
-import { RouterPage } from '@/pages/RouterPage';
+import { PipelinePage } from '@/pages/PipelinePage';
 import { VisionPage } from '@/pages/VisionPage';
 
 function ConsoleRoutes() {
@@ -18,8 +17,9 @@ function ConsoleRoutes() {
         <Route path="/dashboard" element={<OverviewPage />} />
         <Route path="/hub" element={<HubPage />} />
         <Route path="/models" element={<ModelsPage />} />
-        <Route path="/playground/*" element={<PlaygroundPage />} />
-        <Route path="/router" element={<RouterPage />} />
+        <Route path="/pipeline" element={<PipelinePage />} />
+        <Route path="/playground/*" element={<Navigate to="/pipeline" replace />} />
+        <Route path="/router" element={<Navigate to="/pipeline" replace />} />
         <Route path="/vision" element={<VisionPage />} />
         <Route path="/benchmarks" element={<BenchmarksPage />} />
         <Route path="/activity" element={<ActivityPage />} />

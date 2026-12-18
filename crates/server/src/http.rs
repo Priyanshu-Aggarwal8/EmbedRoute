@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -24,8 +24,8 @@ use crate::web_assets;
 use crate::{
     HotRouter, ModelEntrySpec, ModelRegistry, RoutesManifest, ServerConfig, ServerRuntime,
     VisionEntrySpec, VisionRegistry, apply_matryoshka, build_embedder_from_spec,
-    build_router_from_manifest, build_vision_embedder_from_spec, encode_f32_base64,
-    run_benchmark_matrix, verify_bearer,
+    build_router_from_manifest, build_vision_embedder_from_spec, deterministic_vision_pixels,
+    encode_f32_base64, inspect_checkpoint_arch, run_benchmark_matrix, verify_bearer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -418,7 +418,10 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/{id}", delete(unload_model))
         .route("/v1/embeddings", post(embeddings))
-        .route("/v1/embeddings/image", post(image_embeddings))
+        .route(
+            "/v1/embeddings/image",
+            post(image_embeddings).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/v1/vision/models", get(vision_models))
         .route("/v1/vision/load", post(load_vision_model))
         .route("/v1/rerank", post(rerank))
@@ -464,11 +467,77 @@ fn attach_audit_and_cors(res: &mut Response, state: &AppState, req_id: &str) {
     }
 }
 
+fn extract_error_summary(bytes: &[u8]) -> String {
+    let raw = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("message"))
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).trim().to_string());
+    let mut out: String = raw.chars().take(240).collect();
+    if raw.chars().count() > 240 {
+        out.push_str("...");
+    }
+    if out.is_empty() {
+        "empty error response".to_string()
+    } else {
+        out
+    }
+}
+
+struct HttpErrorRecord<'a> {
+    kind: &'a str,
+    req_id: &'a str,
+    method: &'a str,
+    path: &'a str,
+    status: StatusCode,
+    latency_ms: f64,
+    summary: &'a str,
+}
+
+fn log_and_record_http_error(state: &AppState, rec: &HttpErrorRecord<'_>) {
+    if rec.status.is_server_error() {
+        tracing::error!(
+            request_id = %rec.req_id,
+            method = %rec.method,
+            path = %rec.path,
+            status = rec.status.as_u16(),
+            latency_ms = rec.latency_ms,
+            error = %rec.summary,
+            "http request failed"
+        );
+    } else {
+        tracing::warn!(
+            request_id = %rec.req_id,
+            method = %rec.method,
+            path = %rec.path,
+            status = rec.status.as_u16(),
+            latency_ms = rec.latency_ms,
+            error = %rec.summary,
+            "http request rejected"
+        );
+    }
+    if rec.path.starts_with("/v1/") {
+        state.tasks.record(
+            rec.kind,
+            state.embedder.model_name(),
+            state.embedder.precision_kind(),
+            rec.status.as_u16(),
+            rec.latency_ms,
+            format!("{} {}: {}", rec.method, rec.path, rec.summary),
+        );
+    }
+}
+
 async fn request_context_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let start = Instant::now();
     let req_id_name = HeaderName::from_static("x-request-id");
     let req_id = req
         .headers()
@@ -485,6 +554,7 @@ async fn request_context_middleware(
         return res;
     }
 
+    let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     if path.starts_with("/v1/")
         && state.runtime.api_key.is_some()
@@ -495,6 +565,18 @@ async fn request_context_middleware(
                 .and_then(|v| v.to_str().ok()),
         )
     {
+        log_and_record_http_error(
+            &state,
+            &HttpErrorRecord {
+                kind: "unauthorized",
+                req_id: &req_id,
+                method: &method,
+                path: &path,
+                status: StatusCode::UNAUTHORIZED,
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                summary: "unauthorized",
+            },
+        );
         let mut res = (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -511,13 +593,17 @@ async fn request_context_middleware(
         && let Some(limiter) = &state.runtime.rate_limiter
         && !limiter.allow()
     {
-        state.tasks.record(
-            "rate_limited",
-            state.embedder.model_name(),
-            state.embedder.precision_kind(),
-            429,
-            0.0,
-            format!("rate limit exceeded on {path}"),
+        log_and_record_http_error(
+            &state,
+            &HttpErrorRecord {
+                kind: "rate_limited",
+                req_id: &req_id,
+                method: &method,
+                path: &path,
+                status: StatusCode::TOO_MANY_REQUESTS,
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                summary: "rate limit exceeded",
+            },
         );
         let mut res = (
             StatusCode::TOO_MANY_REQUESTS,
@@ -532,6 +618,45 @@ async fn request_context_middleware(
     }
 
     let mut res = next.run(req).await;
+    let status = res.status();
+    if status.is_client_error() || status.is_server_error() {
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let (parts, body) = res.into_parts();
+        res = match axum::body::to_bytes(body, 64 * 1024).await {
+            Ok(bytes) => {
+                let summary = extract_error_summary(&bytes);
+                log_and_record_http_error(
+                    &state,
+                    &HttpErrorRecord {
+                        kind: "error",
+                        req_id: &req_id,
+                        method: &method,
+                        path: &path,
+                        status,
+                        latency_ms,
+                        summary: &summary,
+                    },
+                );
+                Response::from_parts(parts, Body::from(bytes))
+            }
+            Err(err) => {
+                let summary = format!("error body read truncated: {err}");
+                log_and_record_http_error(
+                    &state,
+                    &HttpErrorRecord {
+                        kind: "error",
+                        req_id: &req_id,
+                        method: &method,
+                        path: &path,
+                        status,
+                        latency_ms,
+                        summary: &summary,
+                    },
+                );
+                Response::from_parts(parts, Body::empty())
+            }
+        };
+    }
     attach_audit_and_cors(&mut res, &state, &req_id);
     res
 }
@@ -1510,6 +1635,8 @@ struct DiscoveredModel {
     name: String,
     model_path: String,
     format: String,
+    kind: &'static str,
+    arch: String,
     size_mb: f64,
 }
 
@@ -1834,10 +1961,13 @@ fn scan_model_dir(dir: &std::path::Path, depth: usize, out: &mut Vec<DiscoveredM
                         .unwrap_or("checkpoint")
                 })
                 .to_string();
+            let (kind, arch) = inspect_checkpoint_arch(&path, None, None);
             out.push(DiscoveredModel {
                 name,
                 model_path: path.to_string_lossy().into_owned(),
                 format: ext.unwrap_or_default(),
+                kind,
+                arch,
                 size_mb: (meta.len() as f64) / (1024.0 * 1024.0),
             });
         }
@@ -2015,16 +2145,6 @@ async fn studio_verify(
     let (arch, actual_prec, dim, adapter, backend, cos_sim, diff, min_cos) =
         run_guarded(&state, async move {
             tokio::task::spawn_blocking(move || {
-                let cpu = build_embedder_from_spec(base_cfg.as_deref(), &cpu_spec)?;
-                let gpu = build_embedder_from_spec(base_cfg.as_deref(), &gpu_spec)?;
-                let expected = cpu
-                    .embed(&prompt)
-                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-                let actual = gpu
-                    .embed(&prompt)
-                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-                let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
-                let diff = max_abs_diff(&expected, &actual)?;
                 let min_cos = if precision_str.eq_ignore_ascii_case("i4")
                     || precision_str.eq_ignore_ascii_case("i4_packed")
                 {
@@ -2036,6 +2156,60 @@ async fn studio_verify(
                 } else {
                     0.999_f32
                 };
+
+                let is_vision = inspect_checkpoint_arch(
+                    &cpu_spec.model_path,
+                    cpu_spec.config_path.as_deref(),
+                    cpu_spec.arch.as_deref(),
+                )
+                .0 == "vision";
+
+                if is_vision {
+                    let cpu = build_vision_embedder_from_spec(&VisionEntrySpec {
+                        id: "verify-cpu".to_string(),
+                        model_path: cpu_spec.model_path.clone(),
+                        config_path: cpu_spec.config_path.clone(),
+                        precision: Some("f32".to_string()),
+                        force_cpu: Some(true),
+                    })?;
+                    let gpu = build_vision_embedder_from_spec(&VisionEntrySpec {
+                        id: "verify-gpu".to_string(),
+                        model_path: gpu_spec.model_path.clone(),
+                        config_path: gpu_spec.config_path.clone(),
+                        precision: Some(precision_str.clone()),
+                        force_cpu: Some(false),
+                    })?;
+                    let pixels = deterministic_vision_pixels(cpu.num_channels(), cpu.image_size());
+                    let expected = cpu
+                        .embed_image(&pixels)
+                        .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                    let actual = gpu
+                        .embed_image(&pixels)
+                        .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                    let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+                    let diff = max_abs_diff(&expected, &actual)?;
+                    return Ok::<_, crate::ServerError>((
+                        gpu.arch_kind(),
+                        gpu.precision_kind(),
+                        gpu.output_dim(),
+                        gpu.adapter_name().to_string(),
+                        "gpu",
+                        cos_sim,
+                        diff,
+                        min_cos,
+                    ));
+                }
+
+                let cpu = build_embedder_from_spec(base_cfg.as_deref(), &cpu_spec)?;
+                let gpu = build_embedder_from_spec(base_cfg.as_deref(), &gpu_spec)?;
+                let expected = cpu
+                    .embed(&prompt)
+                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                let actual = gpu
+                    .embed(&prompt)
+                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+                let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+                let diff = max_abs_diff(&expected, &actual)?;
                 Ok::<_, crate::ServerError>((
                     gpu.arch_kind(),
                     gpu.precision_kind(),

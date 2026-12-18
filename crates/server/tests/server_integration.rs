@@ -1989,6 +1989,28 @@ async fn vision_encoder_load_and_image_embeddings_work() {
     let gpu_vec = parsed.data[0].embedding.as_floats().unwrap();
     assert!(max_abs_diff(&expected, gpu_vec).unwrap() <= 1e-4);
 
+    // Ensure /v1/embeddings/image accepts >2 MiB JSON bodies (e.g. 224x224 ViT RGB payloads)
+    // rather than failing with 413 PAYLOAD_TOO_LARGE from Axum's default 2 MiB extractor limit.
+    let large_body = serde_json::json!({
+        "model": "mini-clip",
+        "pixels": vec![0.123_456_7_f32; 3 * 224 * 224]
+    })
+    .to_string();
+    assert!(large_body.len() > 2 * 1024 * 1024);
+    let large_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings/image")
+                .header("content-type", "application/json")
+                .body(Body::from(large_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(large_res.status(), StatusCode::BAD_REQUEST);
+
     let tasks_res = app
         .oneshot(
             Request::builder()
@@ -2004,7 +2026,111 @@ async fn vision_encoder_load_and_image_embeddings_work() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tasks_json["tasks"][0]["kind"], "image_embeddings");
+    assert_eq!(tasks_json["tasks"][0]["kind"], "error");
+    assert_eq!(tasks_json["tasks"][0]["status"], 400);
+    assert_eq!(tasks_json["tasks"][1]["kind"], "image_embeddings");
+
+    // Re-create a fresh router instance with same ViT files to verify studio bench/verify/text-load rejection
+    let (router2, default_embedder2) = test_components();
+    let app2 = build_http_router(AppState::new(router2, default_embedder2));
+
+    let verify_res = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/studio/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model_path": model_path,
+                        "config_path": cfg_path,
+                        "precision": "f16"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_res.status(), StatusCode::OK);
+    let verify_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(verify_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(verify_json["arch"], "vit");
+    assert_eq!(verify_json["passed"], true);
+
+    let bench_res = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/studio/bench")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model_path": model_path,
+                        "config_path": cfg_path,
+                        "precisions": ["f32", "f16"],
+                        "batch_sizes": [1],
+                        "iters": 1,
+                        "include_cpu": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench_res.status(), StatusCode::OK);
+    let bench_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(bench_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bench_rows = bench_json["rows"].as_array().unwrap();
+    assert_eq!(bench_rows.len(), 3);
+    assert!(
+        bench_rows
+            .iter()
+            .all(|r| r["cosine_similarity"].as_f64().unwrap() > 0.999)
+    );
+
+    let text_load_res = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "wrong-lane",
+                        "model_path": model_path,
+                        "config_path": cfg_path
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_load_res.status(), StatusCode::BAD_REQUEST);
+    let text_load_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(text_load_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        text_load_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("vision architecture")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -2280,4 +2406,64 @@ async fn studio_hf_download_manager_fetches_and_exposes_catalog_presets() {
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn failing_v1_request_preserves_body_and_records_task_audit() {
+    let (router, embedder) = test_components();
+    let state = AppState::new(router, embedder);
+    let app = build_http_router(state);
+
+    let err_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("content-type", "application/json")
+                .header("x-request-id", "err-audit-check")
+                .body(Body::from(
+                    r#"{"id":"bad","model_path":"D:/does/not/exist/model.safetensors"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(err_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_res.headers().get("x-request-id").unwrap(),
+        "err-audit-check"
+    );
+    let err_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(err_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(err_json["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let tasks_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tasks_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(tasks_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let recorded = tasks_json["tasks"].as_array().unwrap();
+    assert!(recorded.iter().any(|t| {
+        t["kind"] == "error"
+            && t["status"] == 400
+            && t["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("POST /v1/models/load"))
+    }));
 }

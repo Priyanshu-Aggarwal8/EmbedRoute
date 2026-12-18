@@ -17,6 +17,8 @@ export const DiscoveredModelSchema = z.object({
   name: z.string(),
   model_path: z.string(),
   format: z.string(),
+  kind: z.enum(['text', 'vision']).optional().default('text'),
+  arch: z.string().optional().default('bert'),
   size_mb: z.number(),
 });
 export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
@@ -260,6 +262,7 @@ export const RouteManifestEntrySchema = z.object({
 });
 
 export const RouteManifestSchema = z.object({
+  fallback_route: z.string().optional(),
   threshold: z.number().optional(),
   routes: z.array(RouteManifestEntrySchema).optional().default([]),
 });

@@ -1,5 +1,4 @@
 import { useId, useState } from 'react';
-import { cn } from '@/lib/utils';
 
 export interface SplinePoint {
   readonly label: string;
@@ -308,100 +307,6 @@ export function DualSplineAreaChart({
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-export function CompactSparklineChart({
-  values,
-  badgeText,
-  accentHex,
-  ariaLabel,
-  className,
-}: {
-  readonly values: readonly number[];
-  readonly badgeText: string;
-  readonly accentHex: string;
-  readonly ariaLabel: string;
-  readonly className?: string;
-}) {
-  const uid = useId().replace(/:/g, '');
-  const safeVals = values.length >= 2 ? values : [0.3, 0.55, 0.42, 0.78, 0.65];
-  const minV = Math.min(...safeVals);
-  const maxV = Math.max(...safeVals);
-  const span = Math.max(maxV - minV, 0.001);
-
-  const W = 180;
-  const H = 74;
-  const padX = 8;
-  const padT = 26;
-  const baselineY = H - 6;
-  const plotH = baselineY - padT;
-
-  const coords: Coord[] = safeVals.map((v, i) => ({
-    x: padX + (i / (safeVals.length - 1)) * (W - padX * 2),
-    y: baselineY - ((v - minV) / span) * plotH * 0.85 - plotH * 0.08,
-  }));
-
-  const focusIdx = Math.max(1, coords.length - 2);
-  const focus = coords[focusIdx] ?? coords[coords.length - 1]!;
-  const { linePath, areaPath } = buildCatmullRomPaths(coords, baselineY, 0.24);
-  const badgeLeftPct = Math.min(72, Math.max(24, (focus.x / W) * 100));
-
-  return (
-    <div className={cn('relative h-[74px] w-full select-none', className)}>
-      <span
-        style={{
-          left: `${badgeLeftPct}%`,
-          top: '2px',
-          transform: 'translateX(-50%)',
-          backgroundColor: accentHex,
-          color: '#FFFFFF',
-        }}
-        className="pointer-events-none absolute z-10 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shadow-sm"
-      >
-        {badgeText}
-      </span>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="h-full w-full overflow-visible"
-        role="img"
-        aria-label={ariaLabel}
-      >
-        <defs>
-          <linearGradient id={`${uid}-spark`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={accentHex} stopOpacity="0.34" />
-            <stop offset="100%" stopColor={accentHex} stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path d={areaPath} fill={`url(#${uid}-spark)`} />
-        <path
-          d={linePath}
-          fill="none"
-          stroke={accentHex}
-          strokeWidth="2.2"
-          strokeLinecap="round"
-        />
-        <line
-          x1={focus.x}
-          x2={focus.x}
-          y1={focus.y}
-          y2={baselineY}
-          stroke={accentHex}
-          strokeOpacity="0.35"
-          strokeWidth="1.2"
-          strokeDasharray="2 3"
-        />
-        <circle cx={focus.x} cy={focus.y} r="6.5" fill={accentHex} fillOpacity="0.22" />
-        <circle
-          cx={focus.x}
-          cy={focus.y}
-          r="3.5"
-          fill="var(--md-sys-color-surface-container-low)"
-          stroke={accentHex}
-          strokeWidth="2.2"
-        />
-      </svg>
     </div>
   );
 }

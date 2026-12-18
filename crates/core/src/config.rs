@@ -45,6 +45,8 @@ struct HfRawConfig {
     rope_theta: Option<f32>,
     rotary_emb_base: Option<f32>,
     pad_token_id: Option<usize>,
+    #[serde(rename = "_name_or_path")]
+    name_or_path: Option<String>,
 }
 
 impl ModelConfig {
@@ -70,8 +72,14 @@ impl ModelConfig {
         path: impl AsRef<Path>,
         pooling_override: Option<PoolingStrategy>,
     ) -> Result<Self, CoreError> {
+        let path = path.as_ref();
         let json = std::fs::read_to_string(path)?;
-        Self::from_hf_config_str(&json, pooling_override)
+        let detected = if pooling_override.is_none() {
+            detect_sentence_transformers_pooling(path)
+        } else {
+            None
+        };
+        Self::from_hf_config_str(&json, pooling_override.or(detected))
     }
 
     pub fn from_hf_config_str(
@@ -201,6 +209,9 @@ impl ModelConfig {
             Ok(Self::Bert(cfg))
         } else {
             let defaults = BertConfig::bge_small_en_v1_5();
+            let inferred_pooling = pooling_override
+                .or_else(|| infer_bert_pooling_from_name(raw.name_or_path.as_deref()))
+                .unwrap_or(defaults.pooling);
             let cfg = BertConfig {
                 vocab_size: raw.vocab_size.unwrap_or(defaults.vocab_size),
                 hidden_size,
@@ -210,7 +221,7 @@ impl ModelConfig {
                 max_position_embeddings: max_positions.unwrap_or(defaults.max_position_embeddings),
                 type_vocab_size: type_vocab_size.unwrap_or(defaults.type_vocab_size),
                 layer_norm_eps: layer_norm_eps.unwrap_or(defaults.layer_norm_eps),
-                pooling: pooling_override.unwrap_or(defaults.pooling),
+                pooling: inferred_pooling,
                 position_offset: 0,
             };
             cfg.validate()?;
@@ -243,6 +254,57 @@ impl ModelWeights {
                 ModernBertWeights::from_safetensors_file(path, cfg)?,
             ))),
         }
+    }
+}
+
+fn infer_bert_pooling_from_name(name_or_path: Option<&str>) -> Option<PoolingStrategy> {
+    let lower = name_or_path?.to_ascii_lowercase();
+    if [
+        "minilm",
+        "sentence-transformers",
+        "multi-qa-",
+        "paraphrase-",
+        "mpnet",
+        "e5-",
+        "gte-",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        Some(PoolingStrategy::Mean)
+    } else {
+        None
+    }
+}
+
+fn detect_sentence_transformers_pooling(config_path: &Path) -> Option<PoolingStrategy> {
+    let pooling_path = config_path.parent()?.join("1_Pooling").join("config.json");
+    let raw = std::fs::read_to_string(pooling_path).ok()?;
+    parse_sentence_transformers_pooling_str(&raw)
+}
+
+fn parse_sentence_transformers_pooling_str(json: &str) -> Option<PoolingStrategy> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    if let Some(mode) = val.get("pooling_mode").and_then(|v| v.as_str()) {
+        return match mode.to_ascii_lowercase().as_str() {
+            "mean" | "mean_sqrt_len_tokens" | "weightedmean" => Some(PoolingStrategy::Mean),
+            "cls" => Some(PoolingStrategy::Cls),
+            "lasttoken" | "last_token" => Some(PoolingStrategy::LastToken),
+            _ => None,
+        };
+    }
+    let bool_true = |key: &str| val.get(key).and_then(|v| v.as_bool()) == Some(true);
+    if bool_true("pooling_mode_mean_tokens")
+        || bool_true("pooling_mode_mean_sqrt_len_tokens")
+        || bool_true("pooling_mode_weightedmean_tokens")
+    {
+        Some(PoolingStrategy::Mean)
+    } else if bool_true("pooling_mode_cls_token") {
+        Some(PoolingStrategy::Cls)
+    } else if bool_true("pooling_mode_lasttoken") {
+        Some(PoolingStrategy::LastToken)
+    } else {
+        None
     }
 }
 
@@ -374,5 +436,58 @@ mod tests {
         assert!(qwen_cfg.is_causal);
         assert_eq!(qwen_cfg.num_kv_heads, 2);
         assert_eq!(qwen_cfg.pooling, PoolingStrategy::LastToken);
+    }
+
+    #[test]
+    fn infers_mean_pooling_from_name_or_path_and_1_pooling_config() {
+        let minilm_json = r#"{
+            "_name_or_path": "nreimers/MiniLM-L6-H384-uncased",
+            "model_type": "bert",
+            "vocab_size": 30522,
+            "hidden_size": 384,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 12,
+            "intermediate_size": 1536,
+            "max_position_embeddings": 512,
+            "type_vocab_size": 2,
+            "layer_norm_eps": 1e-12
+        }"#;
+        let parsed = ModelConfig::from_hf_config_str(minilm_json, None).unwrap();
+        let ModelConfig::Bert(cfg) = parsed else {
+            panic!("expected BertConfig");
+        };
+        assert_eq!(cfg.pooling, PoolingStrategy::Mean);
+
+        let dir = std::env::temp_dir().join("embedroute_pooling_cfg_test");
+        let pooling_dir = dir.join("1_Pooling");
+        std::fs::create_dir_all(&pooling_dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"bert","vocab_size":30522,"hidden_size":384,"num_hidden_layers":6,"num_attention_heads":12,"intermediate_size":1536}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pooling_dir.join("config.json"),
+            r#"{"word_embedding_dimension":384,"pooling_mode_cls_token":false,"pooling_mode_mean_tokens":true}"#,
+        )
+        .unwrap();
+        let from_file = ModelConfig::from_hf_config_file(dir.join("config.json"), None).unwrap();
+        let ModelConfig::Bert(file_cfg) = from_file else {
+            panic!("expected BertConfig");
+        };
+        assert_eq!(file_cfg.pooling, PoolingStrategy::Mean);
+
+        std::fs::write(
+            pooling_dir.join("config.json"),
+            r#"{"pooling_mode":"lasttoken"}"#,
+        )
+        .unwrap();
+        let v5_file = ModelConfig::from_hf_config_file(dir.join("config.json"), None).unwrap();
+        let ModelConfig::Bert(v5_cfg) = v5_file else {
+            panic!("expected BertConfig");
+        };
+        assert_eq!(v5_cfg.pooling, PoolingStrategy::LastToken);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

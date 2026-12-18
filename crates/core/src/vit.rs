@@ -206,6 +206,32 @@ fn load_linear_transposed(
     transpose_2d_cpu(&raw)
 }
 
+fn load_tensor_any_shape(
+    st: &SafeTensors<'_>,
+    candidates: &[&str],
+    shapes: &[&[usize]],
+    logical_name: &str,
+) -> Result<Tensor, CoreError> {
+    let mut last_err: Option<CoreError> = None;
+    for &name in candidates {
+        if let Ok(view) = st.tensor(name) {
+            for &shape in shapes {
+                if view.shape() == shape {
+                    return load_tensor(st, &[name], shape);
+                }
+            }
+            last_err = Some(CoreError::WeightLoad {
+                name: name.to_string(),
+                reason: format!("expected one of shapes {shapes:?}, got {:?}", view.shape()),
+            });
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::WeightLoad {
+        name: logical_name.to_string(),
+        reason: format!("missing {logical_name} tensor"),
+    }))
+}
+
 fn load_patch_projection_weight(
     st: &SafeTensors<'_>,
     candidates: &[&str],
@@ -271,52 +297,34 @@ impl VitWeights {
         .unwrap_or_else(|| Tensor::zeros(TensorShape::new(vec![h]).unwrap()));
 
         let cls_token = if config.use_cls_token {
-            let t = load_tensor_optional(
+            let t = load_tensor_any_shape(
                 &st,
                 &[
                     "vision_model.embeddings.class_embedding",
                     "vit.embeddings.cls_token",
                     "embeddings.class_embedding",
+                    "embeddings.cls_token",
                 ],
-                &[h],
-            )?
-            .or_else(|| {
-                load_tensor_optional(
-                    &st,
-                    &["vit.embeddings.cls_token", "embeddings.cls_token"],
-                    &[1, 1, h],
-                )
-                .ok()
-                .flatten()
-            })
-            .ok_or_else(|| CoreError::WeightLoad {
-                name: "class_embedding".to_string(),
-                reason: "missing class_embedding / cls_token tensor".to_string(),
-            })?;
+                &[&[h], &[1, 1, h]],
+                "class_embedding",
+            )?;
             Some(t.into_vec())
         } else {
             None
         };
 
-        let pos_embedding = load_tensor_optional(
+        let raw_pos = load_tensor_any_shape(
             &st,
             &[
                 "vision_model.embeddings.position_embedding.weight",
                 "vit.embeddings.position_embeddings",
                 "embeddings.position_embedding.weight",
+                "embeddings.position_embeddings",
             ],
-            &[seq, h],
-        )?
-        .or_else(|| {
-            load_tensor_optional(&st, &["vit.embeddings.position_embeddings"], &[1, seq, h])
-                .ok()
-                .flatten()
-                .and_then(|t| Tensor::new(t.into_vec(), TensorShape::new(vec![seq, h]).ok()?).ok())
-        })
-        .ok_or_else(|| CoreError::WeightLoad {
-            name: "position_embedding".to_string(),
-            reason: "missing vision position_embedding tensor".to_string(),
-        })?;
+            &[&[seq, h], &[1, seq, h]],
+            "position_embedding",
+        )?;
+        let pos_embedding = Tensor::new(raw_pos.into_vec(), TensorShape::new(vec![seq, h])?)?;
 
         let pre_ln_weight = load_tensor_optional(
             &st,
@@ -829,6 +837,118 @@ mod tests {
         let img: Vec<f32> = (0..3 * 8 * 8).map(|i| ((i % 23) as f32) * 0.05).collect();
         let emb = weights.forward_image_cpu(&img).unwrap();
         assert_eq!(emb.len(), 8);
+        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn loads_hf_vit_prefixed_tensors_with_batched_cls_and_position_embeddings() {
+        let cfg = VitConfig {
+            image_size: 8,
+            patch_size: 4,
+            num_channels: 3,
+            hidden_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            layer_norm_eps: 1e-12,
+            use_cls_token: true,
+            pooling: PoolingStrategy::Cls,
+        };
+        let fill = |shape: Vec<usize>, seed: f32| -> (Vec<usize>, Vec<f32>) {
+            let n: usize = shape.iter().product();
+            let v = (0..n)
+                .map(|i| (((i % 13) as f32) - 6.0) * 0.025 + seed)
+                .collect();
+            (shape, v)
+        };
+
+        let mut raw: Vec<(&str, Vec<usize>, Vec<f32>)> = Vec::new();
+        let (s, d) = fill(vec![16, 3, 4, 4], 0.02);
+        raw.push(("vit.embeddings.patch_embeddings.projection.weight", s, d));
+        raw.push((
+            "vit.embeddings.patch_embeddings.projection.bias",
+            vec![16],
+            vec![0.01; 16],
+        ));
+        raw.push(("vit.embeddings.cls_token", vec![1, 1, 16], vec![0.03; 16]));
+        let (s, d) = fill(vec![1, 5, 16], -0.01);
+        raw.push(("vit.embeddings.position_embeddings", s, d));
+        raw.push((
+            "vit.encoder.layer.0.layernorm_before.weight",
+            vec![16],
+            vec![1.0; 16],
+        ));
+        raw.push((
+            "vit.encoder.layer.0.layernorm_before.bias",
+            vec![16],
+            vec![0.0; 16],
+        ));
+        for (n, seed) in [
+            ("vit.encoder.layer.0.attention.attention.query.weight", 0.01),
+            ("vit.encoder.layer.0.attention.attention.key.weight", -0.01),
+            (
+                "vit.encoder.layer.0.attention.attention.value.weight",
+                0.015,
+            ),
+            ("vit.encoder.layer.0.attention.output.dense.weight", 0.02),
+        ] {
+            let (s, d) = fill(vec![16, 16], seed);
+            raw.push((n, s, d));
+        }
+        for n in [
+            "vit.encoder.layer.0.attention.attention.query.bias",
+            "vit.encoder.layer.0.attention.attention.key.bias",
+            "vit.encoder.layer.0.attention.attention.value.bias",
+            "vit.encoder.layer.0.attention.output.dense.bias",
+        ] {
+            raw.push((n, vec![16], vec![0.0; 16]));
+        }
+        raw.push((
+            "vit.encoder.layer.0.layernorm_after.weight",
+            vec![16],
+            vec![1.0; 16],
+        ));
+        raw.push((
+            "vit.encoder.layer.0.layernorm_after.bias",
+            vec![16],
+            vec![0.0; 16],
+        ));
+        let (s, d) = fill(vec![32, 16], 0.01);
+        raw.push(("vit.encoder.layer.0.intermediate.dense.weight", s, d));
+        raw.push((
+            "vit.encoder.layer.0.intermediate.dense.bias",
+            vec![32],
+            vec![0.0; 32],
+        ));
+        let (s, d) = fill(vec![16, 32], -0.01);
+        raw.push(("vit.encoder.layer.0.output.dense.weight", s, d));
+        raw.push((
+            "vit.encoder.layer.0.output.dense.bias",
+            vec![16],
+            vec![0.0; 16],
+        ));
+        raw.push(("vit.layernorm.weight", vec![16], vec![1.0; 16]));
+        raw.push(("vit.layernorm.bias", vec![16], vec![0.0; 16]));
+
+        let byte_vecs: Vec<(&str, Vec<usize>, Vec<u8>)> = raw
+            .into_iter()
+            .map(|(n, s, v)| (n, s, v.into_iter().flat_map(f32::to_le_bytes).collect()))
+            .collect();
+        let mut map = HashMap::new();
+        for (n, s, b) in &byte_vecs {
+            map.insert(
+                (*n).to_string(),
+                TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+            );
+        }
+        let st_bytes = serialize(&map, None).unwrap();
+        let weights = VitWeights::from_safetensors_bytes(&st_bytes, cfg).unwrap();
+        assert_eq!(weights.output_dim(), 16);
+
+        let img: Vec<f32> = (0..3 * 8 * 8).map(|i| ((i % 19) as f32) * 0.04).collect();
+        let emb = weights.forward_image_cpu(&img).unwrap();
+        assert_eq!(emb.len(), 16);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
     }

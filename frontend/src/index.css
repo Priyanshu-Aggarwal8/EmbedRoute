@@ -217,31 +217,6 @@ dialog.mobile-drawer::backdrop {
   animation: er-beam-spin 4.5s linear infinite;
 }
 
-.spotlight-card {
-  position: relative;
-  overflow: hidden;
-  --spot-x: 50%;
-  --spot-y: 50%;
-}
-
-.spotlight-card::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 240ms ease;
-  background: radial-gradient(
-    360px circle at var(--spot-x) var(--spot-y),
-    color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent),
-    transparent 65%
-  );
-}
-
-.spotlight-card:hover::before {
-  opacity: 1;
-}
-
 @keyframes er-marquee {
   from { transform: translateX(0); }
   to { transform: translateX(-50%); }

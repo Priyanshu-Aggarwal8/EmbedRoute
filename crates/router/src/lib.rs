@@ -1047,6 +1047,7 @@ impl SemanticRouter {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        let effective_top_k = top_k.min(self.routes.len());
         let start = Instant::now();
         self.total_requests
             .fetch_add(queries.len() as u64, Ordering::Relaxed);
@@ -1060,10 +1061,10 @@ impl SemanticRouter {
             let guard = self.cache.read().map_err(|_| RouterError::CachePoisoned)?;
             for (idx, key) in keys.iter().enumerate() {
                 if let Some(mut cached) = guard.get(key)
-                    && cached.top_k.len() >= top_k
+                    && cached.top_k.len() >= effective_top_k
                 {
-                    if top_k < cached.top_k.len() {
-                        cached.top_k.truncate(top_k);
+                    if effective_top_k < cached.top_k.len() {
+                        cached.top_k.truncate(effective_top_k);
                     }
                     cached.cache_hit = true;
                     cached.latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1117,10 +1118,10 @@ impl SemanticRouter {
                 let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
                 if let Some(mut cached) = sem_guard.get(&query_vec)
-                    && cached.top_k.len() >= top_k
+                    && cached.top_k.len() >= effective_top_k
                 {
-                    if top_k < cached.top_k.len() {
-                        cached.top_k.truncate(top_k);
+                    if effective_top_k < cached.top_k.len() {
+                        cached.top_k.truncate(effective_top_k);
                     }
                     self.l1_5_hits.fetch_add(1, Ordering::Relaxed);
                     cached.cache_hit = true;
@@ -1183,7 +1184,8 @@ impl SemanticRouter {
                 } else {
                     row
                 };
-                let fresh = self.decision_from_utterance_scores(final_row, top_k, elapsed);
+                let fresh =
+                    self.decision_from_utterance_scores(final_row, effective_top_k, elapsed);
                 new_exact.push((keys[orig_idx].clone(), fresh.clone()));
                 new_semantic.push((query_vec, fresh.clone()));
                 out[orig_idx] = Some(fresh);
@@ -1784,5 +1786,20 @@ mod tests {
         assert_eq!(dec2.route, "ops");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_cache_hits_when_top_k_exceeds_route_count() {
+        let (router, embedder) = build_router();
+        let after_init = embedder.call_count();
+
+        let first = router.route_with_top_k("check my invoice", 10).unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(embedder.call_count(), after_init + 1);
+
+        let second = router.route_with_top_k("check my invoice", 10).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.route, "billing");
+        assert_eq!(embedder.call_count(), after_init + 1);
     }
 }

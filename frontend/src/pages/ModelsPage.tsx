@@ -47,13 +47,15 @@ export function ModelsPage() {
   const [verifyResult, setVerifyResult] = useState<VerifyParityResponse | null>(null);
   const [pendingUnloadId, setPendingUnloadId] = useState<string | null>(null);
 
-  const selectedDiskItem = modelsOnDisk.find((m) => m.model_path === selectedModelPath);
+  const textModelsOnDisk = modelsOnDisk.filter((m) => m.kind !== 'vision');
+  const visionModelsOnDisk = modelsOnDisk.filter((m) => m.kind === 'vision');
+  const selectedDiskItem = textModelsOnDisk.find((m) => m.model_path === selectedModelPath);
   const baseMb = selectedDiskItem?.size_mb ?? 127.3;
   const estVramMb = baseMb * precisionVramRatio(quant);
 
   const handleSelectDisk = (path: string) => {
     setSelectedModelPath(path);
-    const match = modelsOnDisk.find((m) => m.model_path === path);
+    const match = textModelsOnDisk.find((m) => m.model_path === path);
     if (match) {
       setModelAlias(`${match.name}-${quant}`);
     }
@@ -165,16 +167,25 @@ export function ModelsPage() {
                 onChange={(e) => handleSelectDisk(e.target.value)}
                 className="m3-input px-3 py-2 font-mono text-xs"
               >
-                {modelsOnDisk.length === 0 ? (
-                  <option value="">No local checkpoints found</option>
+                {textModelsOnDisk.length === 0 ? (
+                  <option value="">No local text checkpoints found</option>
                 ) : (
-                  modelsOnDisk.map((m) => (
+                  textModelsOnDisk.map((m) => (
                     <option key={m.model_path} value={m.model_path}>
-                      {m.name} ({m.format.toUpperCase()}, {m.size_mb.toFixed(1)} MB)
+                      {m.name} ({m.arch} · {m.format.toUpperCase()}, {m.size_mb.toFixed(1)} MB)
                     </option>
                   ))
                 )}
               </select>
+              {visionModelsOnDisk.length > 0 && (
+                <p className="mt-1.5 text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                  Vision checkpoints ({visionModelsOnDisk.map((m) => m.name).join(', ')}) load in{' '}
+                  <Link to="/vision" className="underline" style={{ color: 'var(--md-sys-color-primary)' }}>
+                    Vision Lab
+                  </Link>
+                  .
+                </p>
+              )}
             </div>
 
             <div>

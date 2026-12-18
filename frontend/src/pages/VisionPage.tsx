@@ -16,6 +16,7 @@ import { cn, formatMs } from '@/lib/utils';
 
 export function VisionPage() {
   const {
+    modelsOnDisk,
     visionModels,
     visionModelPath,
     setVisionModelPath,
@@ -27,6 +28,8 @@ export function VisionPage() {
     refreshAll,
     notify,
   } = useStudio();
+
+  const visionCheckpoints = modelsOnDisk.filter((m) => m.kind === 'vision');
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -97,7 +100,8 @@ export function VisionPage() {
         for (let x = 0; x < sz; x++) {
           const p = (y * sz + x) * 4;
           for (let c = 0; c < ch; c++) {
-            pixels[c * plane + y * sz + x] = ((rgba[p + c] ?? 0) / 255) * 2 - 1;
+            const norm = ((rgba[p + c] ?? 0) / 255) * 2 - 1;
+            pixels[c * plane + y * sz + x] = Math.round(norm * 100000) / 100000;
           }
         }
       }
@@ -140,6 +144,35 @@ export function VisionPage() {
             <h2 className="text-sm font-semibold">1. Load Vision Checkpoint</h2>
             <Badge>{visionModels.length} loaded</Badge>
           </div>
+
+          {visionCheckpoints.length > 0 && (
+            <div>
+              <label
+                htmlFor="vision-disk-select"
+                className="mb-1.5 block text-xs font-medium"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                Discovered Vision Checkpoints (models/)
+              </label>
+              <select
+                id="vision-disk-select"
+                value={visionModelPath}
+                onChange={(e) => {
+                  const path = e.target.value;
+                  setVisionModelPath(path);
+                  const found = visionCheckpoints.find((m) => m.model_path === path);
+                  if (found) setVisionModelId(found.name);
+                }}
+                className="m3-input px-3 py-2 font-mono text-xs"
+              >
+                {visionCheckpoints.map((m) => (
+                  <option key={m.model_path} value={m.model_path}>
+                    {m.name} ({m.arch} · {m.size_mb.toFixed(1)} MB)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div>
             <label

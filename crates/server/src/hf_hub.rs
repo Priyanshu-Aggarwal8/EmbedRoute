@@ -511,6 +511,23 @@ async fn execute_download(
         let n = tok_bytes
             .ok_or_else(|| format!("neither tokenizer.json nor vocab.txt exists in {repo_id}"))?;
         cumulative_bytes += n;
+        if let Ok(Some(pool_bytes)) = download_single_file(
+            &client,
+            hf_token.as_deref(),
+            hub_base,
+            repo_id,
+            dest_dir,
+            "1_Pooling/config.json",
+            true,
+            cancel,
+            jobs,
+            job_id,
+            cumulative_bytes,
+        )
+        .await
+        {
+            cumulative_bytes += pool_bytes;
+        }
         update_job(jobs, job_id, |j| {
             j.files_done = 2;
         });
@@ -596,6 +613,11 @@ async fn download_single_file(
     }
 
     let part_path = dest_dir.join(format!("{filename}.part"));
+    if let Some(parent) = part_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
     let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|e| format!("failed to create {}: {e}", part_path.display()))?;

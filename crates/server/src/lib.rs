@@ -455,10 +455,80 @@ impl ModelRegistry {
     }
 }
 
+pub fn deterministic_vision_pixels(channels: usize, image_size: usize) -> Vec<f32> {
+    let len = channels
+        .saturating_mul(image_size)
+        .saturating_mul(image_size);
+    (0..len).map(|i| ((i % 29) as f32) * 0.04 - 0.56).collect()
+}
+
+fn is_vision_arch_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "vit" | "siglip" | "siglip_vision_model" | "clip" | "clip_vision_model"
+    ) || tag.starts_with("vit_")
+}
+
+pub fn inspect_checkpoint_arch(
+    model_path: &std::path::Path,
+    config_path: Option<&std::path::Path>,
+    arch_override: Option<&str>,
+) -> (&'static str, String) {
+    if let Some(raw) = arch_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        if is_vision_arch_tag(&low) {
+            return ("vision", low);
+        }
+        return ("text", low);
+    }
+
+    let cfg_path = config_path
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| model_path.with_file_name("config.json"));
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let model_type = v
+            .get("model_type")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let has_tokenizer = model_path.with_file_name("tokenizer.json").is_file()
+            || model_path.with_file_name("vocab.txt").is_file();
+        if is_vision_arch_tag(&model_type)
+            || (v.get("vision_config").is_some() && v.get("vocab_size").is_none() && !has_tokenizer)
+        {
+            let arch = if model_type.is_empty() {
+                "vit".to_string()
+            } else {
+                model_type
+            };
+            return ("vision", arch);
+        }
+        if !model_type.is_empty() {
+            return ("text", model_type);
+        }
+    }
+
+    ("text", "bert".to_string())
+}
+
 pub fn build_embedder_from_spec(
     base: Option<&ServerConfig>,
     spec: &ModelEntrySpec,
 ) -> Result<Arc<backend::BertEmbedder>, ServerError> {
+    let (kind, arch) = inspect_checkpoint_arch(
+        &spec.model_path,
+        spec.config_path.as_deref(),
+        spec.arch.as_deref(),
+    );
+    if kind == "vision" {
+        return Err(embedroute_core::CoreError::InvalidConfig(format!(
+            "checkpoint uses vision architecture ('{arch}'); load it via Vision Studio (/vision -> POST /v1/vision/models/load)"
+        ))
+        .into());
+    }
     let vocab_path = if let Some(p) = &spec.vocab_path {
         p.clone()
     } else if spec.model_path.with_file_name("tokenizer.json").is_file() {
@@ -633,6 +703,32 @@ pub struct BenchmarkSuiteReport {
     pub markdown: String,
 }
 
+fn collect_latency_stats(
+    batch_size: usize,
+    iters: usize,
+    warmup: usize,
+    mut step: impl FnMut() -> Result<(), ServerError>,
+) -> Result<(f64, f64, f64), ServerError> {
+    let iters = iters.max(1);
+    let bs = batch_size.max(1);
+    for _ in 0..warmup {
+        step()?;
+    }
+    let mut times_ms = Vec::with_capacity(iters);
+    let wall_t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let t0 = std::time::Instant::now();
+        step()?;
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let total_secs = wall_t0.elapsed().as_secs_f64().max(1e-9);
+    times_ms.sort_by(f64::total_cmp);
+    let p50 = times_ms[times_ms.len() / 2];
+    let p95 = times_ms[(times_ms.len() * 95 / 100).min(times_ms.len() - 1)];
+    let throughput = ((iters * bs) as f64) / total_secs;
+    Ok((p50, p95, throughput))
+}
+
 fn measure_batch_latency(
     embedder: &backend::BertEmbedder,
     batch_size: usize,
@@ -647,27 +743,12 @@ fn measure_batch_latency(
     let inputs: Vec<&str> = (0..batch_size.max(1))
         .map(|i| SAMPLES[i % SAMPLES.len()])
         .collect();
-    let iters = iters.max(1);
-    for _ in 0..2 {
-        let _ = embedder
+    collect_latency_stats(batch_size, iters, 2, || {
+        embedder
             .embed_batch(&inputs)
-            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-    }
-    let mut times_ms = Vec::with_capacity(iters);
-    let wall_t0 = std::time::Instant::now();
-    for _ in 0..iters {
-        let t0 = std::time::Instant::now();
-        let _ = embedder
-            .embed_batch(&inputs)
-            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-    }
-    let total_secs = wall_t0.elapsed().as_secs_f64().max(1e-9);
-    times_ms.sort_by(f64::total_cmp);
-    let p50 = times_ms[times_ms.len() / 2];
-    let p95 = times_ms[(times_ms.len() * 95 / 100).min(times_ms.len() - 1)];
-    let throughput = ((iters * inputs.len()) as f64) / total_secs;
-    Ok((p50, p95, throughput))
+            .map(|_| ())
+            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()).into())
+    })
 }
 
 fn format_benchmark_markdown(rows: &[BenchmarkRow]) -> String {
@@ -690,6 +771,108 @@ fn format_benchmark_markdown(rows: &[BenchmarkRow]) -> String {
     out
 }
 
+fn run_vision_benchmark_matrix(
+    base: Option<&ServerConfig>,
+    spec: &ModelEntrySpec,
+    precisions: &[String],
+    _batch_sizes: &[usize],
+    iters: usize,
+    include_cpu: bool,
+) -> Result<BenchmarkSuiteReport, ServerError> {
+    const VISION_BATCH: usize = 1;
+    let cpu_spec = VisionEntrySpec {
+        id: spec.id.clone(),
+        model_path: spec.model_path.clone(),
+        config_path: spec.config_path.clone(),
+        precision: Some("f32".to_string()),
+        force_cpu: Some(true),
+    };
+    let cpu_ref = build_vision_embedder_from_spec(&cpu_spec)?;
+    let pixels = deterministic_vision_pixels(cpu_ref.num_channels(), cpu_ref.image_size());
+    let cpu_vec = cpu_ref
+        .embed_image(&pixels)
+        .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+
+    let mut cpu_p50 = None;
+    let mut rows = Vec::new();
+    if include_cpu {
+        let (p50, p95, throughput) = collect_latency_stats(VISION_BATCH, 1, 0, || {
+            cpu_ref
+                .embed_image(&pixels)
+                .map(|_| ())
+                .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()).into())
+        })?;
+        cpu_p50 = Some(p50);
+        rows.push(BenchmarkRow {
+            model: cpu_ref.model_name().to_string(),
+            adapter: "cpu_reference".to_string(),
+            backend: "cpu".to_string(),
+            precision: "cpu_f32".to_string(),
+            batch_size: VISION_BATCH,
+            iters: 1,
+            p50_ms: p50,
+            p95_ms: p95,
+            vec_per_sec: throughput,
+            speedup_vs_cpu: Some(1.0),
+            cosine_similarity: Some(1.0),
+        });
+    }
+
+    let mut dim = cpu_ref.output_dim();
+    let mut adapter = cpu_ref.adapter_name().to_string();
+    let force_cpu = spec
+        .force_cpu
+        .unwrap_or_else(|| base.is_some_and(|b| b.force_cpu));
+    let gpu_iters = iters.clamp(1, 3);
+
+    for prec in precisions {
+        let gpu_spec = VisionEntrySpec {
+            id: spec.id.clone(),
+            model_path: spec.model_path.clone(),
+            config_path: spec.config_path.clone(),
+            precision: Some(prec.clone()),
+            force_cpu: Some(force_cpu),
+        };
+        let Ok(emb) = build_vision_embedder_from_spec(&gpu_spec) else {
+            continue;
+        };
+        dim = emb.output_dim();
+        adapter = emb.adapter_name().to_string();
+        let gpu_vec = emb
+            .embed_image(&pixels)
+            .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
+        let cos: f32 = cpu_vec.iter().zip(gpu_vec.iter()).map(|(a, b)| a * b).sum();
+        let (p50, p95, throughput) = collect_latency_stats(VISION_BATCH, gpu_iters, 0, || {
+            emb.embed_image(&pixels)
+                .map(|_| ())
+                .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()).into())
+        })?;
+        let speedup = cpu_p50.map(|cpu_ms| cpu_ms / p50.max(1e-6));
+        rows.push(BenchmarkRow {
+            model: emb.model_name().to_string(),
+            adapter: emb.adapter_name().to_string(),
+            backend: if force_cpu { "cpu" } else { "gpu" }.to_string(),
+            precision: emb.precision_kind().to_string(),
+            batch_size: VISION_BATCH,
+            iters: gpu_iters,
+            p50_ms: p50,
+            p95_ms: p95,
+            vec_per_sec: throughput,
+            speedup_vs_cpu: speedup,
+            cosine_similarity: Some(cos),
+        });
+    }
+
+    let markdown = format_benchmark_markdown(&rows);
+    Ok(BenchmarkSuiteReport {
+        model: spec.id.clone(),
+        dim,
+        adapter,
+        rows,
+        markdown,
+    })
+}
+
 pub fn run_benchmark_matrix(
     base: Option<&ServerConfig>,
     spec: &ModelEntrySpec,
@@ -698,6 +881,22 @@ pub fn run_benchmark_matrix(
     iters: usize,
     include_cpu: bool,
 ) -> Result<BenchmarkSuiteReport, ServerError> {
+    if inspect_checkpoint_arch(
+        &spec.model_path,
+        spec.config_path.as_deref(),
+        spec.arch.as_deref(),
+    )
+    .0 == "vision"
+    {
+        return run_vision_benchmark_matrix(
+            base,
+            spec,
+            precisions,
+            batch_sizes,
+            iters,
+            include_cpu,
+        );
+    }
     const PARITY_PROMPT: &str = "EmbedRoute cross-hardware telemetry verification prompt";
     let mut cpu_spec = spec.clone();
     cpu_spec.precision = Some("f32".to_string());

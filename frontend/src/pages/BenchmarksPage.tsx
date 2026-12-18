@@ -28,6 +28,9 @@ export function BenchmarksPage() {
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<BenchmarkReport | null>(null);
 
+  const selectedCheckpoint = modelsOnDisk.find((m) => m.model_path === selectedModelPath);
+  const isVision = selectedCheckpoint?.kind === 'vision';
+
   const togglePrecision = (p: PrecisionChoice) => {
     setPrecisions((prev) =>
       prev.includes(p) ? (prev.length > 1 ? prev.filter((x) => x !== p) : prev) : [...prev, p],
@@ -39,10 +42,12 @@ export function BenchmarksPage() {
       notify('err', 'Select a local checkpoint first.');
       return;
     }
-    const batch_sizes = batchesInput
-      .split(',')
-      .map((s) => Number.parseInt(s.trim(), 10))
-      .filter((n) => Number.isFinite(n) && n > 0);
+    const batch_sizes = isVision
+      ? [1]
+      : batchesInput
+          .split(',')
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n > 0);
     if (batch_sizes.length === 0) {
       notify('err', 'Enter at least one positive batch size.');
       return;
@@ -55,7 +60,7 @@ export function BenchmarksPage() {
           model_path: selectedModelPath.trim(),
           precisions,
           batch_sizes,
-          iters,
+          iters: isVision ? Math.min(iters, 3) : iters,
           max_seq_len: maxSeqLen,
           include_cpu: includeCpu,
         },
@@ -94,7 +99,7 @@ export function BenchmarksPage() {
       />
 
       <MagicBentoCard className="mb-6 space-y-4 p-5">
-        <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr_7rem_auto]">
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-[1.3fr_1fr_7rem_auto]">
           <div>
             <label
               htmlFor="bench-model-select"
@@ -111,7 +116,7 @@ export function BenchmarksPage() {
             >
               {modelsOnDisk.map((m) => (
                 <option key={m.model_path} value={m.model_path}>
-                  {m.name} ({m.size_mb.toFixed(1)} MB)
+                  {m.name} [{m.kind} · {m.arch}] ({m.size_mb.toFixed(1)} MB)
                 </option>
               ))}
             </select>
@@ -123,13 +128,14 @@ export function BenchmarksPage() {
               className="mb-1.5 block text-xs font-medium"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Batch Sizes (comma-separated)
+              {isVision ? 'Batch Size (single-image ViT)' : 'Batch Sizes (comma-separated)'}
             </label>
             <input
               id="bench-batches-input"
-              value={batchesInput}
+              value={isVision ? '1' : batchesInput}
+              disabled={isVision}
               onChange={(e) => setBatchesInput(e.target.value)}
-              className="m3-input px-3 py-2 font-mono text-xs"
+              className="m3-input px-3 py-2 font-mono text-xs disabled:opacity-60"
             />
           </div>
 

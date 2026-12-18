@@ -182,11 +182,25 @@ export function StudioProvider({ children }: { readonly children: ReactNode }) {
       });
 
       setSelectedModelPath((current) => {
-        if (current) return current;
-        const first = cat.models_on_disk[0];
+        if (current) {
+          const matched = cat.models_on_disk.find((m) => m.model_path === current);
+          if (!matched || matched.kind !== 'vision') return current;
+        }
+        const first =
+          cat.models_on_disk.find((m) => m.kind !== 'vision') ?? cat.models_on_disk[0];
         if (first) {
           setModelAlias(`${first.name}-${quant}`);
           return first.model_path;
+        }
+        return '';
+      });
+
+      setVisionModelPath((current) => {
+        if (current) return current;
+        const firstVision = cat.models_on_disk.find((m) => m.kind === 'vision');
+        if (firstVision) {
+          setVisionModelId(firstVision.name);
+          return firstVision.model_path;
         }
         return '';
       });

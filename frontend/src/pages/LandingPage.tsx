@@ -28,8 +28,6 @@ import {
   LayersIcon,
   ModelsIcon,
   PlayIcon,
-  PlaygroundIcon,
-  RouterIcon,
   SendIcon,
   VerifyIcon,
 } from '@/components/ui/Icons';
@@ -139,7 +137,7 @@ export function LandingPage() {
         arch: p.arch.toUpperCase(),
         status: isLoaded ? 'ACTIVE VRAM' : p.downloaded ? 'ON DISK' : 'HUB PRESET',
         active: isLoaded || p.downloaded,
-        to: isLoaded ? '/playground' : '/hub',
+        to: isLoaded ? '/pipeline' : '/hub',
       };
     });
     return list;
@@ -342,7 +340,7 @@ export function LandingPage() {
           <TiltedCard className="p-7 sm:p-9">
             <div className="flex items-center justify-between">
               <Badge tone="info">TRACK 01 // RUNTIME</Badge>
-              <PlaygroundIcon className="h-5 w-5" style={{ color: 'var(--md-sys-color-primary)' }} />
+              <LayersIcon className="h-5 w-5" style={{ color: 'var(--md-sys-color-primary)' }} />
             </div>
             <h2 className="mt-5 text-3xl font-black tracking-tight uppercase sm:text-4xl">
               ON{' '}
@@ -357,12 +355,12 @@ export function LandingPage() {
               className="mt-3 text-sm leading-relaxed"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Run OpenAI-compatible embeddings, ColBERT MaxSim reranking, ViT/CLIP vision vectors,
-              and streaming PagedAttention decode inside the interactive Playground.
+              Trace input tokenization, OpenAI-compatible embeddings, cosine semantic routing,
+              reranking, and causal or grounded output in one unified Pipeline Studio.
             </p>
             <div className="mt-7 flex items-center gap-3">
               <Link
-                to="/playground"
+                to="/pipeline"
                 style={{
                   backgroundColor: 'var(--md-sys-color-primary)',
                   color: 'var(--md-sys-color-on-primary)',
@@ -370,7 +368,7 @@ export function LandingPage() {
                 className="inline-flex min-h-10 items-center gap-2 rounded-xl px-5 py-2 font-mono text-xs font-bold uppercase"
               >
                 <PlayIcon className="h-4 w-4" />
-                <span>Open Playground</span>
+                <span>Open Pipeline Studio</span>
               </Link>
               <Link
                 to="/benchmarks"
@@ -384,8 +382,8 @@ export function LandingPage() {
 
           <TiltedCard className="p-7 sm:p-9">
             <div className="flex items-center justify-between">
-              <Badge tone="tertiary">TRACK 02 // ROUTING</Badge>
-              <RouterIcon className="h-5 w-5" style={{ color: 'var(--md-sys-color-primary)' }} />
+              <Badge tone="tertiary">TRACK 02 // WEIGHTS</Badge>
+              <ModelsIcon className="h-5 w-5" style={{ color: 'var(--md-sys-color-primary)' }} />
             </div>
             <h2 className="mt-5 text-3xl font-black tracking-tight uppercase sm:text-4xl">
               ZERO{' '}
@@ -393,34 +391,34 @@ export function LandingPage() {
                 className="font-editorial-serif font-normal italic lowercase"
                 style={{ color: 'var(--md-sys-color-primary)' }}
               >
-                latency.
+                lock-in.
               </span>
             </h2>
             <p
               className="mt-3 text-sm leading-relaxed"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Author semantic policy manifests, measure top-k cosine similarity scores, hot-reload
-              HNSW indices without downtime, and monitor Prometheus metrics live.
+              Load SafeTensors &amp; GGUF checkpoints, pack weights to f16/i8/i4 on Vulkan, Metal,
+              or DX12, hot-reload semantic manifests, and monitor Prometheus telemetry live.
             </p>
             <div className="mt-7 flex items-center gap-3">
               <Link
-                to="/router"
+                to="/models"
                 style={{
                   backgroundColor: 'var(--md-sys-color-secondary-container)',
                   color: 'var(--md-sys-color-on-secondary-container)',
                 }}
                 className="inline-flex min-h-10 items-center gap-2 rounded-xl px-5 py-2 font-mono text-xs font-bold uppercase"
               >
-                <RouterIcon className="h-4 w-4" />
-                <span>Semantic Router</span>
+                <ModelsIcon className="h-4 w-4" />
+                <span>Models &amp; Quant</span>
               </Link>
               <Link
-                to="/models"
+                to="/vision"
                 className="font-mono text-xs font-semibold hover:underline"
                 style={{ color: 'var(--md-sys-color-primary)' }}
               >
-                Quantize Weights →
+                Vision Lab →
               </Link>
             </div>
           </TiltedCard>

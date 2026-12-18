@@ -12,10 +12,10 @@ import type { ThemeMode } from '@/theme/m3Theme';
 const OVERLAY_LINKS: readonly { readonly label: string; readonly to: string; readonly tag: string }[] = [
   { label: 'SHOWCASE', to: '/', tag: '00' },
   { label: 'CONSOLE', to: '/dashboard', tag: '01' },
-  { label: 'MODEL HUB', to: '/hub', tag: '02' },
-  { label: 'QUANTIZATION', to: '/models', tag: '03' },
-  { label: 'PLAYGROUND', to: '/playground', tag: '04' },
-  { label: 'ROUTER', to: '/router', tag: '05' },
+  { label: 'PIPELINE STUDIO', to: '/pipeline', tag: '02' },
+  { label: 'MODEL HUB', to: '/hub', tag: '03' },
+  { label: 'QUANTIZATION', to: '/models', tag: '04' },
+  { label: 'VISION LAB', to: '/vision', tag: '05' },
   { label: 'BENCHMARKS', to: '/benchmarks', tag: '06' },
 ];
 
@@ -334,14 +334,14 @@ export function LandingNotchedFooter({
                   </Link>
                 </Magnet>
                 <Link
-                  to="/playground"
+                  to="/pipeline"
                   style={{
                     borderColor: 'var(--md-sys-color-outline-variant)',
                     color: 'var(--md-sys-color-on-surface)',
                   }}
                   className="inline-flex min-h-11 items-center rounded-full border px-5 py-2.5 font-mono text-xs font-semibold tracking-wider uppercase"
                 >
-                  Open Playground
+                  Open Pipeline Studio
                 </Link>
               </div>
             </div>
@@ -353,10 +353,10 @@ export function LandingNotchedFooter({
               </div>
               <ul className="space-y-1.5 text-sm font-bold tracking-tight uppercase">
                 <li>
-                  <Link to="/playground" className="hover:underline">Embeddings &amp; Chat</Link>
+                  <Link to="/pipeline" className="hover:underline">Pipeline Studio</Link>
                 </li>
                 <li>
-                  <Link to="/router" className="hover:underline">Semantic Router</Link>
+                  <Link to="/models" className="hover:underline">Models &amp; Quant</Link>
                 </li>
                 <li>
                   <Link to="/vision" className="hover:underline">Vision Lab</Link>
