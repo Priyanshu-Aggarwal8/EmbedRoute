@@ -2071,6 +2071,10 @@ struct StudioRetrievalBenchRequest {
     include_cpu: Option<bool>,
     #[serde(default)]
     adapter: Option<String>,
+    #[serde(default)]
+    rerank: Option<crate::RetrievalRerankStrategy>,
+    #[serde(default)]
+    rerank_top_k: Option<usize>,
 }
 
 async fn studio_bench_retrieval(
@@ -2102,6 +2106,11 @@ async fn studio_bench_retrieval(
     let corpus = req.corpus.unwrap_or_else(crate::default_retrieval_corpus);
     let iters = req.iters.unwrap_or(3).clamp(1, 20);
     let include_cpu = req.include_cpu.unwrap_or(true);
+    let rerank = req.rerank.unwrap_or(crate::RetrievalRerankStrategy::None);
+    let rerank_top_k = req
+        .rerank_top_k
+        .unwrap_or(20)
+        .clamp(1, corpus.documents.len().max(1));
     let adapter_override = req.adapter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let base_cfg = state.base_config.clone();
     let force_cpu = if adapter_override.is_some() {
@@ -2132,6 +2141,8 @@ async fn studio_bench_retrieval(
                 &corpus,
                 iters,
                 include_cpu,
+                rerank,
+                rerank_top_k,
             )
         })
         .await

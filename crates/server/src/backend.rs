@@ -12,6 +12,7 @@ use embedroute_gpu::{
     GpuMemoryBreakdown, GpuModernBertModel, GpuNomicModel, GpuVitModel, PipelineCausalDecoder,
     SpeculativeDecoder, WeightPrecision, maxsim_gpu,
 };
+use embedroute_router::eval::{RetrievalRerankStrategy, RetrievalReranker};
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
 use crate::batcher::{AtomicEmbedStats, BatcherStats, TokenBatcher};
@@ -1284,6 +1285,36 @@ impl TextEmbedder for BertEmbedder {
             .map(|text| self.tokenizer.encode(text, self.max_seq_len))
             .collect();
         self.embed_tokenized(tokenized)
+    }
+}
+
+impl RetrievalReranker for BertEmbedder {
+    fn rerank_candidates(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+        strategy: RetrievalRerankStrategy,
+    ) -> Result<Vec<(usize, f32)>, RouterError> {
+        match strategy {
+            RetrievalRerankStrategy::None => Ok(documents
+                .iter()
+                .enumerate()
+                .take(top_k)
+                .map(|(idx, _)| (idx, 0.0))
+                .collect()),
+            RetrievalRerankStrategy::MaxSim => {
+                self.rerank_with_strategy(query, documents, Some(top_k), Some("maxsim"))
+            }
+            RetrievalRerankStrategy::CrossEncoder => {
+                if !self.has_rerank_head() {
+                    return Err(RouterError::EmbedFailed(
+                        "cross_encoder reranking requires a model with a rerank head".to_string(),
+                    ));
+                }
+                self.rerank_with_strategy(query, documents, Some(top_k), None)
+            }
+        }
     }
 }
 

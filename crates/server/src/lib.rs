@@ -19,6 +19,10 @@ use embedroute_core::{
     load_modernbert_from_gguf_file,
 };
 use embedroute_gpu::WeightPrecision;
+pub use embedroute_router::eval::{
+    RetrievalRerankStrategy, RetrievalReranker, RetrievalStageReport,
+    evaluate_retrieval_corpus_with_reranker,
+};
 pub use embedroute_router::{
     Generation, MutationOutcome, RetrievalCorpus, RetrievalMode, RetrievalQualityMetrics,
     RouteMutation, RouteStore, default_retrieval_corpus, evaluate_retrieval_corpus,
@@ -977,6 +981,12 @@ pub struct RetrievalBenchmarkRow {
     pub kv_cache_bytes: Option<u64>,
     #[serde(default)]
     pub peak_vram_estimate_bytes: Option<u64>,
+    #[serde(default)]
+    pub rerank: RetrievalRerankStrategy,
+    #[serde(default)]
+    pub rerank_top_k: Option<usize>,
+    #[serde(default)]
+    pub stages: Vec<RetrievalStageReport>,
 }
 
 fn retrieval_memory_breakdown(
@@ -1009,10 +1019,18 @@ pub fn run_retrieval_benchmark(
     corpus: &RetrievalCorpus,
     iters: usize,
     include_cpu: bool,
+    rerank: RetrievalRerankStrategy,
+    rerank_top_k: usize,
 ) -> Result<RetrievalBenchmarkReport, ServerError> {
     let mut rows = Vec::new();
     let mut dim = 0;
     let mut adapter = "cpu_reference".to_string();
+    let effective_rerank_top_k = if rerank == RetrievalRerankStrategy::None {
+        None
+    } else {
+        Some(rerank_top_k.clamp(1, corpus.documents.len().max(1)))
+    };
+    let rerank_k = effective_rerank_top_k.unwrap_or(0);
 
     if include_cpu {
         let mut cpu_spec = spec.clone();
@@ -1020,8 +1038,18 @@ pub fn run_retrieval_benchmark(
         cpu_spec.force_cpu = Some(true);
         let cpu_emb = build_embedder_from_spec(base, &cpu_spec)?;
         dim = cpu_emb.dim();
+        let cpu_reranker: Option<&dyn RetrievalReranker> = (rerank != RetrievalRerankStrategy::None)
+            .then_some(&*cpu_emb as &dyn RetrievalReranker);
         for &mode in modes {
-            let out = evaluate_retrieval_corpus(&*cpu_emb, corpus, mode, iters.min(5))?;
+            let out = evaluate_retrieval_corpus_with_reranker(
+                &*cpu_emb,
+                corpus,
+                mode,
+                iters.min(5),
+                cpu_reranker,
+                rerank,
+                rerank_k,
+            )?;
             let (scratch_bytes, kv_cache_bytes, peak_vram_estimate_bytes) =
                 retrieval_memory_breakdown(&cpu_emb);
             rows.push(RetrievalBenchmarkRow {
@@ -1047,6 +1075,9 @@ pub fn run_retrieval_benchmark(
                 scratch_bytes,
                 kv_cache_bytes,
                 peak_vram_estimate_bytes,
+                rerank,
+                rerank_top_k: effective_rerank_top_k,
+                stages: out.stages,
             });
         }
     }
@@ -1063,8 +1094,18 @@ pub fn run_retrieval_benchmark(
         };
         dim = emb.dim();
         adapter = emb.adapter_name().to_string();
+        let emb_reranker: Option<&dyn RetrievalReranker> = (rerank != RetrievalRerankStrategy::None)
+            .then_some(&*emb as &dyn RetrievalReranker);
         for &mode in modes {
-            let out = evaluate_retrieval_corpus(&*emb, corpus, mode, iters)?;
+            let out = evaluate_retrieval_corpus_with_reranker(
+                &*emb,
+                corpus,
+                mode,
+                iters,
+                emb_reranker,
+                rerank,
+                rerank_k,
+            )?;
             let (scratch_bytes, kv_cache_bytes, peak_vram_estimate_bytes) =
                 retrieval_memory_breakdown(&emb);
             rows.push(RetrievalBenchmarkRow {
@@ -1090,6 +1131,9 @@ pub fn run_retrieval_benchmark(
                 scratch_bytes,
                 kv_cache_bytes,
                 peak_vram_estimate_bytes,
+                rerank,
+                rerank_top_k: effective_rerank_top_k,
+                stages: out.stages,
             });
         }
     }
@@ -1106,24 +1150,42 @@ pub fn run_retrieval_benchmark(
 
 fn format_retrieval_markdown(rows: &[RetrievalBenchmarkRow]) -> String {
     let mut out = String::from(
-        "| Backend | Precision | Mode | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |\n\
-         | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        "| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | dR@1 | dNDCG@10 | dMRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |\n\
+         | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     );
     for r in rows {
         let weights_mb = r
             .weight_bytes
             .map(|b| format!("{:.2}", b as f64 / (1024.0 * 1024.0)))
             .unwrap_or_else(|| "n/a".to_string());
+        let rerank_label = match (r.rerank, r.rerank_top_k) {
+            (RetrievalRerankStrategy::None, _) => "none".to_string(),
+            (strategy, Some(k)) => format!("{}@{k}", strategy.as_str()),
+            (strategy, None) => strategy.as_str().to_string(),
+        };
+        let (dr1, dndcg10, dmrr) = if let Some(stage2) = r.stages.get(1) {
+            (
+                format!("{:+.3}", stage2.delta_vs_first_stage.recall_at_1),
+                format!("{:+.3}", stage2.delta_vs_first_stage.ndcg_at_10),
+                format!("{:+.3}", stage2.delta_vs_first_stage.mrr),
+            )
+        } else {
+            ("n/a".to_string(), "n/a".to_string(), "n/a".to_string())
+        };
         out.push_str(&format!(
-            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {:.2} | {:.1} | {} | {:.1} |\n",
+            "| {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {} | {:.1} |\n",
             r.backend,
             r.precision,
             r.mode,
+            rerank_label,
             r.recall_at_1,
             r.recall_at_5,
             r.recall_at_10,
             r.ndcg_at_10,
             r.mrr,
+            dr1,
+            dndcg10,
+            dmrr,
             r.p50_ms,
             r.p95_ms,
             r.queries_per_sec,
@@ -1833,6 +1895,9 @@ mod tests {
             scratch_bytes: Some(1024),
             kv_cache_bytes: Some(2048),
             peak_vram_estimate_bytes: Some(7168),
+            rerank: RetrievalRerankStrategy::None,
+            rerank_top_k: None,
+            stages: Vec::new(),
         };
         let value = serde_json::to_value(&row).expect("serialize RetrievalBenchmarkRow");
         assert_eq!(value.get("scratch_bytes").and_then(|v| v.as_u64()), Some(1024));

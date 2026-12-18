@@ -7,9 +7,10 @@ use embedroute_core::{AnyTokenizer, ModelWeights, PoolingStrategy, max_abs_diff}
 use embedroute_router::TextEmbedder;
 use embedroute_server::backend::BertEmbedder;
 use embedroute_server::{
-    ModelEntrySpec, ModelRegistry, RetrievalCorpus, RetrievalMode, RoutesManifest, ServerConfig,
-    ServerRuntime, default_retrieval_corpus, load_model_weights_auto, load_server_components_auto,
-    parse_weight_precision, run_benchmark_matrix, run_retrieval_benchmark, serve_dual_with_config,
+    ModelEntrySpec, ModelRegistry, RetrievalCorpus, RetrievalMode, RetrievalRerankStrategy,
+    RoutesManifest, ServerConfig, ServerRuntime, default_retrieval_corpus, load_model_weights_auto,
+    load_server_components_auto, parse_weight_precision, run_benchmark_matrix,
+    run_retrieval_benchmark, serve_dual_with_config,
 };
 
 fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, String> {
@@ -301,10 +302,61 @@ fn run_bench_matrix(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_bench_retrieval_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<(Option<PathBuf>, usize, RetrievalRerankStrategy, usize), String> {
+    let mut iter = args.into_iter();
+    let mut corpus_path: Option<PathBuf> = None;
+    let mut iters: Option<usize> = None;
+    let mut rerank = RetrievalRerankStrategy::None;
+    let mut rerank_top_k: usize = 20;
+
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--rerank=") {
+            rerank = val.parse::<RetrievalRerankStrategy>()?;
+        } else if arg == "--rerank" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "--rerank requires a value (none|cross_encoder|maxsim)".to_string())?;
+            rerank = val.parse::<RetrievalRerankStrategy>()?;
+        } else if let Some(val) = arg.strip_prefix("--rerank-top-k=") {
+            rerank_top_k = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --rerank-top-k value '{val}'"))?;
+        } else if arg == "--rerank-top-k" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "--rerank-top-k requires a positive integer".to_string())?;
+            rerank_top_k = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --rerank-top-k value '{val}'"))?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown bench-retrieval flag '{arg}'"));
+        } else if corpus_path.is_none() && iters.is_none() {
+            if let Ok(n) = arg.parse::<usize>() {
+                iters = Some(n);
+            } else {
+                corpus_path = Some(PathBuf::from(arg));
+            }
+        } else if iters.is_none() {
+            iters = Some(
+                arg.parse::<usize>()
+                    .map_err(|_| format!("invalid iters value '{arg}'"))?,
+            );
+        } else {
+            return Err(format!("unexpected bench-retrieval argument '{arg}'"));
+        }
+    }
+
+    Ok((corpus_path, iters.unwrap_or(3), rerank, rerank_top_k))
+}
+
 fn run_bench_retrieval(
     cfg: &ServerConfig,
     corpus_path: Option<PathBuf>,
     iters: usize,
+    rerank: RetrievalRerankStrategy,
+    rerank_top_k: usize,
 ) -> Result<(), String> {
     let corpus: RetrievalCorpus = match corpus_path {
         Some(path) => {
@@ -313,6 +365,7 @@ fn run_bench_retrieval(
         }
         None => default_retrieval_corpus(),
     };
+    let rerank_top_k = rerank_top_k.clamp(1, corpus.documents.len().max(1));
     let spec = ModelEntrySpec {
         id: cfg.model_name.clone(),
         model_path: cfg.model_path.clone(),
@@ -337,9 +390,18 @@ fn run_bench_retrieval(
         },
         RetrievalMode::Hybrid { alpha: 0.35 },
     ];
-    let report =
-        run_retrieval_benchmark(Some(cfg), &spec, &precisions, &modes, &corpus, iters, true)
-            .map_err(|e| e.to_string())?;
+    let report = run_retrieval_benchmark(
+        Some(cfg),
+        &spec,
+        &precisions,
+        &modes,
+        &corpus,
+        iters,
+        true,
+        rerank,
+        rerank_top_k,
+    )
+    .map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     println!("\n{}", report.markdown);
     Ok(())
@@ -347,7 +409,7 @@ fn run_bench_retrieval(
 
 fn print_usage() {
     println!(
-        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] | --help]\n\
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] | --help]\n\
          Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
     );
 }
@@ -416,19 +478,18 @@ async fn main() {
             return;
         }
         Some("bench-retrieval") => {
-            let first = args.next();
-            let (corpus_path, iters) = match first {
-                Some(ref s) if s.parse::<usize>().is_ok() => (None, s.parse::<usize>().unwrap()),
-                Some(p) => {
-                    let n = args
-                        .next()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(3);
-                    (Some(PathBuf::from(p)), n)
-                }
-                None => (None, 3),
-            };
-            if let Err(err) = run_bench_retrieval(&cfg, corpus_path, iters) {
+            let (corpus_path, iters, rerank, rerank_top_k) =
+                match parse_bench_retrieval_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::error!(error = %err, "invalid bench-retrieval arguments");
+                        print_usage();
+                        std::process::exit(1);
+                    }
+                };
+            if let Err(err) =
+                run_bench_retrieval(&cfg, corpus_path, iters, rerank, rerank_top_k)
+            {
                 tracing::error!(error = %err, "retrieval benchmark failed");
                 std::process::exit(1);
             }

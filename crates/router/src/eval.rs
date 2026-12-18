@@ -57,6 +57,50 @@ impl RetrievalMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalRerankStrategy {
+    #[default]
+    None,
+    CrossEncoder,
+    MaxSim,
+}
+
+impl RetrievalRerankStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CrossEncoder => "cross_encoder",
+            Self::MaxSim => "maxsim",
+        }
+    }
+}
+
+impl std::str::FromStr for RetrievalRerankStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "cross_encoder" | "cross-encoder" => Ok(Self::CrossEncoder),
+            "maxsim" => Ok(Self::MaxSim),
+            other => Err(format!(
+                "invalid rerank strategy '{other}' (expected none, cross_encoder, or maxsim)"
+            )),
+        }
+    }
+}
+
+pub trait RetrievalReranker: Send + Sync {
+    fn rerank_candidates(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+        strategy: RetrievalRerankStrategy,
+    ) -> Result<Vec<(usize, f32)>, RouterError>;
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RetrievalQualityMetrics {
     pub recall_at_1: f64,
@@ -64,6 +108,15 @@ pub struct RetrievalQualityMetrics {
     pub recall_at_10: f64,
     pub ndcg_at_10: f64,
     pub mrr: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalStageReport {
+    pub stage: String,
+    pub quality: RetrievalQualityMetrics,
+    pub delta_vs_first_stage: RetrievalQualityMetrics,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +131,8 @@ pub struct RetrievalEvalOutput {
     pub queries_per_sec: f64,
     pub index_bytes: usize,
     pub process_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub stages: Vec<RetrievalStageReport>,
 }
 
 pub fn recall_at_k(ranked_ids: &[String], relevant: &HashSet<&str>, k: usize) -> f64 {
@@ -367,11 +422,44 @@ pub fn default_retrieval_corpus() -> RetrievalCorpus {
     }
 }
 
+fn quality_delta(
+    stage: RetrievalQualityMetrics,
+    first_stage: RetrievalQualityMetrics,
+) -> RetrievalQualityMetrics {
+    RetrievalQualityMetrics {
+        recall_at_1: stage.recall_at_1 - first_stage.recall_at_1,
+        recall_at_5: stage.recall_at_5 - first_stage.recall_at_5,
+        recall_at_10: stage.recall_at_10 - first_stage.recall_at_10,
+        ndcg_at_10: stage.ndcg_at_10 - first_stage.ndcg_at_10,
+        mrr: stage.mrr - first_stage.mrr,
+    }
+}
+
 pub fn evaluate_retrieval_corpus(
     embedder: &dyn TextEmbedder,
     corpus: &RetrievalCorpus,
     mode: RetrievalMode,
     iters: usize,
+) -> Result<RetrievalEvalOutput, RouterError> {
+    evaluate_retrieval_corpus_with_reranker(
+        embedder,
+        corpus,
+        mode,
+        iters,
+        None,
+        RetrievalRerankStrategy::None,
+        0,
+    )
+}
+
+pub fn evaluate_retrieval_corpus_with_reranker(
+    embedder: &dyn TextEmbedder,
+    corpus: &RetrievalCorpus,
+    mode: RetrievalMode,
+    iters: usize,
+    reranker: Option<&dyn RetrievalReranker>,
+    rerank_strategy: RetrievalRerankStrategy,
+    rerank_top_k: usize,
 ) -> Result<RetrievalEvalOutput, RouterError> {
     if corpus.documents.is_empty() {
         return Err(RouterError::EmptyRoutes);
@@ -383,6 +471,17 @@ pub fn evaluate_retrieval_corpus(
             actual: 0,
         });
     }
+    let active_reranker = match rerank_strategy {
+        RetrievalRerankStrategy::None => None,
+        RetrievalRerankStrategy::CrossEncoder | RetrievalRerankStrategy::MaxSim => {
+            Some(reranker.ok_or_else(|| {
+                RouterError::EmbedFailed(format!(
+                    "reranker is required when rerank_strategy is '{}'",
+                    rerank_strategy.as_str()
+                ))
+            })?)
+        }
+    };
     let doc_refs: Vec<&str> = corpus.documents.iter().map(|d| d.text.as_str()).collect();
     let doc_vecs = embedder.embed_batch(&doc_refs)?;
     if doc_vecs.len() != corpus.documents.len() {
@@ -404,6 +503,7 @@ pub fn evaluate_retrieval_corpus(
         doc_matrix.extend_from_slice(&norm);
     }
     let num_docs = corpus.documents.len();
+    let effective_rerank_top_k = rerank_top_k.clamp(1, num_docs);
 
     let (ivf_cfg, hybrid_alpha) = match mode {
         RetrievalMode::Dense => (None, 0.0_f32),
@@ -442,7 +542,7 @@ pub fn evaluate_retrieval_corpus(
             .sum::<usize>();
     }
 
-    let score_one = |query_text: &str| -> Result<Vec<String>, RouterError> {
+    let score_one = |query_text: &str| -> Result<Vec<usize>, RouterError> {
         let raw_q = embedder.embed(query_text)?;
         if raw_q.len() != dim {
             return Err(RouterError::EmbeddingDimMismatch {
@@ -482,38 +582,130 @@ pub fn evaluate_retrieval_corpus(
         };
         let mut order: Vec<(usize, f32)> = final_scores.into_iter().enumerate().collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
-        Ok(order
-            .into_iter()
-            .map(|(idx, _)| corpus.documents[idx].id.clone())
-            .collect())
+        Ok(order.into_iter().map(|(idx, _)| idx).collect())
+    };
+
+    let rerank_one =
+        |reranker: &dyn RetrievalReranker, query_text: &str, stage1_order: &[usize]| {
+            let candidate_indices = &stage1_order[..effective_rerank_top_k];
+            let candidate_docs: Vec<String> = candidate_indices
+                .iter()
+                .map(|&idx| corpus.documents[idx].text.clone())
+                .collect();
+            let reranked = reranker.rerank_candidates(
+                query_text,
+                &candidate_docs,
+                effective_rerank_top_k,
+                rerank_strategy,
+            )?;
+            let mut seen = vec![false; candidate_indices.len()];
+            let mut stage2_order = Vec::with_capacity(stage1_order.len());
+            for (cand_pos, _score) in reranked {
+                if cand_pos < candidate_indices.len() && !seen[cand_pos] {
+                    seen[cand_pos] = true;
+                    stage2_order.push(candidate_indices[cand_pos]);
+                }
+            }
+            for (cand_pos, &doc_idx) in candidate_indices.iter().enumerate() {
+                if !seen[cand_pos] {
+                    stage2_order.push(doc_idx);
+                }
+            }
+            stage2_order.extend_from_slice(&stage1_order[effective_rerank_top_k..]);
+            Ok::<Vec<usize>, RouterError>(stage2_order)
+        };
+
+    let ids_from_order = |order: &[usize]| -> Vec<String> {
+        order
+            .iter()
+            .map(|&idx| corpus.documents[idx].id.clone())
+            .collect()
     };
 
     if let Some(first) = corpus.queries.first() {
-        let _ = score_one(&first.query)?;
+        let warmup_order = score_one(&first.query)?;
+        if let Some(r) = active_reranker {
+            let _ = rerank_one(r, &first.query, &warmup_order)?;
+        }
     }
 
     let iters = iters.max(1);
-    let mut ranked_per_query = Vec::with_capacity(corpus.queries.len());
-    let mut latencies_ms = Vec::with_capacity(corpus.queries.len() * iters);
+    let total_samples = corpus.queries.len() * iters;
+    let mut stage1_ranked = Vec::with_capacity(corpus.queries.len());
+    let mut stage2_ranked = Vec::with_capacity(if active_reranker.is_some() {
+        corpus.queries.len()
+    } else {
+        0
+    });
+    let mut stage1_latencies_ms = Vec::with_capacity(total_samples);
+    let mut stage2_latencies_ms = Vec::with_capacity(if active_reranker.is_some() {
+        total_samples
+    } else {
+        0
+    });
+    let mut total_latencies_ms = Vec::with_capacity(total_samples);
+
     let total_start = Instant::now();
     for iter_idx in 0..iters {
         for q in &corpus.queries {
             let t0 = Instant::now();
-            let ranked = score_one(&q.query)?;
-            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let stage1_order = score_one(&q.query)?;
+            let s1_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            stage1_latencies_ms.push(s1_ms);
+
+            if let Some(r) = active_reranker {
+                let t1 = Instant::now();
+                let stage2_order = rerank_one(r, &q.query, &stage1_order)?;
+                let s2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                stage2_latencies_ms.push(s2_ms);
+                total_latencies_ms.push(s1_ms + s2_ms);
+                if iter_idx == 0 {
+                    stage2_ranked.push(ids_from_order(&stage2_order));
+                }
+            } else {
+                total_latencies_ms.push(s1_ms);
+            }
+
             if iter_idx == 0 {
-                ranked_per_query.push(ranked);
+                stage1_ranked.push(ids_from_order(&stage1_order));
             }
         }
     }
     let total_secs = total_start.elapsed().as_secs_f64();
-    let quality = evaluate_ranked_lists(&corpus.queries, &ranked_per_query);
 
-    latencies_ms.sort_by(f64::total_cmp);
-    let p50_ms = percentile_ms(&latencies_ms, 0.50);
-    let p95_ms = percentile_ms(&latencies_ms, 0.95);
+    let stage1_quality = evaluate_ranked_lists(&corpus.queries, &stage1_ranked);
+    stage1_latencies_ms.sort_by(f64::total_cmp);
+    let stage1_p50_ms = percentile_ms(&stage1_latencies_ms, 0.50);
+    let stage1_p95_ms = percentile_ms(&stage1_latencies_ms, 0.95);
+
+    let mut stages = vec![RetrievalStageReport {
+        stage: "stage1".to_string(),
+        quality: stage1_quality,
+        delta_vs_first_stage: RetrievalQualityMetrics::default(),
+        p50_ms: stage1_p50_ms,
+        p95_ms: stage1_p95_ms,
+    }];
+
+    let quality = if active_reranker.is_some() {
+        let stage2_quality = evaluate_ranked_lists(&corpus.queries, &stage2_ranked);
+        stage2_latencies_ms.sort_by(f64::total_cmp);
+        stages.push(RetrievalStageReport {
+            stage: format!("stage2_{}", rerank_strategy.as_str()),
+            quality: stage2_quality,
+            delta_vs_first_stage: quality_delta(stage2_quality, stage1_quality),
+            p50_ms: percentile_ms(&stage2_latencies_ms, 0.50),
+            p95_ms: percentile_ms(&stage2_latencies_ms, 0.95),
+        });
+        stage2_quality
+    } else {
+        stage1_quality
+    };
+
+    total_latencies_ms.sort_by(f64::total_cmp);
+    let p50_ms = percentile_ms(&total_latencies_ms, 0.50);
+    let p95_ms = percentile_ms(&total_latencies_ms, 0.95);
     let queries_per_sec = if total_secs > 0.0 {
-        latencies_ms.len() as f64 / total_secs
+        total_latencies_ms.len() as f64 / total_secs
     } else {
         0.0
     };
@@ -529,6 +721,7 @@ pub fn evaluate_retrieval_corpus(
         queries_per_sec,
         index_bytes,
         process_rss_bytes: process_rss_bytes(),
+        stages,
     })
 }
 
@@ -659,5 +852,197 @@ mod tests {
             matches!(rss, Some(n) if n > 0),
             "expected positive RSS, got {rss:?}"
         );
+    }
+
+    struct PromotingMockReranker {
+        target_substr: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RetrievalReranker for PromotingMockReranker {
+        fn rerank_candidates(
+            &self,
+            _query: &str,
+            documents: &[String],
+            top_k: usize,
+            _strategy: RetrievalRerankStrategy,
+        ) -> Result<Vec<(usize, f32)>, RouterError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let target_pos = documents
+                .iter()
+                .position(|doc| doc.contains(self.target_substr));
+            let mut out = Vec::with_capacity(top_k);
+            if let Some(pos) = target_pos {
+                out.push((pos, 0.99));
+            }
+            for idx in 0..documents.len() {
+                if Some(idx) != target_pos {
+                    out.push((idx, 0.1));
+                }
+            }
+            out.truncate(top_k);
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn rerank_stage_promotes_relevant_doc_and_computes_exact_deltas() {
+        let corpus = RetrievalCorpus {
+            documents: vec![
+                RetrievalDocument {
+                    id: "d0".to_string(),
+                    text: "vulkan shader first".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d1".to_string(),
+                    text: "misc filler".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d2".to_string(),
+                    text: "misc target_doc".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d3".to_string(),
+                    text: "misc tail".to_string(),
+                },
+            ],
+            queries: vec![RetrievalQuery {
+                query: "vulkan compute".to_string(),
+                relevant_ids: vec!["d2".to_string()],
+            }],
+        };
+
+        let reranker = PromotingMockReranker {
+            target_substr: "target_doc",
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let out_none = evaluate_retrieval_corpus_with_reranker(
+            &TestEmbedder,
+            &corpus,
+            RetrievalMode::Dense,
+            2,
+            Some(&reranker),
+            RetrievalRerankStrategy::None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            reranker.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reranker must not be called when strategy is None"
+        );
+        assert_eq!(out_none.stages.len(), 1);
+        assert_eq!(out_none.stages[0].stage, "stage1");
+        assert!((out_none.quality.recall_at_1 - 0.0).abs() < 1e-12);
+        assert!((out_none.quality.recall_at_5 - 1.0).abs() < 1e-12);
+        assert!((out_none.quality.recall_at_10 - 1.0).abs() < 1e-12);
+        assert!((out_none.quality.ndcg_at_10 - 0.5).abs() < 1e-12);
+        assert!((out_none.quality.mrr - (1.0 / 3.0)).abs() < 1e-12);
+        assert_eq!(out_none.stages[0].delta_vs_first_stage.recall_at_1, 0.0);
+        assert_eq!(out_none.stages[0].delta_vs_first_stage.mrr, 0.0);
+
+        let err = evaluate_retrieval_corpus_with_reranker(
+            &TestEmbedder,
+            &corpus,
+            RetrievalMode::Dense,
+            1,
+            None,
+            RetrievalRerankStrategy::MaxSim,
+            3,
+        );
+        assert!(err.is_err());
+
+        let out_reranked = evaluate_retrieval_corpus_with_reranker(
+            &TestEmbedder,
+            &corpus,
+            RetrievalMode::Dense,
+            2,
+            Some(&reranker),
+            RetrievalRerankStrategy::MaxSim,
+            3,
+        )
+        .unwrap();
+        // 1 warmup + 2 timed iterations
+        assert_eq!(reranker.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(out_reranked.stages.len(), 2);
+        let stage1 = &out_reranked.stages[0];
+        let stage2 = &out_reranked.stages[1];
+        assert_eq!(stage1.stage, "stage1");
+        assert_eq!(stage2.stage, "stage2_maxsim");
+
+        assert!((stage1.quality.recall_at_1 - 0.0).abs() < 1e-12);
+        assert!((stage1.quality.ndcg_at_10 - 0.5).abs() < 1e-12);
+        assert!((stage1.quality.mrr - (1.0 / 3.0)).abs() < 1e-12);
+
+        assert!((stage2.quality.recall_at_1 - 1.0).abs() < 1e-12);
+        assert!((stage2.quality.recall_at_5 - 1.0).abs() < 1e-12);
+        assert!((stage2.quality.recall_at_10 - 1.0).abs() < 1e-12);
+        assert!((stage2.quality.ndcg_at_10 - 1.0).abs() < 1e-12);
+        assert!((stage2.quality.mrr - 1.0).abs() < 1e-12);
+        assert!((out_reranked.quality.recall_at_1 - stage2.quality.recall_at_1).abs() < 1e-12);
+
+        let d = stage2.delta_vs_first_stage;
+        assert!(d.recall_at_1 > 0.0);
+        assert!(d.mrr > 0.0);
+        assert_eq!(d.recall_at_1, stage2.quality.recall_at_1 - stage1.quality.recall_at_1);
+        assert_eq!(d.recall_at_5, stage2.quality.recall_at_5 - stage1.quality.recall_at_5);
+        assert_eq!(d.recall_at_10, stage2.quality.recall_at_10 - stage1.quality.recall_at_10);
+        assert_eq!(d.ndcg_at_10, stage2.quality.ndcg_at_10 - stage1.quality.ndcg_at_10);
+        assert_eq!(d.mrr, stage2.quality.mrr - stage1.quality.mrr);
+        assert!((d.recall_at_1 - 1.0).abs() < 1e-12);
+        assert!((d.ndcg_at_10 - 0.5).abs() < 1e-12);
+        assert!((d.mrr - (2.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rerank_stage_keeps_tail_beyond_top_k_in_stage1_order() {
+        let corpus = RetrievalCorpus {
+            documents: vec![
+                RetrievalDocument {
+                    id: "d0".to_string(),
+                    text: "vulkan shader first".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d1".to_string(),
+                    text: "misc second".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d2".to_string(),
+                    text: "misc target_doc".to_string(),
+                },
+                RetrievalDocument {
+                    id: "d3".to_string(),
+                    text: "misc fourth".to_string(),
+                },
+            ],
+            queries: vec![RetrievalQuery {
+                query: "vulkan compute".to_string(),
+                relevant_ids: vec!["d2".to_string()],
+            }],
+        };
+
+        let reranker = PromotingMockReranker {
+            target_substr: "target_doc",
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        // top_k = 2 excludes d2 (rank 3), so stage2 must keep d2 at rank 3.
+        let out = evaluate_retrieval_corpus_with_reranker(
+            &TestEmbedder,
+            &corpus,
+            RetrievalMode::Dense,
+            1,
+            Some(&reranker),
+            RetrievalRerankStrategy::CrossEncoder,
+            2,
+        )
+        .unwrap();
+        assert_eq!(out.stages.len(), 2);
+        assert_eq!(out.stages[1].stage, "stage2_cross_encoder");
+        assert_eq!(out.stages[1].delta_vs_first_stage.recall_at_1, 0.0);
+        assert_eq!(out.stages[1].delta_vs_first_stage.ndcg_at_10, 0.0);
+        assert_eq!(out.stages[1].delta_vs_first_stage.mrr, 0.0);
+        assert!((out.stages[1].quality.mrr - (1.0 / 3.0)).abs() < 1e-12);
     }
 }
