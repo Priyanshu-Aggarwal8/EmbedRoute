@@ -43,3 +43,40 @@ pub use nomic::GpuNomicModel;
 pub use pipeline::{PipelineCausalDecoder, PipelineShard};
 pub use speculative::{SpeculativeDecoder, SpeculativeStats};
 pub use vit::GpuVitModel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuMemoryBreakdown {
+    pub weight_bytes: usize,
+    pub scratch_bytes: u64,
+    pub kv_cache_bytes: u64,
+}
+
+impl GpuMemoryBreakdown {
+    pub fn peak_vram_estimate_bytes(&self) -> u64 {
+        (self.weight_bytes as u64)
+            .saturating_add(self.scratch_bytes)
+            .saturating_add(self.kv_cache_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuMemoryBreakdown;
+
+    #[test]
+    fn peak_vram_estimate_sums_and_saturates() {
+        let breakdown = GpuMemoryBreakdown {
+            weight_bytes: 1024,
+            scratch_bytes: 2048,
+            kv_cache_bytes: 512,
+        };
+        assert_eq!(breakdown.peak_vram_estimate_bytes(), 3584);
+
+        let overflowing = GpuMemoryBreakdown {
+            weight_bytes: usize::MAX,
+            scratch_bytes: u64::MAX,
+            kv_cache_bytes: 1,
+        };
+        assert_eq!(overflowing.peak_vram_estimate_bytes(), u64::MAX);
+    }
+}

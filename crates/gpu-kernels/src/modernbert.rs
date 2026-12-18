@@ -9,7 +9,8 @@ use crate::bert::{
     select_varlen_attention_shader, upload_linear_and_bias,
 };
 use crate::{
-    GpuContext, GpuError, buffer, dispatch::CompiledKernel, kernels::attention::AttentionParams,
+    GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel,
+    kernels::attention::AttentionParams,
 };
 
 const TILE_SIZE: u32 = 64;
@@ -111,6 +112,7 @@ struct ModernLayerBindGroups {
 struct ModernScratchCache {
     capacity_tokens: usize,
     capacity_batch: usize,
+    allocated_bytes: u64,
     ids_buf: wgpu::Buffer,
     pos_buf: wgpu::Buffer,
     seq_idx_buf: wgpu::Buffer,
@@ -373,9 +375,39 @@ impl ModernScratchCache {
             &[&pool_params, &norm_buf, &cu_seqlens_buf, &pooled_buf],
         );
 
+        let allocated_bytes = ids_buf.size()
+            + pos_buf.size()
+            + seq_idx_buf.size()
+            + cu_seqlens_buf.size()
+            + hidden_a.size()
+            + hidden_b.size()
+            + norm_buf.size()
+            + qkv_buf.size()
+            + q_rot.size()
+            + k_rot.size()
+            + v_buf.size()
+            + attn_buf.size()
+            + proj_buf.size()
+            + gate_buf.size()
+            + up_buf.size()
+            + ffn_mid.size()
+            + pooled_buf.size()
+            + staging_buf.size()
+            + emb_params.size()
+            + ln_params.size()
+            + mm_qkv_params.size()
+            + mm_hh_params.size()
+            + mm_hi_params.size()
+            + mm_ih_params.size()
+            + rope_params.size()
+            + attn_params.size()
+            + swiglu_params.size()
+            + pool_params.size();
+
         Self {
             capacity_tokens,
             capacity_batch,
+            allocated_bytes,
             ids_buf,
             pos_buf,
             seq_idx_buf,
@@ -536,6 +568,22 @@ impl GpuModernBertModel {
 
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.allocated_bytes))
+            .unwrap_or(0)
+    }
+
+    pub fn memory_breakdown(&self) -> GpuMemoryBreakdown {
+        GpuMemoryBreakdown {
+            weight_bytes: self.weight_bytes,
+            scratch_bytes: self.scratch_bytes(),
+            kv_cache_bytes: 0,
+        }
     }
 
     pub fn forward(
@@ -953,5 +1001,90 @@ mod tests {
         assert!(i8_model.weight_bytes() < f32_model.weight_bytes());
         assert!(i4_model.weight_bytes() > 0);
         assert!(i4_model.weight_bytes() < i8_model.weight_bytes());
+    }
+
+    #[test]
+    fn scratch_bytes_grows_with_capacity_and_matches_breakdown() {
+        let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+        let h = 32;
+        let kv_h = 16;
+        let inter = 64;
+        let config = ModernBertConfig {
+            vocab_size: 64,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: inter,
+            max_seq_len: 32,
+            norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            pooling: PoolingStrategy::Mean,
+            is_causal: false,
+        };
+        let weights = ModernBertWeights {
+            config,
+            word_embeddings: zeros(&[64, h]),
+            final_norm_w: zeros(&[h]),
+            lm_head_w: None,
+            layers: vec![ModernBertLayerWeights {
+                attn_norm_w: zeros(&[h]),
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, kv_h]),
+                b_k: zeros(&[kv_h]),
+                w_v: zeros(&[h, kv_h]),
+                b_v: zeros(&[kv_h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                ffn_norm_w: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+            }],
+        };
+
+        let model = GpuModernBertModel::from_weights(&ctx, &weights).unwrap();
+        assert_eq!(model.scratch_bytes(), 0);
+        let init_bd = model.memory_breakdown();
+        assert_eq!(init_bd.weight_bytes, model.weight_bytes());
+        assert_eq!(init_bd.scratch_bytes, 0);
+        assert_eq!(init_bd.kv_cache_bytes, 0);
+        assert_eq!(init_bd.peak_vram_estimate_bytes(), model.weight_bytes() as u64);
+
+        let expected_for = |cap_tokens: usize, cap_batch: usize| -> u64 {
+            let u32_b = (cap_tokens * std::mem::size_of::<u32>()) as u64;
+            let cu_b = ((cap_batch + 1) * std::mem::size_of::<u32>()) as u64;
+            let h_b = (cap_tokens * h * std::mem::size_of::<f32>()) as u64;
+            let kv_b = (cap_tokens * kv_h * std::mem::size_of::<f32>()) as u64;
+            let qkv_b = (cap_tokens * (h + 2 * kv_h) * std::mem::size_of::<f32>()) as u64;
+            let i_b = (cap_tokens * inter * std::mem::size_of::<f32>()) as u64;
+            let p_b = (cap_batch * h * std::mem::size_of::<f32>()) as u64;
+            let uniforms = (8 * 16 + 2 * 32) as u64;
+            3 * u32_b + cu_b + 6 * h_b + 2 * kv_b + qkv_b + 3 * i_b + 2 * p_b + uniforms
+        };
+
+        model.forward(&ctx, &[1, 2], &[1, 1]).unwrap();
+        let small = model.scratch_bytes();
+        assert_eq!(small, expected_for(2, 1));
+
+        model
+            .forward_batch(&ctx, &[(&[1, 2, 3, 4], &[1, 1, 1, 1]), (&[5, 6, 7, 8], &[1, 1, 1, 1])])
+            .unwrap();
+        let large = model.scratch_bytes();
+        assert_eq!(large, expected_for(8, 2));
+        assert!(large > small);
+
+        let bd = model.memory_breakdown();
+        assert_eq!(bd.weight_bytes, model.weight_bytes());
+        assert_eq!(bd.scratch_bytes, large);
+        assert_eq!(bd.kv_cache_bytes, 0);
+        assert_eq!(
+            bd.peak_vram_estimate_bytes(),
+            bd.weight_bytes as u64 + bd.scratch_bytes + bd.kv_cache_bytes
+        );
     }
 }

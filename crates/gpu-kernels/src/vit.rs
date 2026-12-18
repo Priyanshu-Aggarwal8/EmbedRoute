@@ -10,7 +10,7 @@ use crate::bert::{
     select_matmul_shader, upload_linear_and_bias,
 };
 use crate::kernels::attention::AttentionParams;
-use crate::{GpuContext, GpuError, buffer, dispatch::CompiledKernel};
+use crate::{GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel};
 
 const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
@@ -59,6 +59,7 @@ struct VitLayerBgs {
 }
 
 struct VitScratch {
+    allocated_bytes: u64,
     patches_buf: wgpu::Buffer,
     patch_emb_buf: wgpu::Buffer,
     seq_buf: wgpu::Buffer,
@@ -531,6 +532,35 @@ impl GpuVitModel {
             )
         });
 
+        let allocated_bytes = patches_buf.size()
+            + patch_emb_buf.size()
+            + seq_buf.size()
+            + hidden_a.size()
+            + hidden_b.size()
+            + ln_buf.size()
+            + q_buf.size()
+            + k_buf.size()
+            + v_buf.size()
+            + attn_buf.size()
+            + proj_buf.size()
+            + ffn_a.size()
+            + ffn_b.size()
+            + pooled_buf.size()
+            + final_buf.size()
+            + staging_buf.size()
+            + mask_buf.size()
+            + cu_seqlens_buf.size()
+            + patch_mm_params.size()
+            + seq_vec_len.size()
+            + ln_params.size()
+            + mm_hh_params.size()
+            + mm_hi_params.size()
+            + mm_ih_params.size()
+            + attn_params.size()
+            + gelu_params.size()
+            + pool_params.size()
+            + head_mm_params.size();
+
         Ok(Self {
             config: cfg,
             precision: effective_precision,
@@ -540,6 +570,7 @@ impl GpuVitModel {
             cls_token_buf,
             kernels,
             scratch: Mutex::new(VitScratch {
+                allocated_bytes,
                 patches_buf,
                 patch_emb_buf,
                 seq_buf,
@@ -559,6 +590,21 @@ impl GpuVitModel {
 
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch
+            .lock()
+            .map(|s| s.allocated_bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn memory_breakdown(&self) -> GpuMemoryBreakdown {
+        GpuMemoryBreakdown {
+            weight_bytes: self.weight_bytes,
+            scratch_bytes: self.scratch_bytes(),
+            kv_cache_bytes: 0,
+        }
     }
 
     pub fn output_dim(&self) -> usize {
@@ -773,5 +819,81 @@ mod tests {
         assert!(i8_model.weight_bytes() < f32_model.weight_bytes());
         assert!(i4_model.weight_bytes() > 0);
         assert!(i4_model.weight_bytes() < i8_model.weight_bytes());
+    }
+
+    #[test]
+    fn scratch_bytes_matches_allocated_buffers_and_breakdown() {
+        let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+        let h = 32;
+        let inter = 64;
+        let out_dim = 16;
+        let config = VitConfig {
+            image_size: 8,
+            patch_size: 4,
+            num_channels: 3,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            intermediate_size: inter,
+            layer_norm_eps: 1e-6,
+            pooling: PoolingStrategy::Cls,
+            use_cls_token: true,
+        };
+        let patch_dim = config.patch_dim();
+        let num_patches = config.num_patches();
+        let seq = config.seq_len();
+        let weights = VitWeights {
+            config,
+            patch_proj_weight: zeros(&[patch_dim, h]),
+            patch_proj_bias: zeros(&[h]),
+            cls_token: Some(vec![0.0_f32; h]),
+            pos_embedding: zeros(&[seq, h]),
+            pre_ln_weight: Some(zeros(&[h])),
+            pre_ln_bias: Some(zeros(&[h])),
+            layers: vec![VitLayerWeights {
+                ln1_weight: zeros(&[h]),
+                ln1_bias: zeros(&[h]),
+                q_weight: zeros(&[h, h]),
+                q_bias: zeros(&[h]),
+                k_weight: zeros(&[h, h]),
+                k_bias: zeros(&[h]),
+                v_weight: zeros(&[h, h]),
+                v_bias: zeros(&[h]),
+                o_weight: zeros(&[h, h]),
+                o_bias: zeros(&[h]),
+                ln2_weight: zeros(&[h]),
+                ln2_bias: zeros(&[h]),
+                fc1_weight: zeros(&[h, inter]),
+                fc1_bias: zeros(&[inter]),
+                fc2_weight: zeros(&[inter, h]),
+                fc2_bias: zeros(&[h]),
+            }],
+            post_ln_weight: zeros(&[h]),
+            post_ln_bias: zeros(&[h]),
+            proj_weight: Some(zeros(&[h, out_dim])),
+            proj_bias: Some(zeros(&[out_dim])),
+        };
+
+        let model = GpuVitModel::from_weights(&ctx, &weights).unwrap();
+        let expected = (num_patches * patch_dim * 4
+            + num_patches * h * 4
+            + 9 * seq * h * 4
+            + 2 * seq * inter * 4
+            + h * 4
+            + 2 * out_dim * 4
+            + seq * 4
+            + 2 * 4
+            + 9 * 16
+            + 32) as u64;
+        assert_eq!(model.scratch_bytes(), expected);
+
+        let bd = model.memory_breakdown();
+        assert_eq!(bd.weight_bytes, model.weight_bytes());
+        assert_eq!(bd.scratch_bytes, expected);
+        assert_eq!(bd.kv_cache_bytes, 0);
+        assert_eq!(
+            bd.peak_vram_estimate_bytes(),
+            bd.weight_bytes as u64 + bd.scratch_bytes + bd.kv_cache_bytes
+        );
     }
 }
