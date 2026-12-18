@@ -121,8 +121,13 @@ function SidebarContent({
   const canCollapse = Boolean(onToggleCollapse) && !onNavigate;
 
   return (
-    <div className={cn('flex h-full flex-col justify-between gap-3', collapsed ? 'px-2 py-3' : 'px-3 py-3')}>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className={cn('flex h-full flex-col gap-3', collapsed ? 'px-2 py-3' : 'justify-between px-3 py-3')}>
+      <div
+        className={cn(
+          'min-h-0 flex-1 overflow-x-hidden overflow-y-auto',
+          collapsed && '[scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        )}
+      >
         {/* Unified Top Header Row — aligns 1:1 with main top bar */}
         {collapsed ? (
           <div className="mb-3 flex h-14 items-center justify-center">
@@ -308,21 +313,7 @@ function SidebarContent({
         </nav>
       </div>
 
-      {collapsed ? (
-        <div
-          tabIndex={0}
-          role="note"
-          aria-label="Zero-CUDA Engine: Vulkan, Metal, DX12"
-          onMouseEnter={(e) => showTooltip(e.currentTarget, 'Zero-CUDA Engine', 'WGSL')}
-          onFocus={(e) => showTooltip(e.currentTarget, 'Zero-CUDA Engine', 'WGSL')}
-          onMouseLeave={hideTooltip}
-          onBlur={hideTooltip}
-          className="mx-auto flex h-11 w-11 cursor-default items-center justify-center rounded-xl transition-colors hover:bg-[color-mix(in_srgb,var(--md-sys-color-on-surface)_7%,transparent)]"
-          style={{ color: 'var(--md-sys-color-primary)' }}
-        >
-          <BoltIcon className="h-[21px] w-[21px]" />
-        </div>
-      ) : (
+      {!collapsed && (
         <div
           className="rounded-xl px-3 py-2.5 text-xs"
           style={{
