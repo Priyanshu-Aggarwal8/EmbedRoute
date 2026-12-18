@@ -718,11 +718,11 @@ impl BertEmbedder {
     pub fn weight_bytes(&self) -> Option<usize> {
         match &*self.engine {
             ComputeEngine::BertGpu(inner) => Some(inner.1.weight_bytes()),
-            ComputeEngine::NomicGpu(_)
-            | ComputeEngine::ModernBertGpu(_)
-            | ComputeEngine::BertCpu(_)
-            | ComputeEngine::NomicCpu(_)
-            | ComputeEngine::ModernBertCpu(_) => None,
+            ComputeEngine::NomicGpu(inner) => Some(inner.1.weight_bytes()),
+            ComputeEngine::ModernBertGpu(inner) => Some(inner.1.weight_bytes()),
+            ComputeEngine::BertCpu(weights) => Some(weights.weight_bytes()),
+            ComputeEngine::NomicCpu(weights) => Some(weights.weight_bytes()),
+            ComputeEngine::ModernBertCpu(weights) => Some(weights.weight_bytes()),
         }
     }
 
@@ -1397,5 +1397,250 @@ impl VisionEmbedder {
 
     pub fn output_dim(&self) -> usize {
         self.dim
+    }
+}
+
+#[cfg(test)]
+mod gpu_telemetry_tests {
+    use super::*;
+    use embedroute_core::{
+        BertConfig, BertLayerWeights, ModernBertConfig, ModernBertLayerWeights, NomicConfig,
+        NomicLayerWeights, PoolingStrategy, Tensor, TensorShape,
+    };
+
+    struct DummyTokenizer;
+
+    impl Tokenizer for DummyTokenizer {
+        fn encode(&self, _text: &str, _max_len: usize) -> TokenBatch {
+            TokenBatch {
+                input_ids: vec![0],
+                attention_mask: vec![1],
+            }
+        }
+
+        fn encode_pair(&self, _query: &str, _document: &str, _max_len: usize) -> TokenBatch {
+            self.encode("", 0)
+        }
+
+        fn decode(&self, _ids: &[u32]) -> String {
+            String::new()
+        }
+    }
+
+    fn zeros(dims: &[usize]) -> Tensor {
+        Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    fn make_bert() -> BertWeights {
+        let h = 16;
+        let inter = 32;
+        BertWeights {
+            config: BertConfig {
+                vocab_size: 32,
+                hidden_size: h,
+                num_hidden_layers: 1,
+                num_attention_heads: 4,
+                intermediate_size: inter,
+                max_position_embeddings: 16,
+                type_vocab_size: 2,
+                layer_norm_eps: 1e-12,
+                pooling: PoolingStrategy::Mean,
+                position_offset: 0,
+            },
+            word_embeddings: zeros(&[32, h]),
+            position_embeddings: zeros(&[16, h]),
+            token_type_embeddings: zeros(&[2, h]),
+            emb_ln_gamma: zeros(&[h]),
+            emb_ln_beta: zeros(&[h]),
+            layers: vec![BertLayerWeights {
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, h]),
+                b_k: zeros(&[h]),
+                w_v: zeros(&[h, h]),
+                b_v: zeros(&[h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                attn_ln_gamma: zeros(&[h]),
+                attn_ln_beta: zeros(&[h]),
+                w_1: zeros(&[h, inter]),
+                b_1: zeros(&[inter]),
+                w_2: zeros(&[inter, h]),
+                b_2: zeros(&[h]),
+                ffn_ln_gamma: zeros(&[h]),
+                ffn_ln_beta: zeros(&[h]),
+            }],
+        }
+    }
+
+    fn make_nomic() -> NomicWeights {
+        let h = 16;
+        let inter = 32;
+        NomicWeights {
+            config: NomicConfig {
+                vocab_size: 32,
+                hidden_size: h,
+                num_hidden_layers: 1,
+                num_attention_heads: 4,
+                intermediate_size: inter,
+                max_seq_len: 16,
+                type_vocab_size: 2,
+                layer_norm_eps: 1e-12,
+                rope_theta: 10_000.0,
+                pooling: PoolingStrategy::Mean,
+            },
+            word_embeddings: zeros(&[32, h]),
+            token_type_embeddings: zeros(&[2, h]),
+            emb_ln_gamma: zeros(&[h]),
+            emb_ln_beta: zeros(&[h]),
+            layers: vec![NomicLayerWeights {
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, h]),
+                b_k: zeros(&[h]),
+                w_v: zeros(&[h, h]),
+                b_v: zeros(&[h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                attn_ln_gamma: zeros(&[h]),
+                attn_ln_beta: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+                ffn_ln_gamma: zeros(&[h]),
+                ffn_ln_beta: zeros(&[h]),
+            }],
+        }
+    }
+
+    fn make_modernbert() -> ModernBertWeights {
+        let h = 16;
+        let kv_h = 8;
+        let inter = 32;
+        ModernBertWeights {
+            config: ModernBertConfig {
+                vocab_size: 32,
+                hidden_size: h,
+                num_hidden_layers: 1,
+                num_attention_heads: 4,
+                num_kv_heads: 2,
+                intermediate_size: inter,
+                max_seq_len: 16,
+                norm_eps: 1e-5,
+                rope_theta: 10_000.0,
+                pooling: PoolingStrategy::Mean,
+                is_causal: false,
+            },
+            word_embeddings: zeros(&[32, h]),
+            final_norm_w: zeros(&[h]),
+            lm_head_w: None,
+            layers: vec![ModernBertLayerWeights {
+                attn_norm_w: zeros(&[h]),
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, kv_h]),
+                b_k: zeros(&[kv_h]),
+                w_v: zeros(&[h, kv_h]),
+                b_v: zeros(&[kv_h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                ffn_norm_w: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+            }],
+        }
+    }
+
+    #[test]
+    fn backend_weight_bytes_all() {
+        let tok: Arc<dyn Tokenizer> = Arc::new(DummyTokenizer);
+
+        let bert = make_bert();
+        let nomic = make_nomic();
+        let mb = make_modernbert();
+
+        let bert_cpu_bytes = bert.weight_bytes();
+        let nomic_cpu_bytes = nomic.weight_bytes();
+        let mb_cpu_bytes = mb.weight_bytes();
+
+        let bert_cpu = BertEmbedder::from_weights_with_precision(
+            bert.clone(),
+            tok.clone(),
+            16,
+            "bert-cpu",
+            WeightPrecision::F32,
+            true,
+        )
+        .unwrap();
+        let nomic_cpu = BertEmbedder::from_nomic_weights(
+            nomic.clone(),
+            tok.clone(),
+            16,
+            "nomic-cpu",
+            WeightPrecision::F32,
+            true,
+        )
+        .unwrap();
+        let mb_cpu = BertEmbedder::from_modernbert_weights(
+            mb.clone(),
+            tok.clone(),
+            16,
+            "mb-cpu",
+            WeightPrecision::F32,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(bert_cpu.backend_kind(), "cpu");
+        assert_eq!(bert_cpu.weight_bytes(), Some(bert_cpu_bytes));
+        assert_eq!(nomic_cpu.backend_kind(), "cpu");
+        assert_eq!(nomic_cpu.weight_bytes(), Some(nomic_cpu_bytes));
+        assert_eq!(mb_cpu.backend_kind(), "cpu");
+        assert_eq!(mb_cpu.weight_bytes(), Some(mb_cpu_bytes));
+
+        let bert_gpu = BertEmbedder::from_weights_with_precision(
+            bert,
+            tok.clone(),
+            16,
+            "bert-gpu",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap();
+        let nomic_gpu = BertEmbedder::from_nomic_weights(
+            nomic,
+            tok.clone(),
+            16,
+            "nomic-gpu",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap();
+        let mb_gpu = BertEmbedder::from_modernbert_weights(
+            mb,
+            tok,
+            16,
+            "mb-gpu",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(bert_gpu.backend_kind(), "gpu");
+        assert!(bert_gpu.weight_bytes().is_some_and(|b| b > 0));
+        assert_eq!(nomic_gpu.backend_kind(), "gpu");
+        assert_eq!(nomic_gpu.weight_bytes(), Some(nomic_cpu_bytes));
+        assert_eq!(mb_gpu.backend_kind(), "gpu");
+        assert_eq!(
+            mb_gpu.weight_bytes(),
+            Some(mb_cpu_bytes + 16 * std::mem::size_of::<f32>())
+        );
     }
 }

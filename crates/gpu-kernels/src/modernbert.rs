@@ -404,6 +404,7 @@ impl ModernScratchCache {
 pub struct GpuModernBertModel {
     pub config: ModernBertConfig,
     pub precision: WeightPrecision,
+    weight_bytes: usize,
     kernels: ModernKernelCache,
     word_embeddings: wgpu::Buffer,
     zero_type_embeddings: wgpu::Buffer,
@@ -425,19 +426,23 @@ impl GpuModernBertModel {
         weights.config.validate()?;
         let kernels = ModernKernelCache::new(ctx, precision);
         let h = weights.config.hidden_size;
+        let mut total_bytes = 0_usize;
 
         let word_embeddings =
             buffer::storage_read_f32(ctx, "mb-word-emb", weights.word_embeddings.as_slice());
+        total_bytes += word_embeddings.size() as usize;
         let zeros = vec![0.0_f32; h];
         let zero_type_embeddings = buffer::storage_read_f32(ctx, "mb-type-zero", &zeros);
+        total_bytes += zero_type_embeddings.size() as usize;
         let final_norm_w =
             buffer::storage_read_f32(ctx, "mb-final-norm-w", weights.final_norm_w.as_slice());
+        total_bytes += final_norm_w.size() as usize;
 
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (i, l) in weights.layers.iter().enumerate() {
             let (w_qkv_tensor, b_qkv_tensor) =
                 concat_qkv_weights(&l.w_q, &l.w_k, &l.w_v, &l.b_q, &l.b_k, &l.b_v)?;
-            let (w_qkv, b_qkv, _) = upload_linear_and_bias(
+            let (w_qkv, b_qkv, qkv_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("mb-l{i}-wqkv"),
                 &format!("mb-l{i}-bqkv"),
@@ -445,7 +450,7 @@ impl GpuModernBertModel {
                 &b_qkv_tensor,
                 precision,
             )?;
-            let (w_o, b_o, _) = upload_linear_and_bias(
+            let (w_o, b_o, o_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("mb-l{i}-wo"),
                 &format!("mb-l{i}-bo"),
@@ -453,7 +458,7 @@ impl GpuModernBertModel {
                 &l.b_o,
                 precision,
             )?;
-            let (w_gate, b_gate, _) = upload_linear_and_bias(
+            let (w_gate, b_gate, gate_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("mb-l{i}-wg"),
                 &format!("mb-l{i}-bg"),
@@ -461,7 +466,7 @@ impl GpuModernBertModel {
                 &l.b_gate,
                 precision,
             )?;
-            let (w_up, b_up, _) = upload_linear_and_bias(
+            let (w_up, b_up, up_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("mb-l{i}-wu"),
                 &format!("mb-l{i}-bu"),
@@ -469,7 +474,7 @@ impl GpuModernBertModel {
                 &l.b_up,
                 precision,
             )?;
-            let (w_down, b_down, _) = upload_linear_and_bias(
+            let (w_down, b_down, down_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("mb-l{i}-wd"),
                 &format!("mb-l{i}-bd"),
@@ -477,22 +482,36 @@ impl GpuModernBertModel {
                 &l.b_down,
                 precision,
             )?;
+            let attn_norm_w = buffer::storage_read_f32(
+                ctx,
+                &format!("mb-l{i}-attn-nw"),
+                l.attn_norm_w.as_slice(),
+            );
+            let ffn_norm_w = buffer::storage_read_f32(
+                ctx,
+                &format!("mb-l{i}-ffn-nw"),
+                l.ffn_norm_w.as_slice(),
+            );
+            total_bytes += qkv_bytes
+                + o_bytes
+                + gate_bytes
+                + up_bytes
+                + down_bytes
+                + (b_qkv.size()
+                    + b_o.size()
+                    + b_gate.size()
+                    + b_up.size()
+                    + b_down.size()
+                    + attn_norm_w.size()
+                    + ffn_norm_w.size()) as usize;
 
             layers.push(GpuModernLayerWeights {
-                attn_norm_w: buffer::storage_read_f32(
-                    ctx,
-                    &format!("mb-l{i}-attn-nw"),
-                    l.attn_norm_w.as_slice(),
-                ),
+                attn_norm_w,
                 w_qkv,
                 b_qkv,
                 w_o,
                 b_o,
-                ffn_norm_w: buffer::storage_read_f32(
-                    ctx,
-                    &format!("mb-l{i}-ffn-nw"),
-                    l.ffn_norm_w.as_slice(),
-                ),
+                ffn_norm_w,
                 w_gate,
                 b_gate,
                 w_up,
@@ -505,6 +524,7 @@ impl GpuModernBertModel {
         Ok(Self {
             config: weights.config.clone(),
             precision,
+            weight_bytes: total_bytes,
             kernels,
             word_embeddings,
             zero_type_embeddings,
@@ -512,6 +532,10 @@ impl GpuModernBertModel {
             layers,
             scratch: Mutex::new(None),
         })
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
     }
 
     pub fn forward(
@@ -849,5 +873,85 @@ impl GpuModernBertModel {
             .chunks(self.config.hidden_size)
             .map(|c| c.to_vec())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedroute_core::{ModernBertLayerWeights, Tensor, TensorShape};
+
+    fn zeros(dims: &[usize]) -> Tensor {
+        Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn weight_bytes_quantized_smaller_than_f32() {
+        let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+        let h = 32;
+        let kv_h = 16;
+        let inter = 64;
+        let config = ModernBertConfig {
+            vocab_size: 64,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: inter,
+            max_seq_len: 32,
+            norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            pooling: PoolingStrategy::Mean,
+            is_causal: false,
+        };
+        let weights = ModernBertWeights {
+            config,
+            word_embeddings: zeros(&[64, h]),
+            final_norm_w: zeros(&[h]),
+            lm_head_w: None,
+            layers: vec![ModernBertLayerWeights {
+                attn_norm_w: zeros(&[h]),
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, kv_h]),
+                b_k: zeros(&[kv_h]),
+                w_v: zeros(&[h, kv_h]),
+                b_v: zeros(&[kv_h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                ffn_norm_w: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+            }],
+        };
+
+        let f32_model =
+            GpuModernBertModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32)
+                .unwrap();
+        let i8_model = GpuModernBertModel::from_weights_with_precision(
+            &ctx,
+            &weights,
+            WeightPrecision::I8Packed,
+        )
+        .unwrap();
+        let i4_model = GpuModernBertModel::from_weights_with_precision(
+            &ctx,
+            &weights,
+            WeightPrecision::I4Packed,
+        )
+        .unwrap();
+
+        assert_eq!(
+            f32_model.weight_bytes(),
+            weights.weight_bytes() + h * std::mem::size_of::<f32>()
+        );
+        assert!(i8_model.weight_bytes() > 0);
+        assert!(i8_model.weight_bytes() < f32_model.weight_bytes());
+        assert!(i4_model.weight_bytes() > 0);
+        assert!(i4_model.weight_bytes() < i8_model.weight_bytes());
     }
 }

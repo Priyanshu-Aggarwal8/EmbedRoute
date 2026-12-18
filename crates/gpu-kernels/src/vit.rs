@@ -78,6 +78,7 @@ struct VitScratch {
 pub struct GpuVitModel {
     pub config: VitConfig,
     pub precision: WeightPrecision,
+    weight_bytes: usize,
     out_dim: usize,
     has_cls: bool,
     cls_token_buf: Option<wgpu::Buffer>,
@@ -137,7 +138,8 @@ impl GpuVitModel {
             ),
         };
 
-        let (w_patch, b_patch, _) = upload_linear_and_bias(
+        let mut total_bytes = 0_usize;
+        let (w_patch, b_patch, patch_bytes) = upload_linear_and_bias(
             ctx,
             "vit-patch-w",
             "vit-patch-b",
@@ -145,28 +147,36 @@ impl GpuVitModel {
             &weights.patch_proj_bias,
             effective_precision,
         )?;
+        total_bytes += patch_bytes + b_patch.size() as usize;
         let cls_token_buf = weights
             .cls_token
             .as_ref()
             .map(|cls| buffer::storage_rw_buffer_init(ctx, "vit-cls-tok", cls));
+        if let Some(buf) = &cls_token_buf {
+            total_bytes += buf.size() as usize;
+        }
         let pos_buf =
             buffer::storage_read_f32(ctx, "vit-pos-emb", weights.pos_embedding.as_slice());
+        total_bytes += pos_buf.size() as usize;
 
         let pre_ln = match (&weights.pre_ln_weight, &weights.pre_ln_bias) {
-            (Some(w), Some(b)) => Some((
-                buffer::storage_read_f32(ctx, "vit-pre-ln-w", w.as_slice()),
-                buffer::storage_read_f32(ctx, "vit-pre-ln-b", b.as_slice()),
-            )),
+            (Some(w), Some(b)) => {
+                let w_buf = buffer::storage_read_f32(ctx, "vit-pre-ln-w", w.as_slice());
+                let b_buf = buffer::storage_read_f32(ctx, "vit-pre-ln-b", b.as_slice());
+                total_bytes += (w_buf.size() + b_buf.size()) as usize;
+                Some((w_buf, b_buf))
+            }
             _ => None,
         };
         let post_ln_w =
             buffer::storage_read_f32(ctx, "vit-post-ln-w", weights.post_ln_weight.as_slice());
         let post_ln_b =
             buffer::storage_read_f32(ctx, "vit-post-ln-b", weights.post_ln_bias.as_slice());
+        total_bytes += (post_ln_w.size() + post_ln_b.size()) as usize;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for (i, l) in weights.layers.iter().enumerate() {
-            let (w_q, b_q, _) = upload_linear_and_bias(
+            let (w_q, b_q, q_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-wq"),
                 &format!("vit-l{i}-bq"),
@@ -174,7 +184,7 @@ impl GpuVitModel {
                 &l.q_bias,
                 effective_precision,
             )?;
-            let (w_k, b_k, _) = upload_linear_and_bias(
+            let (w_k, b_k, k_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-wk"),
                 &format!("vit-l{i}-bk"),
@@ -182,7 +192,7 @@ impl GpuVitModel {
                 &l.k_bias,
                 effective_precision,
             )?;
-            let (w_v, b_v, _) = upload_linear_and_bias(
+            let (w_v, b_v, v_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-wv"),
                 &format!("vit-l{i}-bv"),
@@ -190,7 +200,7 @@ impl GpuVitModel {
                 &l.v_bias,
                 effective_precision,
             )?;
-            let (w_o, b_o, _) = upload_linear_and_bias(
+            let (w_o, b_o, o_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-wo"),
                 &format!("vit-l{i}-bo"),
@@ -198,7 +208,7 @@ impl GpuVitModel {
                 &l.o_bias,
                 effective_precision,
             )?;
-            let (w_fc1, b_fc1, _) = upload_linear_and_bias(
+            let (w_fc1, b_fc1, fc1_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-fc1-w"),
                 &format!("vit-l{i}-fc1-b"),
@@ -206,7 +216,7 @@ impl GpuVitModel {
                 &l.fc1_bias,
                 effective_precision,
             )?;
-            let (w_fc2, b_fc2, _) = upload_linear_and_bias(
+            let (w_fc2, b_fc2, fc2_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("vit-l{i}-fc2-w"),
                 &format!("vit-l{i}-fc2-b"),
@@ -214,17 +224,33 @@ impl GpuVitModel {
                 &l.fc2_bias,
                 effective_precision,
             )?;
+            let ln1_w =
+                buffer::storage_read_f32(ctx, &format!("vit-l{i}-ln1-w"), l.ln1_weight.as_slice());
+            let ln1_b =
+                buffer::storage_read_f32(ctx, &format!("vit-l{i}-ln1-b"), l.ln1_bias.as_slice());
+            let ln2_w =
+                buffer::storage_read_f32(ctx, &format!("vit-l{i}-ln2-w"), l.ln2_weight.as_slice());
+            let ln2_b =
+                buffer::storage_read_f32(ctx, &format!("vit-l{i}-ln2-b"), l.ln2_bias.as_slice());
+            total_bytes += q_bytes
+                + k_bytes
+                + v_bytes
+                + o_bytes
+                + fc1_bytes
+                + fc2_bytes
+                + (b_q.size()
+                    + b_k.size()
+                    + b_v.size()
+                    + b_o.size()
+                    + b_fc1.size()
+                    + b_fc2.size()
+                    + ln1_w.size()
+                    + ln1_b.size()
+                    + ln2_w.size()
+                    + ln2_b.size()) as usize;
             layers.push(VitLayerGpu {
-                ln1_w: buffer::storage_read_f32(
-                    ctx,
-                    &format!("vit-l{i}-ln1-w"),
-                    l.ln1_weight.as_slice(),
-                ),
-                ln1_b: buffer::storage_read_f32(
-                    ctx,
-                    &format!("vit-l{i}-ln1-b"),
-                    l.ln1_bias.as_slice(),
-                ),
+                ln1_w,
+                ln1_b,
                 w_q,
                 b_q,
                 w_k,
@@ -233,16 +259,8 @@ impl GpuVitModel {
                 b_v,
                 w_o,
                 b_o,
-                ln2_w: buffer::storage_read_f32(
-                    ctx,
-                    &format!("vit-l{i}-ln2-w"),
-                    l.ln2_weight.as_slice(),
-                ),
-                ln2_b: buffer::storage_read_f32(
-                    ctx,
-                    &format!("vit-l{i}-ln2-b"),
-                    l.ln2_bias.as_slice(),
-                ),
+                ln2_w,
+                ln2_b,
                 w_fc1,
                 b_fc1,
                 w_fc2,
@@ -254,7 +272,7 @@ impl GpuVitModel {
             let bias = weights.proj_bias.clone().unwrap_or_else(|| {
                 Tensor::zeros(embedroute_core::TensorShape::new(vec![out_dim]).unwrap())
             });
-            let (wp, bp, _) = upload_linear_and_bias(
+            let (wp, bp, head_bytes) = upload_linear_and_bias(
                 ctx,
                 "vit-head-w",
                 "vit-head-b",
@@ -262,6 +280,7 @@ impl GpuVitModel {
                 &bias,
                 effective_precision,
             )?;
+            total_bytes += head_bytes + bp.size() as usize;
             Some((wp, bp))
         } else {
             None
@@ -515,6 +534,7 @@ impl GpuVitModel {
         Ok(Self {
             config: cfg,
             precision: effective_precision,
+            weight_bytes: total_bytes,
             out_dim,
             has_cls: weights.cls_token.is_some(),
             cls_token_buf,
@@ -535,6 +555,10 @@ impl GpuVitModel {
                 head_proj_bg,
             }),
         })
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
     }
 
     pub fn output_dim(&self) -> usize {
@@ -671,5 +695,83 @@ impl GpuVitModel {
         } else {
             Ok(raw)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedroute_core::{TensorShape, VitLayerWeights};
+
+    fn zeros(dims: &[usize]) -> Tensor {
+        Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn weight_bytes_quantized_smaller_than_f32() {
+        let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+        let h = 32;
+        let inter = 64;
+        let out_dim = 16;
+        let config = VitConfig {
+            image_size: 8,
+            patch_size: 4,
+            num_channels: 3,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            intermediate_size: inter,
+            layer_norm_eps: 1e-6,
+            pooling: PoolingStrategy::Cls,
+            use_cls_token: true,
+        };
+        let patch_dim = config.patch_dim();
+        let seq = config.seq_len();
+        let weights = VitWeights {
+            config,
+            patch_proj_weight: zeros(&[patch_dim, h]),
+            patch_proj_bias: zeros(&[h]),
+            cls_token: Some(vec![0.0_f32; h]),
+            pos_embedding: zeros(&[seq, h]),
+            pre_ln_weight: Some(zeros(&[h])),
+            pre_ln_bias: Some(zeros(&[h])),
+            layers: vec![VitLayerWeights {
+                ln1_weight: zeros(&[h]),
+                ln1_bias: zeros(&[h]),
+                q_weight: zeros(&[h, h]),
+                q_bias: zeros(&[h]),
+                k_weight: zeros(&[h, h]),
+                k_bias: zeros(&[h]),
+                v_weight: zeros(&[h, h]),
+                v_bias: zeros(&[h]),
+                o_weight: zeros(&[h, h]),
+                o_bias: zeros(&[h]),
+                ln2_weight: zeros(&[h]),
+                ln2_bias: zeros(&[h]),
+                fc1_weight: zeros(&[h, inter]),
+                fc1_bias: zeros(&[inter]),
+                fc2_weight: zeros(&[inter, h]),
+                fc2_bias: zeros(&[h]),
+            }],
+            post_ln_weight: zeros(&[h]),
+            post_ln_bias: zeros(&[h]),
+            proj_weight: Some(zeros(&[h, out_dim])),
+            proj_bias: Some(zeros(&[out_dim])),
+        };
+
+        let f32_model =
+            GpuVitModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32).unwrap();
+        let i8_model =
+            GpuVitModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I8Packed)
+                .unwrap();
+        let i4_model =
+            GpuVitModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I4Packed)
+                .unwrap();
+
+        assert_eq!(f32_model.weight_bytes(), weights.weight_bytes());
+        assert!(i8_model.weight_bytes() > 0);
+        assert!(i8_model.weight_bytes() < f32_model.weight_bytes());
+        assert!(i4_model.weight_bytes() > 0);
+        assert!(i4_model.weight_bytes() < i8_model.weight_bytes());
     }
 }

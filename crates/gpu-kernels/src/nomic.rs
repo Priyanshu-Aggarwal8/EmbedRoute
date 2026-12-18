@@ -394,6 +394,7 @@ impl NomicScratchCache {
 pub struct GpuNomicModel {
     config: NomicConfig,
     precision: WeightPrecision,
+    weight_bytes: usize,
     kernels: NomicKernelCache,
     word_embeddings: wgpu::Buffer,
     token_type_embeddings: wgpu::Buffer,
@@ -423,20 +424,25 @@ impl GpuNomicModel {
         }
 
         let kernels = NomicKernelCache::new(ctx, precision);
+        let mut total_bytes = 0_usize;
         let word_embeddings =
             buffer::storage_read_f32(ctx, "nomic-word", weights.word_embeddings.as_slice());
+        total_bytes += word_embeddings.size() as usize;
         let token_type_embeddings =
             buffer::storage_read_f32(ctx, "nomic-type", weights.token_type_embeddings.as_slice());
+        total_bytes += token_type_embeddings.size() as usize;
         let emb_ln_gamma =
             buffer::storage_read_f32(ctx, "nomic-ln-g", weights.emb_ln_gamma.as_slice());
+        total_bytes += emb_ln_gamma.size() as usize;
         let emb_ln_beta =
             buffer::storage_read_f32(ctx, "nomic-ln-b", weights.emb_ln_beta.as_slice());
+        total_bytes += emb_ln_beta.size() as usize;
 
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (i, l) in weights.layers.iter().enumerate() {
             let (raw_w_qkv, raw_b_qkv) =
                 concat_qkv_weights(&l.w_q, &l.w_k, &l.w_v, &l.b_q, &l.b_k, &l.b_v)?;
-            let (w_qkv, b_qkv, _) = upload_linear_and_bias(
+            let (w_qkv, b_qkv, qkv_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("nl{i}-wqkv"),
                 &format!("nl{i}-bqkv"),
@@ -444,7 +450,7 @@ impl GpuNomicModel {
                 &raw_b_qkv,
                 precision,
             )?;
-            let (w_o, b_o, _) = upload_linear_and_bias(
+            let (w_o, b_o, o_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("nl{i}-wo"),
                 &format!("nl{i}-bo"),
@@ -452,7 +458,7 @@ impl GpuNomicModel {
                 &l.b_o,
                 precision,
             )?;
-            let (w_gate, b_gate, _) = upload_linear_and_bias(
+            let (w_gate, b_gate, gate_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("nl{i}-wg"),
                 &format!("nl{i}-bg"),
@@ -460,7 +466,7 @@ impl GpuNomicModel {
                 &l.b_gate,
                 precision,
             )?;
-            let (w_up, b_up, _) = upload_linear_and_bias(
+            let (w_up, b_up, up_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("nl{i}-wu"),
                 &format!("nl{i}-bu"),
@@ -468,7 +474,7 @@ impl GpuNomicModel {
                 &l.b_up,
                 precision,
             )?;
-            let (w_down, b_down, _) = upload_linear_and_bias(
+            let (w_down, b_down, down_bytes) = upload_linear_and_bias(
                 ctx,
                 &format!("nl{i}-wd"),
                 &format!("nl{i}-bd"),
@@ -476,44 +482,51 @@ impl GpuNomicModel {
                 &l.b_down,
                 precision,
             )?;
+            let attn_ln_gamma =
+                buffer::storage_read_f32(ctx, &format!("nl{i}-n1g"), l.attn_ln_gamma.as_slice());
+            let attn_ln_beta =
+                buffer::storage_read_f32(ctx, &format!("nl{i}-n1b"), l.attn_ln_beta.as_slice());
+            let ffn_ln_gamma =
+                buffer::storage_read_f32(ctx, &format!("nl{i}-n2g"), l.ffn_ln_gamma.as_slice());
+            let ffn_ln_beta =
+                buffer::storage_read_f32(ctx, &format!("nl{i}-n2b"), l.ffn_ln_beta.as_slice());
+            total_bytes += qkv_bytes
+                + o_bytes
+                + gate_bytes
+                + up_bytes
+                + down_bytes
+                + (b_qkv.size()
+                    + b_o.size()
+                    + b_gate.size()
+                    + b_up.size()
+                    + b_down.size()
+                    + attn_ln_gamma.size()
+                    + attn_ln_beta.size()
+                    + ffn_ln_gamma.size()
+                    + ffn_ln_beta.size()) as usize;
 
             layers.push(GpuNomicLayerWeights {
                 w_qkv,
                 b_qkv,
                 w_o,
                 b_o,
-                attn_ln_gamma: buffer::storage_read_f32(
-                    ctx,
-                    &format!("nl{i}-n1g"),
-                    l.attn_ln_gamma.as_slice(),
-                ),
-                attn_ln_beta: buffer::storage_read_f32(
-                    ctx,
-                    &format!("nl{i}-n1b"),
-                    l.attn_ln_beta.as_slice(),
-                ),
+                attn_ln_gamma,
+                attn_ln_beta,
                 w_gate,
                 b_gate,
                 w_up,
                 b_up,
                 w_down,
                 b_down,
-                ffn_ln_gamma: buffer::storage_read_f32(
-                    ctx,
-                    &format!("nl{i}-n2g"),
-                    l.ffn_ln_gamma.as_slice(),
-                ),
-                ffn_ln_beta: buffer::storage_read_f32(
-                    ctx,
-                    &format!("nl{i}-n2b"),
-                    l.ffn_ln_beta.as_slice(),
-                ),
+                ffn_ln_gamma,
+                ffn_ln_beta,
             });
         }
 
         Ok(Self {
             config: weights.config.clone(),
             precision,
+            weight_bytes: total_bytes,
             kernels,
             word_embeddings,
             token_type_embeddings,
@@ -522,6 +535,10 @@ impl GpuNomicModel {
             layers,
             scratch: Mutex::new(None),
         })
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
     }
 
     pub fn forward(
@@ -860,5 +877,77 @@ impl GpuNomicModel {
             .chunks(self.config.hidden_size)
             .map(|c| c.to_vec())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedroute_core::{NomicLayerWeights, Tensor, TensorShape};
+
+    fn zeros(dims: &[usize]) -> Tensor {
+        Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn weight_bytes_quantized_smaller_than_f32() {
+        let ctx = GpuContext::new().expect("wgpu adapter should initialize");
+        let h = 32;
+        let inter = 64;
+        let config = NomicConfig {
+            vocab_size: 64,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            intermediate_size: inter,
+            max_seq_len: 32,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            rope_theta: 10_000.0,
+            pooling: PoolingStrategy::Mean,
+        };
+        let weights = NomicWeights {
+            config,
+            word_embeddings: zeros(&[64, h]),
+            token_type_embeddings: zeros(&[2, h]),
+            emb_ln_gamma: zeros(&[h]),
+            emb_ln_beta: zeros(&[h]),
+            layers: vec![NomicLayerWeights {
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, h]),
+                b_k: zeros(&[h]),
+                w_v: zeros(&[h, h]),
+                b_v: zeros(&[h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                attn_ln_gamma: zeros(&[h]),
+                attn_ln_beta: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+                ffn_ln_gamma: zeros(&[h]),
+                ffn_ln_beta: zeros(&[h]),
+            }],
+        };
+
+        let f32_model =
+            GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::F32)
+                .unwrap();
+        let i8_model =
+            GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I8Packed)
+                .unwrap();
+        let i4_model =
+            GpuNomicModel::from_weights_with_precision(&ctx, &weights, WeightPrecision::I4Packed)
+                .unwrap();
+
+        assert_eq!(f32_model.weight_bytes(), weights.weight_bytes());
+        assert!(i8_model.weight_bytes() > 0);
+        assert!(i8_model.weight_bytes() < f32_model.weight_bytes());
+        assert!(i4_model.weight_bytes() > 0);
+        assert!(i4_model.weight_bytes() < i8_model.weight_bytes());
     }
 }
