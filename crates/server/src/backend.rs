@@ -9,8 +9,8 @@ use embedroute_core::{
 };
 use embedroute_gpu::{
     DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer,
-    GpuModernBertModel, GpuNomicModel, GpuVitModel, PipelineCausalDecoder, SpeculativeDecoder,
-    WeightPrecision, maxsim_gpu,
+    GpuMemoryBreakdown, GpuModernBertModel, GpuNomicModel, GpuVitModel, PipelineCausalDecoder,
+    SpeculativeDecoder, WeightPrecision, maxsim_gpu,
 };
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
 
@@ -724,6 +724,29 @@ impl BertEmbedder {
             ComputeEngine::NomicCpu(weights) => Some(weights.weight_bytes()),
             ComputeEngine::ModernBertCpu(weights) => Some(weights.weight_bytes()),
         }
+    }
+
+    pub fn memory_breakdown(&self) -> Option<GpuMemoryBreakdown> {
+        Some(match &*self.engine {
+            ComputeEngine::BertGpu(inner) => inner.1.memory_breakdown(),
+            ComputeEngine::NomicGpu(inner) => inner.1.memory_breakdown(),
+            ComputeEngine::ModernBertGpu(inner) => inner.1.memory_breakdown(),
+            ComputeEngine::BertCpu(weights) => GpuMemoryBreakdown {
+                weight_bytes: weights.weight_bytes(),
+                scratch_bytes: 0,
+                kv_cache_bytes: 0,
+            },
+            ComputeEngine::NomicCpu(weights) => GpuMemoryBreakdown {
+                weight_bytes: weights.weight_bytes(),
+                scratch_bytes: 0,
+                kv_cache_bytes: 0,
+            },
+            ComputeEngine::ModernBertCpu(weights) => GpuMemoryBreakdown {
+                weight_bytes: weights.weight_bytes(),
+                scratch_bytes: 0,
+                kv_cache_bytes: 0,
+            },
+        })
     }
 
     pub fn create_cosine_scorer(
@@ -1641,6 +1664,45 @@ mod gpu_telemetry_tests {
         assert_eq!(
             mb_gpu.weight_bytes(),
             Some(mb_cpu_bytes + 16 * std::mem::size_of::<f32>())
+        );
+    }
+
+    #[test]
+    fn backend_memory_breakdown_cpu_and_gpu() {
+        let tok: Arc<dyn Tokenizer> = Arc::new(DummyTokenizer);
+        let bert = make_bert();
+        let cpu_bytes = bert.weight_bytes();
+
+        let bert_cpu = BertEmbedder::from_weights_with_precision(
+            bert.clone(),
+            tok.clone(),
+            16,
+            "bert-cpu",
+            WeightPrecision::F32,
+            true,
+        )
+        .unwrap();
+        let cpu_bd = bert_cpu.memory_breakdown().unwrap();
+        assert_eq!(cpu_bd.weight_bytes, cpu_bytes);
+        assert_eq!(cpu_bd.scratch_bytes, 0);
+        assert_eq!(cpu_bd.kv_cache_bytes, 0);
+        assert_eq!(cpu_bd.peak_vram_estimate_bytes(), cpu_bytes as u64);
+
+        let bert_gpu = BertEmbedder::from_weights_with_precision(
+            bert,
+            tok,
+            16,
+            "bert-gpu",
+            WeightPrecision::F32,
+            false,
+        )
+        .unwrap();
+        let gpu_bd = bert_gpu.memory_breakdown().unwrap();
+        assert_eq!(Some(gpu_bd.weight_bytes), bert_gpu.weight_bytes());
+        assert_eq!(gpu_bd.kv_cache_bytes, 0);
+        assert_eq!(
+            gpu_bd.peak_vram_estimate_bytes(),
+            (gpu_bd.weight_bytes as u64).saturating_add(gpu_bd.scratch_bytes)
         );
     }
 }

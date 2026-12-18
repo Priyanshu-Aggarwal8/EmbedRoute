@@ -14,7 +14,7 @@ use crate::kernels::argmax::ArgmaxParams;
 use crate::kernels::attention::AttentionParams;
 use crate::kernels::paged_attention::{PagedAttentionParams, ReshapeAndCacheParams};
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
-use crate::{GpuContext, GpuError, buffer, dispatch::CompiledKernel};
+use crate::{GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel};
 
 const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
@@ -130,6 +130,8 @@ pub struct DecodeActiveSlot {
 pub(crate) struct DecoderSessionState {
     alloc: PagedBlockAllocator,
     _kv_caches: Vec<LayerKvBuffers>,
+    kv_cache_bytes: u64,
+    scratch_bytes: u64,
     prefix_cache: PrefixCache,
     next_seq_id: u64,
     max_seq_len: usize,
@@ -500,9 +502,58 @@ impl DecoderSessionState {
             &[&argmax_params, &logits_buf, &argmax_ids_buf],
         );
 
+        let kv_cache_bytes: u64 = kv_caches
+            .iter()
+            .map(|kv| kv.k_cache.size().saturating_add(kv.v_cache.size()))
+            .sum();
+        let scratch_bytes: u64 = [
+            &ids_buf,
+            &pos_buf,
+            &seq_idx_buf,
+            &cu_seqlens_buf,
+            &slot_mapping_buf,
+            &block_table_buf,
+            &context_len_buf,
+            &hidden_a,
+            &hidden_b,
+            &norm_buf,
+            &qkv_buf,
+            &q_rot,
+            &k_rot,
+            &v_buf,
+            &attn_buf,
+            &proj_buf,
+            &gate_buf,
+            &up_buf,
+            &ffn_mid,
+            &last_norm_buf,
+            &logits_buf,
+            &logits_staging,
+            &argmax_ids_buf,
+            &argmax_staging,
+            &emb_params,
+            &ln_params,
+            &mm_qkv_params,
+            &mm_hh_params,
+            &mm_hi_params,
+            &mm_ih_params,
+            &mm_hv_params,
+            &rope_params,
+            &reshape_params,
+            &attn_varlen_params,
+            &attn_paged_params,
+            &swiglu_params,
+            &argmax_params,
+        ]
+        .into_iter()
+        .map(wgpu::Buffer::size)
+        .fold(0_u64, u64::saturating_add);
+
         Ok(Self {
             alloc,
             _kv_caches: kv_caches,
+            kv_cache_bytes,
+            scratch_bytes,
             prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES),
             next_seq_id: 1,
             max_seq_len,
@@ -546,6 +597,8 @@ impl DecoderSessionState {
         Ok(Self {
             alloc: PagedBlockAllocator::new(1)?,
             _kv_caches: Vec::new(),
+            kv_cache_bytes: 0,
+            scratch_bytes: 0,
             prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES),
             next_seq_id: 1,
             max_seq_len: 1,
@@ -777,6 +830,52 @@ impl GpuCausalDecoder {
     pub fn max_decode_batch(&self) -> Result<usize, GpuError> {
         let session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         Ok(session.max_decode_batch)
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        let mut total = [
+            &self.word_embeddings,
+            &self.zero_type_embeddings,
+            &self.final_norm_w,
+            &self.lm_head_w,
+            &self.lm_head_b,
+        ]
+        .into_iter()
+        .map(wgpu::Buffer::size)
+        .fold(0_u64, u64::saturating_add);
+        for l in &self.layers {
+            total = [
+                &l.attn_norm_w,
+                &l.w_qkv,
+                &l.b_qkv,
+                &l.w_o,
+                &l.b_o,
+                &l.ffn_norm_w,
+                &l.w_gate,
+                &l.b_gate,
+                &l.w_up,
+                &l.b_up,
+                &l.w_down,
+                &l.b_down,
+            ]
+            .into_iter()
+            .map(wgpu::Buffer::size)
+            .fold(total, u64::saturating_add);
+        }
+        usize::try_from(total).unwrap_or(usize::MAX)
+    }
+
+    pub fn memory_breakdown(&self) -> GpuMemoryBreakdown {
+        let (scratch_bytes, kv_cache_bytes) = self
+            .session
+            .lock()
+            .map(|s| (s.scratch_bytes, s.kv_cache_bytes))
+            .unwrap_or((0, 0));
+        GpuMemoryBreakdown {
+            weight_bytes: self.weight_bytes(),
+            scratch_bytes,
+            kv_cache_bytes,
+        }
     }
 
     pub fn next_token_logits_gpu(
@@ -1759,4 +1858,81 @@ fn buffer_dummy_bg(ctx: &GpuContext) -> wgpu::BindGroup {
         layout: &layout,
         entries: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedroute_core::{ModernBertLayerWeights, PoolingStrategy};
+
+    fn zeros(dims: &[usize]) -> Tensor {
+        Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn memory_breakdown_reports_weights_kv_and_scratch() {
+        let h = 16;
+        let kv_heads = 2;
+        let heads = 4;
+        let head_dim = h / heads;
+        let kv_h = kv_heads * head_dim;
+        let inter = 32;
+        let max_seq_len = 16;
+        let weights = ModernBertWeights {
+            config: ModernBertConfig {
+                vocab_size: 32,
+                hidden_size: h,
+                num_hidden_layers: 1,
+                num_attention_heads: heads,
+                num_kv_heads: kv_heads,
+                intermediate_size: inter,
+                max_seq_len,
+                norm_eps: 1e-5,
+                rope_theta: 10_000.0,
+                pooling: PoolingStrategy::LastToken,
+                is_causal: true,
+            },
+            word_embeddings: zeros(&[32, h]),
+            final_norm_w: zeros(&[h]),
+            lm_head_w: None,
+            layers: vec![ModernBertLayerWeights {
+                attn_norm_w: zeros(&[h]),
+                w_q: zeros(&[h, h]),
+                b_q: zeros(&[h]),
+                w_k: zeros(&[h, kv_h]),
+                b_k: zeros(&[kv_h]),
+                w_v: zeros(&[h, kv_h]),
+                b_v: zeros(&[kv_h]),
+                w_o: zeros(&[h, h]),
+                b_o: zeros(&[h]),
+                ffn_norm_w: zeros(&[h]),
+                w_gate: zeros(&[h, inter]),
+                b_gate: zeros(&[inter]),
+                w_up: zeros(&[h, inter]),
+                b_up: zeros(&[inter]),
+                w_down: zeros(&[inter, h]),
+                b_down: zeros(&[h]),
+            }],
+        };
+
+        let ctx = GpuContext::new().expect("GPU context required");
+        let decoder = GpuCausalDecoder::from_weights(&ctx, &weights).expect("decoder init");
+        let bd = decoder.memory_breakdown();
+
+        let num_pages = (max_seq_len.div_ceil(KV_PAGE_SIZE).max(1) * 4).max(16);
+        let expected_cache_bytes = (num_pages * kv_heads * KV_PAGE_SIZE * head_dim * 4) as u64;
+        let expected_kv_bytes = 2 * weights.layers.len() as u64 * expected_cache_bytes;
+
+        assert!(bd.weight_bytes > 0);
+        assert_eq!(bd.weight_bytes, decoder.weight_bytes());
+        assert_eq!(bd.kv_cache_bytes, expected_kv_bytes);
+        assert!(bd.kv_cache_bytes > 0);
+        assert!(bd.scratch_bytes > 0);
+        assert_eq!(
+            bd.peak_vram_estimate_bytes(),
+            (bd.weight_bytes as u64)
+                .saturating_add(bd.scratch_bytes)
+                .saturating_add(bd.kv_cache_bytes)
+        );
+    }
 }

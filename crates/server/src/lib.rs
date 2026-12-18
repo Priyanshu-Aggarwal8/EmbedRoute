@@ -971,6 +971,25 @@ pub struct RetrievalBenchmarkRow {
     pub weight_bytes: Option<usize>,
     pub index_bytes: usize,
     pub process_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub scratch_bytes: Option<u64>,
+    #[serde(default)]
+    pub kv_cache_bytes: Option<u64>,
+    #[serde(default)]
+    pub peak_vram_estimate_bytes: Option<u64>,
+}
+
+fn retrieval_memory_breakdown(
+    embedder: &backend::BertEmbedder,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    match embedder.memory_breakdown() {
+        Some(bd) => (
+            Some(bd.scratch_bytes),
+            Some(bd.kv_cache_bytes),
+            Some(bd.peak_vram_estimate_bytes()),
+        ),
+        None => (None, None, None),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1003,6 +1022,8 @@ pub fn run_retrieval_benchmark(
         dim = cpu_emb.dim();
         for &mode in modes {
             let out = evaluate_retrieval_corpus(&*cpu_emb, corpus, mode, iters.min(5))?;
+            let (scratch_bytes, kv_cache_bytes, peak_vram_estimate_bytes) =
+                retrieval_memory_breakdown(&cpu_emb);
             rows.push(RetrievalBenchmarkRow {
                 model: cpu_emb.model_name().to_string(),
                 adapter: "cpu_reference".to_string(),
@@ -1023,6 +1044,9 @@ pub fn run_retrieval_benchmark(
                 weight_bytes: cpu_emb.weight_bytes(),
                 index_bytes: out.index_bytes,
                 process_rss_bytes: out.process_rss_bytes,
+                scratch_bytes,
+                kv_cache_bytes,
+                peak_vram_estimate_bytes,
             });
         }
     }
@@ -1041,6 +1065,8 @@ pub fn run_retrieval_benchmark(
         adapter = emb.adapter_name().to_string();
         for &mode in modes {
             let out = evaluate_retrieval_corpus(&*emb, corpus, mode, iters)?;
+            let (scratch_bytes, kv_cache_bytes, peak_vram_estimate_bytes) =
+                retrieval_memory_breakdown(&emb);
             rows.push(RetrievalBenchmarkRow {
                 model: emb.model_name().to_string(),
                 adapter: emb.adapter_name().to_string(),
@@ -1061,6 +1087,9 @@ pub fn run_retrieval_benchmark(
                 weight_bytes: emb.weight_bytes(),
                 index_bytes: out.index_bytes,
                 process_rss_bytes: out.process_rss_bytes,
+                scratch_bytes,
+                kv_cache_bytes,
+                peak_vram_estimate_bytes,
             });
         }
     }
@@ -1777,5 +1806,47 @@ mod tests {
         assert!(!verify_bearer(Some("secret-123"), Some("Bearer wrong")));
         assert!(!verify_bearer(Some("secret-123"), None));
         assert!(verify_bearer(None, None));
+    }
+
+    #[test]
+    fn retrieval_benchmark_row_serializes_memory_breakdown_fields() {
+        let row = RetrievalBenchmarkRow {
+            model: "test-model".to_string(),
+            adapter: "test-adapter".to_string(),
+            backend: "gpu".to_string(),
+            precision: "f32".to_string(),
+            mode: "dense".to_string(),
+            documents: 10,
+            queries: 4,
+            iters: 3,
+            recall_at_1: 0.5,
+            recall_at_5: 0.75,
+            recall_at_10: 1.0,
+            ndcg_at_10: 0.8,
+            mrr: 0.65,
+            p50_ms: 1.2,
+            p95_ms: 2.3,
+            queries_per_sec: 100.0,
+            weight_bytes: Some(4096),
+            index_bytes: 512,
+            process_rss_bytes: Some(8192),
+            scratch_bytes: Some(1024),
+            kv_cache_bytes: Some(2048),
+            peak_vram_estimate_bytes: Some(7168),
+        };
+        let value = serde_json::to_value(&row).expect("serialize RetrievalBenchmarkRow");
+        assert_eq!(value.get("scratch_bytes").and_then(|v| v.as_u64()), Some(1024));
+        assert_eq!(value.get("kv_cache_bytes").and_then(|v| v.as_u64()), Some(2048));
+        assert_eq!(
+            value
+                .get("peak_vram_estimate_bytes")
+                .and_then(|v| v.as_u64()),
+            Some(7168)
+        );
+        let roundtrip: RetrievalBenchmarkRow =
+            serde_json::from_value(value).expect("deserialize RetrievalBenchmarkRow");
+        assert_eq!(roundtrip.scratch_bytes, Some(1024));
+        assert_eq!(roundtrip.kv_cache_bytes, Some(2048));
+        assert_eq!(roundtrip.peak_vram_estimate_bytes, Some(7168));
     }
 }
