@@ -422,6 +422,45 @@ Kernel-level microbenchmarks (`cargo bench -p embedroute-benches --bench kernels
 
 ---
 
+## 3.5 BEIR SciFact Retrieval Capture (`100` docs, `25` queries, `--seed 0`)
+
+Measured on `v6.0.0` (`3333eb1`, `NVIDIA GeForce MX450`, Vulkan, `supports_shader_f16=true`, `pipeline_cache_status="hit"`) with `BAAI/bge-small-en-v1.5` (`384`-dim) using the official BEIR `scifact.zip` dataset converted via:
+
+```powershell
+python examples/convert_beir_corpus.py --format beir --input scifact --output scifact_100x25.json --max-docs 100 --max-queries 25 --seed 0
+# wrote 100 docs, 25 queries, avg_relevant=1.04, skipped_orphan_qrels=0
+embedroute-server bench-retrieval scifact_100x25.json 1 --rerank none
+```
+
+| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | dR@1 | dNDCG@10 | dMRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cpu | cpu_f32 | dense | none | 0.860 | 0.920 | 0.920 | 0.900 | 0.897 | n/a | n/a | n/a | 79.30 | 122.43 | 12.2 | 126.69 | 150.0 |
+| cpu | cpu_f32 | ivf(c=4,p=2) | none | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | n/a | n/a | n/a | 78.96 | 124.47 | 11.6 | 126.69 | 156.8 |
+| cpu | cpu_f32 | hybrid(a=0.35) | none | 0.820 | 0.960 | 1.000 | 0.923 | 0.898 | n/a | n/a | n/a | 77.56 | 115.71 | 12.4 | 126.69 | 150.0 |
+| gpu | f32 | dense | none | 0.860 | 0.920 | 0.920 | 0.900 | 0.897 | n/a | n/a | n/a | 16.56 | 19.57 | 59.6 | 126.46 | 150.0 |
+| gpu | f32 | ivf(c=4,p=2) | none | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | n/a | n/a | n/a | 16.23 | 17.81 | 60.8 | 126.46 | 156.8 |
+| gpu | f32 | hybrid(a=0.35) | none | 0.820 | 0.960 | 1.000 | 0.923 | 0.898 | n/a | n/a | n/a | 16.85 | 18.78 | 58.7 | 126.46 | 150.0 |
+| gpu | f16_packed | dense | none | 0.860 | 0.920 | 0.920 | 0.900 | 0.897 | n/a | n/a | n/a | 16.35 | 17.97 | 60.6 | 85.96 | 150.0 |
+| gpu | f16_packed | ivf(c=4,p=2) | none | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | n/a | n/a | n/a | 15.99 | 18.20 | 61.5 | 85.96 | 156.8 |
+| gpu | f16_packed | hybrid(a=0.35) | none | 0.820 | 0.960 | 1.000 | 0.923 | 0.898 | n/a | n/a | n/a | 16.17 | 18.01 | 60.9 | 85.96 | 150.0 |
+| gpu | f16_hw | dense | none | 0.860 | 0.920 | 0.920 | 0.900 | 0.897 | n/a | n/a | n/a | 15.85 | 16.94 | 62.5 | 85.96 | 150.0 |
+| gpu | f16_hw | ivf(c=4,p=2) | none | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | n/a | n/a | n/a | 15.84 | 17.04 | 62.8 | 85.96 | 156.8 |
+| gpu | f16_hw | hybrid(a=0.35) | none | 0.820 | 0.960 | 1.000 | 0.923 | 0.898 | n/a | n/a | n/a | 16.16 | 17.69 | 61.9 | 85.96 | 150.0 |
+| gpu | i8_packed | dense | none | 0.860 | 0.920 | 0.920 | 0.900 | 0.898 | n/a | n/a | n/a | 14.98 | 17.19 | 66.5 | 65.71 | 150.0 |
+| gpu | i8_packed | ivf(c=4,p=2) | none | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | n/a | n/a | n/a | 15.08 | 16.70 | 66.0 | 65.71 | 156.8 |
+| gpu | i8_packed | hybrid(a=0.35) | none | 0.820 | 0.960 | 1.000 | 0.923 | 0.898 | n/a | n/a | n/a | 14.82 | 16.36 | 66.6 | 65.71 | 150.0 |
+| gpu | i4_packed | dense | none | 0.860 | 0.920 | 0.920 | 0.905 | 0.903 | n/a | n/a | n/a | 15.68 | 16.96 | 63.3 | 55.59 | 150.0 |
+| gpu | i4_packed | ivf(c=4,p=2) | none | 0.860 | 0.920 | 0.920 | 0.905 | 0.904 | n/a | n/a | n/a | 15.39 | 18.31 | 63.6 | 55.59 | 156.8 |
+| gpu | i4_packed | hybrid(a=0.35) | none | 0.820 | 0.960 | 0.960 | 0.905 | 0.890 | n/a | n/a | n/a | 15.56 | 17.62 | 63.6 | 55.59 | 150.0 |
+
+Observations:
+- `i8_packed` (`65.71 MB` weights vs `126.46 MB` `f32`) delivers identical `Recall@10` / `NDCG@10` to `f32` and CPU reference across all three modes while reaching the lowest p50 latency (`14.82 ms`, `66.6 q/s`, ~5.3x faster than CPU `f32`).
+- `hybrid(a=0.35)` lifts `Recall@10` from `0.920` to `1.000` and `NDCG@10` from `0.900` to `0.923` across `f32`, `f16_packed`, `f16_hw`, and `i8_packed`.
+- `i4_packed` (`55.59 MB`) keeps `dense` `NDCG@10` at `0.905` and dips slightly on `hybrid` (`Recall@10` `0.960` vs `1.000`, `NDCG@10` `0.905` vs `0.923`).
+- Windows process RSS (`process_rss_bytes`) was measured at `155,447,296` bytes (~148 MiB) on `cpu_f32` dense.
+
+Note: `--rerank maxsim` on `100x25` exceeded 300s because `bench-retrieval` currently runs uncached CPU `MaxSim` document-token forward passes across all 3 modes when `include_cpu` is enabled.
+
 ## 4. Pending Bare-Metal Vendor Captures
 
 These slots are intentionally empty until bare-metal captures are run on external hardware. Follow the **Reproducible Capture Protocol** at the top of this file and replace `pending capture` cells with exact tool output.
