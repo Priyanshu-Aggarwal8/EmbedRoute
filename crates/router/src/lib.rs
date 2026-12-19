@@ -17,7 +17,7 @@ pub use eval::{
     evaluate_retrieval_corpus, ndcg_at_k, process_rss_bytes, recall_at_k, reciprocal_rank,
 };
 pub mod wal;
-pub use wal::{RouteWal, crc32, wal_path_for};
+pub use wal::{PersistenceFaultHook, PersistenceFaultPoint, RouteWal, crc32, wal_path_for};
 
 const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
 const INDEX_MAGIC_V2: &[u8; 8] = b"EMRTIDX2";
@@ -46,6 +46,18 @@ pub enum RouterError {
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match write_atomic_with_fault_hook(path, bytes, None) {
+        Ok(()) => Ok(()),
+        Err(RouterError::Io(err)) => Err(err),
+        Err(other) => Err(std::io::Error::other(other)),
+    }
+}
+
+fn write_atomic_with_fault_hook(
+    path: &Path,
+    bytes: &[u8],
+    fault_hook: Option<&PersistenceFaultHook>,
+) -> Result<(), RouterError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -66,11 +78,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })();
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
+    }
+    if let Some(hook) = fault_hook {
+        hook(PersistenceFaultPoint::AfterSnapshotTempWrite)?;
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
+    }
+    if let Some(hook) = fault_hook {
+        hook(PersistenceFaultPoint::AfterSnapshotRenameBeforeAck)?;
     }
     Ok(())
 }
@@ -1397,6 +1415,7 @@ pub struct RouteStore {
     state_path: Option<PathBuf>,
     wal: Option<RouteWal>,
     compact_every: usize,
+    fault_hook: Option<PersistenceFaultHook>,
     state: Mutex<RouteStoreState>,
     router: RwLock<Arc<SemanticRouter>>,
     active_gen: AtomicU64,
@@ -1420,6 +1439,7 @@ impl RouteStore {
             state_path,
             wal,
             compact_every: default_wal_compact_every(),
+            fault_hook: None,
             state: Mutex::new(RouteStoreState {
                 records: BTreeMap::new(),
                 active_generation: Generation(0),
@@ -1474,6 +1494,7 @@ impl RouteStore {
             state_path: Some(state_path),
             wal: Some(wal),
             compact_every: default_wal_compact_every(),
+            fault_hook: None,
             state: Mutex::new(RouteStoreState {
                 records: snapshot.records,
                 active_generation: snapshot.generation,
@@ -1489,6 +1510,11 @@ impl RouteStore {
         self
     }
 
+    pub fn with_persistence_fault_hook(mut self, hook: PersistenceFaultHook) -> Self {
+        self.fault_hook = Some(hook);
+        self
+    }
+
     pub fn wal(&self) -> Option<&RouteWal> {
         self.wal.as_ref()
     }
@@ -1498,7 +1524,7 @@ impl RouteStore {
             return Ok(());
         };
         let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
-        compact_state_locked(path, self.wal.as_ref(), &mut guard)
+        compact_state_locked(path, self.wal.as_ref(), &mut guard, self.fault_hook.as_ref())
     }
 
     pub fn with_matrix_scorer_factory(
@@ -1694,7 +1720,10 @@ impl RouteStore {
         };
         let wal_ref = self.wal.as_ref().or(opened_wal.as_ref());
         if let Some(wal) = wal_ref {
-            wal.append_and_sync(&mutation)?;
+            wal.append_and_sync_with_hook(&mutation, self.fault_hook.as_ref())?;
+            if let Some(hook) = &self.fault_hook {
+                hook(PersistenceFaultPoint::AfterWalAppend)?;
+            }
         }
 
         let mut router_guard = self
@@ -1716,7 +1745,7 @@ impl RouteStore {
         if guard.wal_entries_since_compact >= self.compact_every
             && let Some(path) = &self.state_path
         {
-            compact_state_locked(path, wal_ref, &mut guard)?;
+            compact_state_locked(path, wal_ref, &mut guard, self.fault_hook.as_ref())?;
         }
 
         Ok(MutationOutcome {
@@ -1747,8 +1776,9 @@ fn compact_state_locked(
     path: &Path,
     wal: Option<&RouteWal>,
     guard: &mut RouteStoreState,
+    fault_hook: Option<&PersistenceFaultHook>,
 ) -> Result<(), RouterError> {
-    persist_route_state(path, guard.active_generation, &guard.records)?;
+    persist_route_state_with_hook(path, guard.active_generation, &guard.records, fault_hook)?;
     if let Some(wal) = wal {
         wal.truncate()?;
     }
@@ -1794,13 +1824,22 @@ fn persist_route_state(
     generation: Generation,
     records: &BTreeMap<String, RouteRecord>,
 ) -> Result<(), RouterError> {
+    persist_route_state_with_hook(path, generation, records, None)
+}
+
+fn persist_route_state_with_hook(
+    path: &Path,
+    generation: Generation,
+    records: &BTreeMap<String, RouteRecord>,
+    fault_hook: Option<&PersistenceFaultHook>,
+) -> Result<(), RouterError> {
     let snapshot = RouteStateSnapshot {
         generation,
         records: records.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&snapshot)
         .map_err(|e| RouterError::InvalidState(e.to_string()))?;
-    write_atomic(path, &bytes)?;
+    write_atomic_with_fault_hook(path, &bytes, fault_hook)?;
     Ok(())
 }
 

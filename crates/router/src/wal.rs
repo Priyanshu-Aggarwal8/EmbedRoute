@@ -1,9 +1,22 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::{Generation, RouteMutation, RouterError};
+
+/// Persistence boundaries at which tests can deterministically inject faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistenceFaultPoint {
+    BeforeWalSync,
+    AfterWalAppend,
+    AfterSnapshotTempWrite,
+    AfterSnapshotRenameBeforeAck,
+}
+
+/// Optional callback invoked at each [`PersistenceFaultPoint`].
+pub type PersistenceFaultHook =
+    Arc<dyn Fn(PersistenceFaultPoint) -> Result<(), RouterError> + Send + Sync>;
 
 const HEADER_LEN: usize = 8;
 const CRC32_TABLE: [u32; 256] = make_crc32_table();
@@ -86,6 +99,18 @@ impl RouteWal {
     ///
     /// Returns the total frame size written in bytes (header + payload).
     pub fn append_and_sync(&self, mutation: &RouteMutation) -> Result<usize, RouterError> {
+        self.append_and_sync_with_hook(mutation, None)
+    }
+
+    /// Appends a single CRC32-framed JSON mutation, invoking `fault_hook` (if provided) at
+    /// [`PersistenceFaultPoint::BeforeWalSync`] before calling `sync_data()`.
+    ///
+    /// Returns the total frame size written in bytes (header + payload).
+    pub fn append_and_sync_with_hook(
+        &self,
+        mutation: &RouteMutation,
+        fault_hook: Option<&PersistenceFaultHook>,
+    ) -> Result<usize, RouterError> {
         let payload =
             serde_json::to_vec(mutation).map_err(|e| RouterError::InvalidState(e.to_string()))?;
         let len = u32::try_from(payload.len())
@@ -100,6 +125,11 @@ impl RouteWal {
         let mut file = self.file.lock().map_err(|_| RouterError::CachePoisoned)?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(&frame)?;
+        if let Some(hook) = fault_hook {
+            drop(file);
+            hook(PersistenceFaultPoint::BeforeWalSync)?;
+            file = self.file.lock().map_err(|_| RouterError::CachePoisoned)?;
+        }
         file.sync_data()?;
         Ok(frame.len())
     }
