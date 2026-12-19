@@ -16,6 +16,8 @@ pub use eval::{
     RetrievalQualityMetrics, RetrievalQuery, default_retrieval_corpus, evaluate_ranked_lists,
     evaluate_retrieval_corpus, ndcg_at_k, process_rss_bytes, recall_at_k, reciprocal_rank,
 };
+pub mod wal;
+pub use wal::{RouteWal, crc32, wal_path_for};
 
 const INDEX_MAGIC: &[u8; 8] = b"EMRTIDX1";
 const INDEX_MAGIC_V2: &[u8; 8] = b"EMRTIDX2";
@@ -1368,9 +1370,20 @@ pub struct RouteStateSummary {
     pub routes: Vec<RouteRecordSummary>,
 }
 
+pub const DEFAULT_WAL_COMPACT_EVERY: usize = 64;
+
+fn default_wal_compact_every() -> usize {
+    std::env::var("EMBEDROUTE_WAL_COMPACT_EVERY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_WAL_COMPACT_EVERY)
+}
+
 struct RouteStoreState {
     records: BTreeMap<String, RouteRecord>,
     active_generation: Generation,
+    wal_entries_since_compact: usize,
 }
 
 pub type MatrixScorerFactory =
@@ -1382,6 +1395,8 @@ pub struct RouteStore {
     semantic_cache: Option<(usize, f32)>,
     scorer_factory: Option<MatrixScorerFactory>,
     state_path: Option<PathBuf>,
+    wal: Option<RouteWal>,
+    compact_every: usize,
     state: Mutex<RouteStoreState>,
     router: RwLock<Arc<SemanticRouter>>,
     active_gen: AtomicU64,
@@ -1394,15 +1409,21 @@ impl RouteStore {
         state_path: Option<PathBuf>,
     ) -> Self {
         let router = Arc::new(SemanticRouter::empty(embedder.clone(), config.clone()));
+        let wal = state_path
+            .as_deref()
+            .and_then(|path| RouteWal::open(wal_path_for(path)).ok());
         Self {
             embedder,
             config,
             semantic_cache: None,
             scorer_factory: None,
             state_path,
+            wal,
+            compact_every: default_wal_compact_every(),
             state: Mutex::new(RouteStoreState {
                 records: BTreeMap::new(),
                 active_generation: Generation(0),
+                wal_entries_since_compact: 0,
             }),
             router: RwLock::new(router),
             active_gen: AtomicU64::new(0),
@@ -1414,12 +1435,34 @@ impl RouteStore {
         config: RouterConfig,
         state_path: PathBuf,
     ) -> Result<Self, RouterError> {
-        if !state_path.exists() {
-            return Ok(Self::new(embedder, config, Some(state_path)));
+        let wal_path = wal_path_for(&state_path);
+        let wal_exists = wal_path.exists();
+        let wal = RouteWal::open(wal_path)?;
+
+        let mut snapshot = if state_path.exists() {
+            let bytes = std::fs::read(&state_path)?;
+            serde_json::from_slice::<RouteStateSnapshot>(&bytes)
+                .map_err(|e| RouterError::InvalidState(e.to_string()))?
+        } else {
+            RouteStateSnapshot::default()
+        };
+
+        let mut wal_entries_since_compact = 0_usize;
+        if wal_exists {
+            let entries = wal.replay()?;
+            wal_entries_since_compact = entries.len();
+            for mutation in entries {
+                let incoming_gen = mutation.generation();
+                if let Some(existing) = snapshot.records.get(mutation.name())
+                    && incoming_gen <= existing.generation()
+                {
+                    continue;
+                }
+                apply_mutation_to_records(&mut snapshot.records, mutation);
+                snapshot.generation = snapshot.generation.max(incoming_gen);
+            }
         }
-        let bytes = std::fs::read(&state_path)?;
-        let snapshot: RouteStateSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| RouterError::InvalidState(e.to_string()))?;
+
         let (router, _) =
             build_router_from_records(embedder.clone(), &config, None, None, &snapshot.records)?;
         let active_gen = snapshot.generation.0;
@@ -1429,13 +1472,33 @@ impl RouteStore {
             semantic_cache: None,
             scorer_factory: None,
             state_path: Some(state_path),
+            wal: Some(wal),
+            compact_every: default_wal_compact_every(),
             state: Mutex::new(RouteStoreState {
                 records: snapshot.records,
                 active_generation: snapshot.generation,
+                wal_entries_since_compact,
             }),
             router: RwLock::new(Arc::new(router)),
             active_gen: AtomicU64::new(active_gen),
         })
+    }
+
+    pub fn with_wal_compact_every(mut self, n: usize) -> Self {
+        self.compact_every = n.max(1);
+        self
+    }
+
+    pub fn wal(&self) -> Option<&RouteWal> {
+        self.wal.as_ref()
+    }
+
+    pub fn compact_snapshot(&self) -> Result<(), RouterError> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        compact_state_locked(path, self.wal.as_ref(), &mut guard)
     }
 
     pub fn with_matrix_scorer_factory(
@@ -1581,6 +1644,9 @@ impl RouteStore {
         let next_gen = guard.active_generation.max(generation);
         if let Some(path) = &self.state_path {
             persist_route_state(path, next_gen, &next_records)?;
+            if let Some(wal) = &self.wal {
+                wal.truncate()?;
+            }
         }
         let mut router_guard = self
             .router
@@ -1589,6 +1655,7 @@ impl RouteStore {
         *router_guard = Arc::new(next_router);
         guard.records = next_records;
         guard.active_generation = next_gen;
+        guard.wal_entries_since_compact = 0;
         self.active_gen.store(next_gen.0, Ordering::Release);
         Ok(true)
     }
@@ -1611,17 +1678,7 @@ impl RouteStore {
         }
 
         let mut next_records = guard.records.clone();
-        match mutation {
-            RouteMutation::Upsert { generation, route } => {
-                next_records.insert(
-                    route.name.clone(),
-                    RouteRecord::Active { generation, route },
-                );
-            }
-            RouteMutation::Delete { generation, name } => {
-                next_records.insert(name, RouteRecord::Tombstone { generation });
-            }
-        }
+        apply_mutation_to_records(&mut next_records, mutation.clone());
 
         let (next_router, embed_ms) = build_router_from_records(
             self.embedder.clone(),
@@ -1631,8 +1688,13 @@ impl RouteStore {
             &next_records,
         )?;
         let next_gen = guard.active_generation.max(incoming_gen);
-        if let Some(path) = &self.state_path {
-            persist_route_state(path, next_gen, &next_records)?;
+        let opened_wal = match (&self.wal, &self.state_path) {
+            (None, Some(path)) => Some(RouteWal::open(wal_path_for(path))?),
+            _ => None,
+        };
+        let wal_ref = self.wal.as_ref().or(opened_wal.as_ref());
+        if let Some(wal) = wal_ref {
+            wal.append_and_sync(&mutation)?;
         }
 
         let mut router_guard = self
@@ -1644,9 +1706,19 @@ impl RouteStore {
 
         guard.records = next_records;
         guard.active_generation = next_gen;
+        if wal_ref.is_some() {
+            guard.wal_entries_since_compact += 1;
+        }
         self.active_gen.store(next_gen.0, Ordering::Release);
 
         let accept_to_visible_ms = accepted_at.elapsed().as_secs_f64() * 1000.0;
+
+        if guard.wal_entries_since_compact >= self.compact_every
+            && let Some(path) = &self.state_path
+        {
+            compact_state_locked(path, wal_ref, &mut guard)?;
+        }
+
         Ok(MutationOutcome {
             applied: true,
             accepted_generation: incoming_gen,
@@ -1655,6 +1727,33 @@ impl RouteStore {
             accept_to_visible_ms,
         })
     }
+}
+
+fn apply_mutation_to_records(records: &mut BTreeMap<String, RouteRecord>, mutation: RouteMutation) {
+    match mutation {
+        RouteMutation::Upsert { generation, route } => {
+            records.insert(
+                route.name.clone(),
+                RouteRecord::Active { generation, route },
+            );
+        }
+        RouteMutation::Delete { generation, name } => {
+            records.insert(name, RouteRecord::Tombstone { generation });
+        }
+    }
+}
+
+fn compact_state_locked(
+    path: &Path,
+    wal: Option<&RouteWal>,
+    guard: &mut RouteStoreState,
+) -> Result<(), RouterError> {
+    persist_route_state(path, guard.active_generation, &guard.records)?;
+    if let Some(wal) = wal {
+        wal.truncate()?;
+    }
+    guard.wal_entries_since_compact = 0;
+    Ok(())
 }
 
 fn build_router_from_records(
@@ -2582,6 +2681,226 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(tmp_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_grows_compacts_to_zero_and_recovers_post_snapshot_mutations() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_wal_compact_recover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("routes.json");
+        let wal_path = wal_path_for(&state_path);
+        assert_eq!(wal_path, dir.join("routes.json.wal"));
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::load_or_new(
+            embedder.clone(),
+            RouterConfig::default(),
+            state_path.clone(),
+        )
+        .unwrap()
+        .with_wal_compact_every(3);
+
+        // Mutations 1 and 2 append to the WAL without creating/rewriting the snapshot yet.
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        let len_after_1 = store.wal().unwrap().len_bytes();
+        assert!(len_after_1 > 0);
+        assert!(!state_path.exists());
+
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "gpu".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        let len_after_2 = store.wal().unwrap().len_bytes();
+        assert!(len_after_2 > len_after_1);
+        assert!(!state_path.exists());
+
+        // Mutation 3 hits compact_every=3 -> snapshot written atomically and WAL truncated to 0.
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(3),
+                name: "billing".to_string(),
+            })
+            .unwrap();
+        assert!(state_path.exists());
+        assert_eq!(store.wal().unwrap().len_bytes(), 0);
+
+        // Mutation 4 is post-snapshot and only lives in the WAL until recovery/compaction.
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(4),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["billing help".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(store.wal().unwrap().len_bytes() > 0);
+        drop(store);
+
+        let recovered = RouteStore::load_or_new(
+            embedder,
+            RouterConfig::default(),
+            state_path.clone(),
+        )
+        .unwrap();
+        assert_eq!(recovered.active_generation().unwrap(), Generation(4));
+        let router = recovered.current_router().unwrap();
+        assert!(router.route("billing help").unwrap().matched);
+        assert_eq!(router.route("billing help").unwrap().route, "billing");
+        assert!(router.route("gpu shader task").unwrap().matched);
+        assert_eq!(router.route("gpu shader task").unwrap().route, "gpu");
+
+        // Explicit compaction resets WAL size to 0 and persists the latest generation.
+        recovered.compact_snapshot().unwrap();
+        assert_eq!(recovered.wal().unwrap().len_bytes(), 0);
+        let snap: RouteStateSnapshot =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(snap.generation, Generation(4));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_legacy_json_snapshot_migrates_without_wal_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_wal_legacy_json_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("routes.state.json");
+        let wal_path = wal_path_for(&state_path);
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            "billing".to_string(),
+            RouteRecord::Active {
+                generation: Generation(5),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            },
+        );
+        let snapshot = RouteStateSnapshot {
+            generation: Generation(5),
+            records,
+        };
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+        assert!(!wal_path.exists());
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::load_or_new(
+            embedder.clone(),
+            RouterConfig::default(),
+            state_path.clone(),
+        )
+        .unwrap();
+        assert_eq!(store.active_generation().unwrap(), Generation(5));
+        assert!(store.current_router().unwrap().route("check my invoice").unwrap().matched);
+
+        // Stale mutation must not be appended to WAL.
+        let stale = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(5),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!stale.applied);
+        assert_eq!(store.wal().unwrap().len_bytes(), 0);
+
+        // Post-migration mutation appends to the new WAL and survives restart.
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(6),
+                route: RouteDefinition {
+                    name: "gpu".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(store.wal().unwrap().len_bytes() > 0);
+        drop(store);
+
+        let recovered =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
+        assert_eq!(recovered.active_generation().unwrap(), Generation(6));
+        assert!(recovered.current_router().unwrap().route("check my invoice").unwrap().matched);
+        assert!(recovered.current_router().unwrap().route("gpu shader task").unwrap().matched);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_recovery_skips_stale_wal_entries_older_than_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_wal_stale_replay_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("routes.json");
+        let wal_path = wal_path_for(&state_path);
+
+        // Snapshot already holds billing deleted at generation 10.
+        let mut records = BTreeMap::new();
+        records.insert(
+            "billing".to_string(),
+            RouteRecord::Tombstone {
+                generation: Generation(10),
+            },
+        );
+        let snapshot = RouteStateSnapshot {
+            generation: Generation(10),
+            records,
+        };
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+
+        // Simulate a stale WAL entry left behind from before truncation.
+        let wal = RouteWal::open(wal_path).unwrap();
+        wal.append_and_sync(&RouteMutation::Upsert {
+            generation: Generation(9),
+            route: RouteDefinition {
+                name: "billing".to_string(),
+                utterances: vec!["check my invoice".to_string()],
+                threshold: 0.8,
+            },
+        })
+        .unwrap();
+        drop(wal);
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let recovered =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
+        assert_eq!(recovered.active_generation().unwrap(), Generation(10));
+        assert!(!recovered.current_router().unwrap().route("check my invoice").unwrap().matched);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
