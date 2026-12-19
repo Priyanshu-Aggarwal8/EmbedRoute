@@ -593,10 +593,7 @@ impl GpuVitModel {
     }
 
     pub fn scratch_bytes(&self) -> u64 {
-        self.scratch
-            .lock()
-            .map(|s| s.allocated_bytes)
-            .unwrap_or(0)
+        self.scratch.lock().map(|s| s.allocated_bytes).unwrap_or(0)
     }
 
     pub fn memory_breakdown(&self) -> GpuMemoryBreakdown {

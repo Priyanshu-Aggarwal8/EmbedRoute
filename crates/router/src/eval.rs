@@ -248,7 +248,8 @@ pub fn process_rss_bytes() -> Option<u64> {
             cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
             ..Default::default()
         };
-        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         (ok != 0).then_some(counters.working_set_size as u64)
     }
     #[cfg(target_os = "macos")]
@@ -985,10 +986,22 @@ mod tests {
         let d = stage2.delta_vs_first_stage;
         assert!(d.recall_at_1 > 0.0);
         assert!(d.mrr > 0.0);
-        assert_eq!(d.recall_at_1, stage2.quality.recall_at_1 - stage1.quality.recall_at_1);
-        assert_eq!(d.recall_at_5, stage2.quality.recall_at_5 - stage1.quality.recall_at_5);
-        assert_eq!(d.recall_at_10, stage2.quality.recall_at_10 - stage1.quality.recall_at_10);
-        assert_eq!(d.ndcg_at_10, stage2.quality.ndcg_at_10 - stage1.quality.ndcg_at_10);
+        assert_eq!(
+            d.recall_at_1,
+            stage2.quality.recall_at_1 - stage1.quality.recall_at_1
+        );
+        assert_eq!(
+            d.recall_at_5,
+            stage2.quality.recall_at_5 - stage1.quality.recall_at_5
+        );
+        assert_eq!(
+            d.recall_at_10,
+            stage2.quality.recall_at_10 - stage1.quality.recall_at_10
+        );
+        assert_eq!(
+            d.ndcg_at_10,
+            stage2.quality.ndcg_at_10 - stage1.quality.ndcg_at_10
+        );
         assert_eq!(d.mrr, stage2.quality.mrr - stage1.quality.mrr);
         assert!((d.recall_at_1 - 1.0).abs() < 1e-12);
         assert!((d.ndcg_at_10 - 0.5).abs() < 1e-12);

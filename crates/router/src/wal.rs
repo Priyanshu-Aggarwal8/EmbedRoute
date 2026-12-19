@@ -263,10 +263,8 @@ mod tests {
     }
 
     fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "embedroute_wal_{label}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_wal_{label}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -403,7 +401,8 @@ mod tests {
         {
             let mut file = wal.file.lock().unwrap();
             file.seek(SeekFrom::End(0)).unwrap();
-            file.write_all(b"\x10\x00\x00\x00\xde\xad\xbe\xefpartial").unwrap();
+            file.write_all(b"\x10\x00\x00\x00\xde\xad\xbe\xefpartial")
+                .unwrap();
             rollback_wal_write(&mut file, start_offset);
         }
         assert_eq!(wal.len_bytes(), start_offset);

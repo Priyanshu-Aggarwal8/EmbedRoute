@@ -74,7 +74,10 @@ fn tmp_files_in(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tmp")))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+        })
         .collect()
 }
 
@@ -84,7 +87,9 @@ fn read_snapshot(path: &Path) -> RouteStateSnapshot {
 }
 
 fn injected_err(point: PersistenceFaultPoint) -> RouterError {
-    RouterError::Io(std::io::Error::other(format!("injected fault at {point:?}")))
+    RouterError::Io(std::io::Error::other(format!(
+        "injected fault at {point:?}"
+    )))
 }
 
 #[test]
@@ -106,7 +111,10 @@ fn fault_before_wal_sync_torn_tail_rolls_back_and_retry_is_idempotent() {
                 hits.fetch_add(1, Ordering::SeqCst);
                 let prev_len = baseline_wal_len.load(Ordering::SeqCst) as u64;
                 let current_len = std::fs::metadata(&wal_path).unwrap().len();
-                assert!(current_len > prev_len, "frame must be written before BeforeWalSync hook");
+                assert!(
+                    current_len > prev_len,
+                    "frame must be written before BeforeWalSync hook"
+                );
                 // Simulate a partial/torn trailing write before sync_data() completed.
                 let f = std::fs::OpenOptions::new()
                     .write(true)
@@ -120,14 +128,28 @@ fn fault_before_wal_sync_torn_tail_rolls_back_and_retry_is_idempotent() {
     };
 
     let embedder = Arc::new(KeywordEmbedder);
-    let store = RouteStore::load_or_new(embedder.clone(), RouterConfig::default(), state_path.clone())
-        .unwrap()
-        .with_wal_compact_every(10)
-        .with_persistence_fault_hook(hook);
+    let store = RouteStore::load_or_new(
+        embedder.clone(),
+        RouterConfig::default(),
+        state_path.clone(),
+    )
+    .unwrap()
+    .with_wal_compact_every(10)
+    .with_persistence_fault_hook(hook);
 
-    assert!(store.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     assert!(store.apply(delete(2, "billing")).unwrap().applied);
-    assert!(store.apply(upsert(3, "ops", "restart service")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(3, "ops", "restart service"))
+            .unwrap()
+            .applied
+    );
 
     let prev_wal_len = store.wal().unwrap().len_bytes();
     baseline_wal_len.store(prev_wal_len as usize, Ordering::SeqCst);
@@ -140,9 +162,30 @@ fn fault_before_wal_sync_torn_tail_rolls_back_and_retry_is_idempotent() {
 
     // Un-ACKed torn mutation must not mutate in-memory state.
     assert_eq!(store.active_generation().unwrap(), Generation(3));
-    assert!(!store.current_router().unwrap().route("gpu shader").unwrap().matched);
-    assert!(!store.current_router().unwrap().route("check my invoice").unwrap().matched);
-    assert!(store.current_router().unwrap().route("restart service").unwrap().matched);
+    assert!(
+        !store
+            .current_router()
+            .unwrap()
+            .route("gpu shader")
+            .unwrap()
+            .matched
+    );
+    assert!(
+        !store
+            .current_router()
+            .unwrap()
+            .route("check my invoice")
+            .unwrap()
+            .matched
+    );
+    assert!(
+        store
+            .current_router()
+            .unwrap()
+            .route("restart service")
+            .unwrap()
+            .matched
+    );
     drop(store);
 
     // Reopen over the torn WAL tail: torn bytes must be ignored and truncated back cleanly.
@@ -160,14 +203,31 @@ fn fault_before_wal_sync_torn_tail_rolls_back_and_retry_is_idempotent() {
     assert!(!router.route("gpu shader").unwrap().matched);
 
     // Tombstone at gen 2 still blocks older upsert at gen 1; older ops upsert at gen 2 is blocked.
-    assert!(!recovered.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
-    assert!(!recovered.apply(upsert(2, "ops", "stale ops")).unwrap().applied);
+    assert!(
+        !recovered
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
+    assert!(
+        !recovered
+            .apply(upsert(2, "ops", "stale ops"))
+            .unwrap()
+            .applied
+    );
 
     // Retrying the failed gen 4 mutation now commits cleanly and repeated retry is idempotent.
     let first_retry = recovered.apply(gpu_gen4.clone()).unwrap();
     assert!(first_retry.applied);
     assert_eq!(first_retry.active_generation, Generation(4));
-    assert!(recovered.current_router().unwrap().route("gpu shader").unwrap().matched);
+    assert!(
+        recovered
+            .current_router()
+            .unwrap()
+            .route("gpu shader")
+            .unwrap()
+            .matched
+    );
 
     let second_retry = recovered.apply(gpu_gen4).unwrap();
     assert!(!second_retry.applied);
@@ -194,17 +254,31 @@ fn fault_after_wal_append_replays_cleanly_without_snapshot_temp_and_retry_is_ide
     };
 
     let embedder = Arc::new(KeywordEmbedder);
-    let store = RouteStore::load_or_new(embedder.clone(), RouterConfig::default(), state_path.clone())
-        .unwrap()
-        .with_wal_compact_every(2)
-        .with_persistence_fault_hook(hook);
+    let store = RouteStore::load_or_new(
+        embedder.clone(),
+        RouterConfig::default(),
+        state_path.clone(),
+    )
+    .unwrap()
+    .with_wal_compact_every(2)
+    .with_persistence_fault_hook(hook);
 
-    assert!(store.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     assert!(store.apply(delete(2, "billing")).unwrap().applied);
     assert_eq!(read_snapshot(&state_path).generation, Generation(2));
     assert_eq!(store.wal().unwrap().len_bytes(), 0);
 
-    assert!(store.apply(upsert(3, "ops", "restart service")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(3, "ops", "restart service"))
+            .unwrap()
+            .applied
+    );
 
     // Gen 4 would trigger compaction (wal_entries == 2), so aborting at AfterWalAppend
     // must happen before any compaction temp snapshot write.
@@ -233,7 +307,12 @@ fn fault_after_wal_append_replays_cleanly_without_snapshot_temp_and_retry_is_ide
     assert!(!router.route("check my invoice").unwrap().matched);
 
     // Tombstone blocks older upsert; retrying un-ACKed committed gen 4 is idempotent.
-    assert!(!recovered.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        !recovered
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     assert!(!recovered.apply(delete(2, "billing")).unwrap().applied);
     let retry = recovered.apply(gpu_gen4).unwrap();
     assert!(!retry.applied);
@@ -262,17 +341,31 @@ fn fault_after_snapshot_temp_write_preserves_prior_snapshot_and_replays_wal() {
     };
 
     let embedder = Arc::new(KeywordEmbedder);
-    let store = RouteStore::load_or_new(embedder.clone(), RouterConfig::default(), state_path.clone())
-        .unwrap()
-        .with_wal_compact_every(2)
-        .with_persistence_fault_hook(hook);
+    let store = RouteStore::load_or_new(
+        embedder.clone(),
+        RouterConfig::default(),
+        state_path.clone(),
+    )
+    .unwrap()
+    .with_wal_compact_every(2)
+    .with_persistence_fault_hook(hook);
 
-    assert!(store.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     assert!(store.apply(delete(2, "billing")).unwrap().applied);
     assert_eq!(read_snapshot(&state_path).generation, Generation(2));
     assert_eq!(store.wal().unwrap().len_bytes(), 0);
 
-    assert!(store.apply(upsert(3, "ops", "restart service")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(3, "ops", "restart service"))
+            .unwrap()
+            .applied
+    );
 
     armed.store(true, Ordering::SeqCst);
     let gpu_gen4 = upsert(4, "gpu", "compile wgsl shader");
@@ -301,7 +394,12 @@ fn fault_after_snapshot_temp_write_preserves_prior_snapshot_and_replays_wal() {
     assert!(!router.route("check my invoice").unwrap().matched);
 
     // Tombstone fencing and idempotent retries both hold across recovery.
-    assert!(!recovered.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        !recovered
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     let retry = recovered.apply(gpu_gen4).unwrap();
     assert!(!retry.applied);
     assert_eq!(retry.active_generation, Generation(4));
@@ -334,17 +432,31 @@ fn fault_after_snapshot_rename_before_ack_persists_snapshot_and_retry_is_idempot
     };
 
     let embedder = Arc::new(KeywordEmbedder);
-    let store = RouteStore::load_or_new(embedder.clone(), RouterConfig::default(), state_path.clone())
-        .unwrap()
-        .with_wal_compact_every(2)
-        .with_persistence_fault_hook(hook);
+    let store = RouteStore::load_or_new(
+        embedder.clone(),
+        RouterConfig::default(),
+        state_path.clone(),
+    )
+    .unwrap()
+    .with_wal_compact_every(2)
+    .with_persistence_fault_hook(hook);
 
-    assert!(store.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
     assert!(store.apply(delete(2, "billing")).unwrap().applied);
     assert_eq!(read_snapshot(&state_path).generation, Generation(2));
     assert_eq!(store.wal().unwrap().len_bytes(), 0);
 
-    assert!(store.apply(upsert(3, "ops", "restart service")).unwrap().applied);
+    assert!(
+        store
+            .apply(upsert(3, "ops", "restart service"))
+            .unwrap()
+            .applied
+    );
 
     armed.store(true, Ordering::SeqCst);
     let gpu_gen4 = upsert(4, "gpu", "compile wgsl shader");
@@ -372,8 +484,18 @@ fn fault_after_snapshot_rename_before_ack_persists_snapshot_and_retry_is_idempot
     assert!(!router.route("check my invoice").unwrap().matched);
 
     // Stale upsert against tombstoned route is rejected; retrying un-ACKed gen 4 is idempotent.
-    assert!(!recovered.apply(upsert(1, "billing", "check my invoice")).unwrap().applied);
-    assert!(!recovered.apply(upsert(2, "ops", "stale ops")).unwrap().applied);
+    assert!(
+        !recovered
+            .apply(upsert(1, "billing", "check my invoice"))
+            .unwrap()
+            .applied
+    );
+    assert!(
+        !recovered
+            .apply(upsert(2, "ops", "stale ops"))
+            .unwrap()
+            .applied
+    );
     let retry = recovered.apply(gpu_gen4).unwrap();
     assert!(!retry.applied);
     assert_eq!(retry.active_generation, Generation(4));

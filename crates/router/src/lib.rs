@@ -1988,7 +1988,12 @@ impl RouteStore {
             return Ok(());
         };
         let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
-        compact_state_locked(path, self.wal.as_ref(), &mut guard, self.fault_hook.as_ref())
+        compact_state_locked(
+            path,
+            self.wal.as_ref(),
+            &mut guard,
+            self.fault_hook.as_ref(),
+        )
     }
 
     pub fn with_matrix_scorer_factory(
@@ -3425,12 +3430,8 @@ mod tests {
         assert!(store.wal().unwrap().len_bytes() > 0);
         drop(store);
 
-        let recovered = RouteStore::load_or_new(
-            embedder,
-            RouterConfig::default(),
-            state_path.clone(),
-        )
-        .unwrap();
+        let recovered =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path.clone()).unwrap();
         assert_eq!(recovered.active_generation().unwrap(), Generation(4));
         let router = recovered.current_router().unwrap();
         assert!(router.route("billing help").unwrap().matched);
@@ -3450,10 +3451,8 @@ mod tests {
 
     #[test]
     fn wal_legacy_json_snapshot_migrates_without_wal_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "embedroute_wal_legacy_json_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_wal_legacy_json_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state_path = dir.join("routes.state.json");
@@ -3487,7 +3486,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.active_generation().unwrap(), Generation(5));
-        assert!(store.current_router().unwrap().route("check my invoice").unwrap().matched);
+        assert!(
+            store
+                .current_router()
+                .unwrap()
+                .route("check my invoice")
+                .unwrap()
+                .matched
+        );
 
         // Stale mutation must not be appended to WAL.
         let stale = store
@@ -3520,8 +3526,22 @@ mod tests {
         let recovered =
             RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
         assert_eq!(recovered.active_generation().unwrap(), Generation(6));
-        assert!(recovered.current_router().unwrap().route("check my invoice").unwrap().matched);
-        assert!(recovered.current_router().unwrap().route("gpu shader task").unwrap().matched);
+        assert!(
+            recovered
+                .current_router()
+                .unwrap()
+                .route("check my invoice")
+                .unwrap()
+                .matched
+        );
+        assert!(
+            recovered
+                .current_router()
+                .unwrap()
+                .route("gpu shader task")
+                .unwrap()
+                .matched
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3569,7 +3589,14 @@ mod tests {
         let recovered =
             RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
         assert_eq!(recovered.active_generation().unwrap(), Generation(10));
-        assert!(!recovered.current_router().unwrap().route("check my invoice").unwrap().matched);
+        assert!(
+            !recovered
+                .current_router()
+                .unwrap()
+                .route("check my invoice")
+                .unwrap()
+                .matched
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3641,7 +3668,10 @@ mod tests {
         assert!(up_a.applied);
         assert_eq!(
             embedder.take_batches(),
-            vec![vec!["doc: alpha one".to_string(), "doc: alpha two".to_string()]]
+            vec![vec![
+                "doc: alpha one".to_string(),
+                "doc: alpha two".to_string()
+            ]]
         );
 
         let up_b = store
@@ -3956,9 +3986,12 @@ mod tests {
             .unwrap();
         next_gen += 1;
         let inc_ivf = ivf_store.current_router().unwrap();
-        let fresh_ivf =
-            SemanticRouter::new(embedder.clone(), ivf_store.active_routes().unwrap(), ivf_cfg.clone())
-                .unwrap();
+        let fresh_ivf = SemanticRouter::new(
+            embedder.clone(),
+            ivf_store.active_routes().unwrap(),
+            ivf_cfg.clone(),
+        )
+        .unwrap();
         assert_decisions_match(
             &inc_ivf,
             &fresh_ivf,
@@ -3993,7 +4026,11 @@ mod tests {
         assert_decisions_match(
             &after_gc_rebuild,
             &fresh_after_del,
-            &["q_0 refund invoice", "q_1 term1", "q_4 billing statement tax"],
+            &[
+                "q_0 refund invoice",
+                "q_1 term1",
+                "q_4 billing statement tax",
+            ],
             5,
         );
 
@@ -4115,10 +4152,8 @@ mod tests {
         assert_eq!(legacy.generation, Generation(7));
         assert_eq!(legacy.tombstone_gc_watermark, Generation(0));
 
-        let dir = std::env::temp_dir().join(format!(
-            "embedroute_incremental_gc_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_incremental_gc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state_path = dir.join("routes.state.json");
 
@@ -4185,13 +4220,15 @@ mod tests {
         assert_eq!(summary.active_generation, Generation(6));
         assert_eq!(summary.active_count, 1);
         assert_eq!(summary.tombstone_count, 1);
-        assert!(summary.routes.iter().any(|r| r.name == "keep" && r.kind == "active"));
         assert!(
             summary
                 .routes
                 .iter()
-                .any(|r| r.name == "new_del" && r.kind == "tombstone" && r.generation == Generation(6))
+                .any(|r| r.name == "keep" && r.kind == "active")
         );
+        assert!(summary.routes.iter().any(|r| r.name == "new_del"
+            && r.kind == "tombstone"
+            && r.generation == Generation(6)));
         assert!(!summary.routes.iter().any(|r| r.name == "old_del"));
 
         // Any mutation <= watermark is fenced without invoking the embedder.
@@ -4269,7 +4306,12 @@ mod tests {
         assert_eq!(recovered.active_generation().unwrap(), Generation(6));
         let rec_summary = recovered.snapshot_summary().unwrap();
         assert!(!rec_summary.routes.iter().any(|r| r.name == "ghost"));
-        assert!(rec_summary.routes.iter().any(|r| r.name == "keep" && r.kind == "active"));
+        assert!(
+            rec_summary
+                .routes
+                .iter()
+                .any(|r| r.name == "keep" && r.kind == "active")
+        );
         assert!(
             rec_summary
                 .routes
@@ -4306,14 +4348,10 @@ mod tests {
         };
 
         let embedder = Arc::new(KeywordEmbedder::new());
-        let store = RouteStore::load_or_new(
-            embedder,
-            RouterConfig::default(),
-            state_path,
-        )
-        .unwrap()
-        .with_wal_compact_every(100)
-        .with_persistence_fault_hook(hook);
+        let store = RouteStore::load_or_new(embedder, RouterConfig::default(), state_path)
+            .unwrap()
+            .with_wal_compact_every(100)
+            .with_persistence_fault_hook(hook);
 
         store
             .apply(RouteMutation::Upsert {
@@ -4517,10 +4555,8 @@ mod tests {
 
     #[test]
     fn seed_if_empty_returns_false_after_deleting_and_compacting_all_routes() {
-        let dir = std::env::temp_dir().join(format!(
-            "embedroute_seed_after_gc_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("embedroute_seed_after_gc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state_path = dir.join("routes.state.json");
 
@@ -4531,7 +4567,11 @@ mod tests {
             utterances: vec!["check my invoice".to_string()],
             threshold: 0.8,
         }];
-        assert!(fresh_mem.seed_if_empty(seed_routes.clone(), Generation(1)).unwrap());
+        assert!(
+            fresh_mem
+                .seed_if_empty(seed_routes.clone(), Generation(1))
+                .unwrap()
+        );
 
         let store = RouteStore::load_or_new(
             embedder.clone(),
@@ -4562,7 +4602,11 @@ mod tests {
         assert_eq!(store.snapshot_summary().unwrap().tombstone_count, 0);
         assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(2));
 
-        assert!(!store.seed_if_empty(seed_routes.clone(), Generation(1)).unwrap());
+        assert!(
+            !store
+                .seed_if_empty(seed_routes.clone(), Generation(1))
+                .unwrap()
+        );
         assert!(store.active_routes().unwrap().is_empty());
         drop(store);
 

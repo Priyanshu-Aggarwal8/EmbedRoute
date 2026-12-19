@@ -20,19 +20,23 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let row = wid.x;
-    if (row >= params.rows) {
-        return;
-    }
+    let valid_row = row < params.rows;
     let tid = lid.x;
     let base = row * params.cols;
+    let col_iters = (params.cols + WG_SIZE - 1u) / WG_SIZE;
 
     var best_val: f32 = -1e38;
     var best_idx: u32 = 0u;
-    for (var c: u32 = tid; c < params.cols; c = c + WG_SIZE) {
-        let v = logits[base + c];
-        if (v > best_val) {
-            best_val = v;
-            best_idx = c;
+    if (valid_row) {
+        for (var it: u32 = 0u; it < col_iters; it = it + 1u) {
+            let c = it * WG_SIZE + tid;
+            if (c < params.cols) {
+                let v = logits[base + c];
+                if (v > best_val) {
+                    best_val = v;
+                    best_idx = c;
+                }
+            }
         }
     }
     wg_val[tid] = best_val;
@@ -53,7 +57,7 @@ fn main(
         workgroupBarrier();
     }
 
-    if (tid == 0u) {
+    if (valid_row && tid == 0u) {
         out_ids[row] = wg_idx[0];
     }
 }

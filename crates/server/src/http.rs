@@ -992,10 +992,7 @@ pub struct ReplicateRoutesResponse {
     pub active_generation: crate::Generation,
 }
 
-async fn route_log(
-    State(state): State<AppState>,
-    Query(query): Query<RouteLogQuery>,
-) -> Response {
+async fn route_log(State(state): State<AppState>, Query(query): Query<RouteLogQuery>) -> Response {
     let Some(store) = state.route_store.clone() else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -1010,23 +1007,29 @@ async fn route_log(
         let watermark = store.tombstone_gc_watermark()?;
         if since < watermark {
             let snapshot = store.snapshot()?;
-            return Ok::<_, crate::ServerError>((StatusCode::GONE, RouteLogResponse {
-                active_generation: snapshot.generation,
-                tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
-                entries: Vec::new(),
-                snapshot: Some(snapshot),
-            }));
+            return Ok::<_, crate::ServerError>((
+                StatusCode::GONE,
+                RouteLogResponse {
+                    active_generation: snapshot.generation,
+                    tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
+                    entries: Vec::new(),
+                    snapshot: Some(snapshot),
+                },
+            ));
         }
         let entries = store.replay_since(since)?;
         let wm_after = store.tombstone_gc_watermark()?;
         if since < wm_after {
             let snapshot = store.snapshot()?;
-            return Ok((StatusCode::GONE, RouteLogResponse {
-                active_generation: snapshot.generation,
-                tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
-                entries: Vec::new(),
-                snapshot: Some(snapshot),
-            }));
+            return Ok((
+                StatusCode::GONE,
+                RouteLogResponse {
+                    active_generation: snapshot.generation,
+                    tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
+                    entries: Vec::new(),
+                    snapshot: Some(snapshot),
+                },
+            ));
         }
         let active_generation = store.active_generation()?;
         Ok((
@@ -2207,7 +2210,10 @@ async fn studio_bench(
         .unwrap_or_else(|| vec![1, 8]);
     let iters = req.iters.unwrap_or(5).clamp(1, 50);
     let include_cpu = req.include_cpu.unwrap_or(true);
-    let adapter_override = req.adapter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let adapter_override = req
+        .adapter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let base_cfg = state.base_config.clone();
     let force_cpu = if adapter_override.is_some() {
         Some(false)
@@ -2333,7 +2339,10 @@ async fn studio_bench_retrieval(
         .rerank_top_k
         .unwrap_or(20)
         .clamp(1, corpus.documents.len().max(1));
-    let adapter_override = req.adapter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let adapter_override = req
+        .adapter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let base_cfg = state.base_config.clone();
     let force_cpu = if adapter_override.is_some() {
         Some(false)

@@ -1242,6 +1242,7 @@ pub struct RetrievalBenchmarkReport {
     pub markdown: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_retrieval_benchmark(
     base: Option<&ServerConfig>,
     spec: &ModelEntrySpec,
@@ -1269,7 +1270,8 @@ pub fn run_retrieval_benchmark(
         cpu_spec.force_cpu = Some(true);
         let cpu_emb = build_embedder_from_spec(base, &cpu_spec)?;
         dim = cpu_emb.dim();
-        let cpu_reranker: Option<&dyn RetrievalReranker> = (rerank != RetrievalRerankStrategy::None)
+        let cpu_reranker: Option<&dyn RetrievalReranker> = (rerank
+            != RetrievalRerankStrategy::None)
             .then_some(&*cpu_emb as &dyn RetrievalReranker);
         for &mode in modes {
             let out = evaluate_retrieval_corpus_with_reranker(
@@ -1325,8 +1327,8 @@ pub fn run_retrieval_benchmark(
         };
         dim = emb.dim();
         adapter = emb.adapter_name().to_string();
-        let emb_reranker: Option<&dyn RetrievalReranker> = (rerank != RetrievalRerankStrategy::None)
-            .then_some(&*emb as &dyn RetrievalReranker);
+        let emb_reranker: Option<&dyn RetrievalReranker> =
+            (rerank != RetrievalRerankStrategy::None).then_some(&*emb as &dyn RetrievalReranker);
         for &mode in modes {
             let out = evaluate_retrieval_corpus_with_reranker(
                 &*emb,
@@ -2145,8 +2147,14 @@ mod tests {
             stages: Vec::new(),
         };
         let value = serde_json::to_value(&row).expect("serialize RetrievalBenchmarkRow");
-        assert_eq!(value.get("scratch_bytes").and_then(|v| v.as_u64()), Some(1024));
-        assert_eq!(value.get("kv_cache_bytes").and_then(|v| v.as_u64()), Some(2048));
+        assert_eq!(
+            value.get("scratch_bytes").and_then(|v| v.as_u64()),
+            Some(1024)
+        );
+        assert_eq!(
+            value.get("kv_cache_bytes").and_then(|v| v.as_u64()),
+            Some(2048)
+        );
         assert_eq!(
             value
                 .get("peak_vram_estimate_bytes")
@@ -2209,20 +2217,72 @@ mod tests {
             let h = cfg.hidden_size;
             let inter = cfg.intermediate_size;
             let raw: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
-                ("model.embed_tokens.weight".into(), vec![cfg.vocab_size, h], vec![0.01; cfg.vocab_size * h]),
+                (
+                    "model.embed_tokens.weight".into(),
+                    vec![cfg.vocab_size, h],
+                    vec![0.01; cfg.vocab_size * h],
+                ),
                 ("model.norm.weight".into(), vec![h], vec![1.0; h]),
-                ("model.layers.0.input_layernorm.weight".into(), vec![h], vec![1.0; h]),
-                ("model.layers.0.self_attn.q_proj.weight".into(), vec![h, h], vec![0.01; h * h]),
-                ("model.layers.0.self_attn.q_proj.bias".into(), vec![h], vec![0.0; h]),
-                ("model.layers.0.self_attn.k_proj.weight".into(), vec![h, h], vec![0.01; h * h]),
-                ("model.layers.0.self_attn.k_proj.bias".into(), vec![h], vec![0.0; h]),
-                ("model.layers.0.self_attn.v_proj.weight".into(), vec![h, h], vec![0.01; h * h]),
-                ("model.layers.0.self_attn.v_proj.bias".into(), vec![h], vec![0.0; h]),
-                ("model.layers.0.self_attn.o_proj.weight".into(), vec![h, h], vec![0.01; h * h]),
-                ("model.layers.0.post_attention_layernorm.weight".into(), vec![h], vec![1.0; h]),
-                ("model.layers.0.mlp.gate_proj.weight".into(), vec![inter, h], vec![0.01; inter * h]),
-                ("model.layers.0.mlp.up_proj.weight".into(), vec![inter, h], vec![0.01; inter * h]),
-                ("model.layers.0.mlp.down_proj.weight".into(), vec![h, inter], vec![0.01; h * inter]),
+                (
+                    "model.layers.0.input_layernorm.weight".into(),
+                    vec![h],
+                    vec![1.0; h],
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight".into(),
+                    vec![h, h],
+                    vec![0.01; h * h],
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.bias".into(),
+                    vec![h],
+                    vec![0.0; h],
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.weight".into(),
+                    vec![h, h],
+                    vec![0.01; h * h],
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.bias".into(),
+                    vec![h],
+                    vec![0.0; h],
+                ),
+                (
+                    "model.layers.0.self_attn.v_proj.weight".into(),
+                    vec![h, h],
+                    vec![0.01; h * h],
+                ),
+                (
+                    "model.layers.0.self_attn.v_proj.bias".into(),
+                    vec![h],
+                    vec![0.0; h],
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.weight".into(),
+                    vec![h, h],
+                    vec![0.01; h * h],
+                ),
+                (
+                    "model.layers.0.post_attention_layernorm.weight".into(),
+                    vec![h],
+                    vec![1.0; h],
+                ),
+                (
+                    "model.layers.0.mlp.gate_proj.weight".into(),
+                    vec![inter, h],
+                    vec![0.01; inter * h],
+                ),
+                (
+                    "model.layers.0.mlp.up_proj.weight".into(),
+                    vec![inter, h],
+                    vec![0.01; inter * h],
+                ),
+                (
+                    "model.layers.0.mlp.down_proj.weight".into(),
+                    vec![h, inter],
+                    vec![0.01; h * inter],
+                ),
             ];
             let byte_entries: Vec<(String, Vec<usize>, Vec<u8>)> = raw
                 .into_iter()
@@ -2230,7 +2290,10 @@ mod tests {
                 .collect();
             let mut tensors = HashMap::new();
             for (n, s, b) in &byte_entries {
-                tensors.insert(n.clone(), TensorView::new(Dtype::F32, s.clone(), b).unwrap());
+                tensors.insert(
+                    n.clone(),
+                    TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+                );
             }
             let st_bytes = serialize(&tensors, None).unwrap();
             let weights = ModernBertWeights::from_safetensors_bytes(&st_bytes, cfg).unwrap();
@@ -2277,7 +2340,10 @@ mod tests {
         ) -> ReplicaNode {
             let (hot_router, fallback_store) = if let Some(s) = &store {
                 (
-                    HotRouter::with_generation(s.current_router().unwrap(), s.active_generation().unwrap().0),
+                    HotRouter::with_generation(
+                        s.current_router().unwrap(),
+                        s.active_generation().unwrap().0,
+                    ),
                     s.clone(),
                 )
             } else {
@@ -2292,8 +2358,8 @@ mod tests {
                 api_key: api_key.map(Arc::from),
                 ..ServerRuntime::default()
             };
-            let mut app_state = http::AppState::new(hot_router.clone(), dummy_emb)
-                .with_runtime(runtime.clone());
+            let mut app_state =
+                http::AppState::new(hot_router.clone(), dummy_emb).with_runtime(runtime.clone());
             if let Some(s) = store {
                 app_state = app_state.with_route_store(s);
             }
@@ -2336,16 +2402,24 @@ mod tests {
             let (r_dir, r_state) = temp_state_path("replica_fence");
 
             let primary_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), p_state)
-                    .unwrap()
-                    .with_semantic_cache(16, 0.95)
-                    .unwrap(),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    p_state,
+                )
+                .unwrap()
+                .with_semantic_cache(16, 0.95)
+                .unwrap(),
             );
             let replica_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), r_state)
-                    .unwrap()
-                    .with_semantic_cache(16, 0.95)
-                    .unwrap(),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    r_state,
+                )
+                .unwrap()
+                .with_semantic_cache(16, 0.95)
+                .unwrap(),
             );
 
             let token = "repl-secret";
@@ -2508,10 +2582,21 @@ mod tests {
             let stale_body: http::ReplicateRoutesResponse =
                 serde_json::from_slice(&stale_resp.bytes().await.unwrap()).unwrap();
             assert!(!stale_body.outcomes[0].applied);
-            assert!(!replica.hot_router.current().unwrap().route("gpu shader task").unwrap().matched);
+            assert!(
+                !replica
+                    .hot_router
+                    .current()
+                    .unwrap()
+                    .route("gpu shader task")
+                    .unwrap()
+                    .matched
+            );
 
             // Verify /metrics exposes embedroute_replication_lag_generations.
-            replica.runtime.replication_lag_generations.store(7, Ordering::Release);
+            replica
+                .runtime
+                .replication_lag_generations
+                .store(7, Ordering::Release);
             let metrics_text = client
                 .get(format!("{}/metrics", replica.base_url))
                 .send()
@@ -2533,9 +2618,13 @@ mod tests {
             let (r_dir, r_state) = temp_state_path("replica_gc");
 
             let primary_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), p_state)
-                    .unwrap()
-                    .with_wal_compact_every(100),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    p_state,
+                )
+                .unwrap()
+                .with_wal_compact_every(100),
             );
             let replica_store = Arc::new(
                 RouteStore::load_or_new(
@@ -2577,7 +2666,15 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(replica.store.active_generation().unwrap(), Generation(1));
-            assert!(replica.hot_router.current().unwrap().route("check my invoice").unwrap().matched);
+            assert!(
+                replica
+                    .hot_router
+                    .current()
+                    .unwrap()
+                    .route("check my invoice")
+                    .unwrap()
+                    .matched
+            );
 
             // Simulate replica going offline (drop node + store), then restart from disk later.
             drop(replica);
@@ -2617,8 +2714,12 @@ mod tests {
 
             // Restart replica from persisted disk state; it resumes from since_gen=1 -> 410 Gone snapshot sync.
             let restarted_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), r_state)
-                    .unwrap(),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    r_state,
+                )
+                .unwrap(),
             );
             assert_eq!(restarted_store.active_generation().unwrap(), Generation(1));
             let restarted = spawn_replica(Some(restarted_store), None, dummy_emb.clone()).await;
@@ -2639,7 +2740,10 @@ mod tests {
                     tombstone_gc_watermark: Generation(2),
                 }
             );
-            assert_eq!(restarted.store.tombstone_gc_watermark().unwrap(), Generation(2));
+            assert_eq!(
+                restarted.store.tombstone_gc_watermark().unwrap(),
+                Generation(2)
+            );
             assert_eq!(restarted.store.wal().unwrap().len_bytes(), 0);
             assert_eq!(restarted.runtime.replication_lag_generations(), 0);
             let restarted_router = restarted.hot_router.current().unwrap();
@@ -2677,7 +2781,13 @@ mod tests {
                 }
             );
             assert_eq!(
-                restarted.hot_router.current().unwrap().route("check my invoice").unwrap().route,
+                restarted
+                    .hot_router
+                    .current()
+                    .unwrap()
+                    .route("check my invoice")
+                    .unwrap()
+                    .route,
                 "billing_v2"
             );
 
@@ -2685,14 +2795,22 @@ mod tests {
             primary_store.compact_snapshot().unwrap();
             let (fresh_dir, fresh_state) = temp_state_path("fresh_replica");
             let fresh_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), fresh_state)
-                    .unwrap(),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    fresh_state,
+                )
+                .unwrap(),
             );
             // Force a store with watermark 0 and compacted snapshot (gen 1..2 with no GC).
             let (c_dir, c_state) = temp_state_path("compacted_no_gc");
             let compacted_primary_store = Arc::new(
-                RouteStore::load_or_new(Arc::new(KeywordEmbedder), RouterConfig::default(), c_state)
-                    .unwrap(),
+                RouteStore::load_or_new(
+                    Arc::new(KeywordEmbedder),
+                    RouterConfig::default(),
+                    c_state,
+                )
+                .unwrap(),
             );
             compacted_primary_store
                 .apply(RouteMutation::Upsert {
@@ -2733,7 +2851,8 @@ mod tests {
             );
 
             // WAL-less store replay_since returns active & tombstone records > since_gen.
-            let mem_store = RouteStore::new(Arc::new(KeywordEmbedder), RouterConfig::default(), None);
+            let mem_store =
+                RouteStore::new(Arc::new(KeywordEmbedder), RouterConfig::default(), None);
             mem_store
                 .apply(RouteMutation::Upsert {
                     generation: Generation(1),
@@ -2752,7 +2871,13 @@ mod tests {
                 .unwrap();
             let mem_entries = mem_store.replay_since(Generation(0)).unwrap();
             assert_eq!(mem_entries.len(), 1);
-            assert!(matches!(mem_entries[0], RouteMutation::Delete { generation: Generation(2), .. }));
+            assert!(matches!(
+                mem_entries[0],
+                RouteMutation::Delete {
+                    generation: Generation(2),
+                    ..
+                }
+            ));
             assert!(mem_store.replay_since(Generation(2)).unwrap().is_empty());
 
             // Snapshot replace must ignore older snapshots that do not advance watermark.

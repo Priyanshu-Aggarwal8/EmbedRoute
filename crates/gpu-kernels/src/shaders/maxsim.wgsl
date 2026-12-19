@@ -21,27 +21,32 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let doc_id = wid.x;
-    if (doc_id >= params.num_docs) {
-        return;
-    }
+    let valid_doc = doc_id < params.num_docs;
     let tid = lid.x;
-    let d_len = doc_lens[doc_id];
+    var d_len: u32 = 0u;
+    if (valid_doc) {
+        d_len = doc_lens[doc_id];
+    }
     let doc_base = doc_id * params.max_doc_len * params.dim;
+    let q_iters = (params.q_len + WG_SIZE - 1u) / WG_SIZE;
 
     var local_sum: f32 = 0.0;
-    if (d_len > 0u && params.q_len > 0u) {
-        for (var qt: u32 = tid; qt < params.q_len; qt = qt + WG_SIZE) {
-            let q_base = qt * params.dim;
-            var best: f32 = -1e30;
-            for (var dt: u32 = 0u; dt < d_len; dt = dt + 1u) {
-                let d_off = doc_base + dt * params.dim;
-                var dot: f32 = 0.0;
-                for (var k: u32 = 0u; k < params.dim; k = k + 1u) {
-                    dot = dot + q[q_base + k] * docs[d_off + k];
+    if (valid_doc && d_len > 0u && params.q_len > 0u) {
+        for (var it: u32 = 0u; it < q_iters; it = it + 1u) {
+            let qt = it * WG_SIZE + tid;
+            if (qt < params.q_len) {
+                let q_base = qt * params.dim;
+                var best: f32 = -1e30;
+                for (var dt: u32 = 0u; dt < d_len; dt = dt + 1u) {
+                    let d_off = doc_base + dt * params.dim;
+                    var dot: f32 = 0.0;
+                    for (var k: u32 = 0u; k < params.dim; k = k + 1u) {
+                        dot = dot + q[q_base + k] * docs[d_off + k];
+                    }
+                    best = max(best, dot);
                 }
-                best = max(best, dot);
+                local_sum = local_sum + best;
             }
-            local_sum = local_sum + best;
         }
     }
     wg_sum[tid] = local_sum;
@@ -54,7 +59,7 @@ fn main(
         workgroupBarrier();
     }
 
-    if (tid == 0u) {
+    if (valid_doc && tid == 0u) {
         let denom = select(1.0, f32(params.q_len), params.q_len > 0u);
         out_scores[doc_id] = wg_sum[0] / denom;
     }

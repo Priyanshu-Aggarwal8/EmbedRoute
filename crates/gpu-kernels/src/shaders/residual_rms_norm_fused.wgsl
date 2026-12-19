@@ -22,18 +22,22 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let row = wid.x;
-    if (row >= params.rows) {
-        return;
-    }
+    let valid_row = row < params.rows;
     let tid = lid.x;
     let base = row * params.cols;
     let inv_cols = 1.0 / f32(params.cols);
+    let col_iters = (params.cols + WG_SIZE - 1u) / WG_SIZE;
 
     var local_sq: f32 = 0.0;
-    for (var c: u32 = tid; c < params.cols; c = c + WG_SIZE) {
-        let v = a[base + c] + b[base + c];
-        sum_out[base + c] = v;
-        local_sq = local_sq + v * v;
+    if (valid_row) {
+        for (var it: u32 = 0u; it < col_iters; it = it + 1u) {
+            let c = it * WG_SIZE + tid;
+            if (c < params.cols) {
+                let v = a[base + c] + b[base + c];
+                sum_out[base + c] = v;
+                local_sq = local_sq + v * v;
+            }
+        }
     }
     wg_buf[tid] = local_sq;
     workgroupBarrier();
@@ -46,7 +50,12 @@ fn main(
     }
     let inv_rms = inverseSqrt(wg_buf[0] * inv_cols + params.eps);
 
-    for (var c: u32 = tid; c < params.cols; c = c + WG_SIZE) {
-        norm_out[base + c] = sum_out[base + c] * inv_rms * weight[c];
+    if (valid_row) {
+        for (var it: u32 = 0u; it < col_iters; it = it + 1u) {
+            let c = it * WG_SIZE + tid;
+            if (c < params.cols) {
+                norm_out[base + c] = sum_out[base + c] * inv_rms * weight[c];
+            }
+        }
     }
 }

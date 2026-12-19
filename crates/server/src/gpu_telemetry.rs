@@ -299,10 +299,7 @@ pub fn collect_gpu_status(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let pid = std::process::id();
-    let total_weight_bytes = loaded_models
-        .iter()
-        .filter_map(|m| m.weight_bytes)
-        .sum();
+    let total_weight_bytes = loaded_models.iter().filter_map(|m| m.weight_bytes).sum();
     let (process_rss_bytes, process_commit_bytes) = current_process_memory();
     let nvidia = query_nvidia_telemetry(pid);
     let telemetry_source = if nvidia.is_some() {

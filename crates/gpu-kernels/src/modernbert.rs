@@ -519,11 +519,8 @@ impl GpuModernBertModel {
                 &format!("mb-l{i}-attn-nw"),
                 l.attn_norm_w.as_slice(),
             );
-            let ffn_norm_w = buffer::storage_read_f32(
-                ctx,
-                &format!("mb-l{i}-ffn-nw"),
-                l.ffn_norm_w.as_slice(),
-            );
+            let ffn_norm_w =
+                buffer::storage_read_f32(ctx, &format!("mb-l{i}-ffn-nw"), l.ffn_norm_w.as_slice());
             total_bytes += qkv_bytes
                 + o_bytes
                 + gate_bytes
@@ -1053,7 +1050,10 @@ mod tests {
         assert_eq!(init_bd.weight_bytes, model.weight_bytes());
         assert_eq!(init_bd.scratch_bytes, 0);
         assert_eq!(init_bd.kv_cache_bytes, 0);
-        assert_eq!(init_bd.peak_vram_estimate_bytes(), model.weight_bytes() as u64);
+        assert_eq!(
+            init_bd.peak_vram_estimate_bytes(),
+            model.weight_bytes() as u64
+        );
 
         let expected_for = |cap_tokens: usize, cap_batch: usize| -> u64 {
             let u32_b = (cap_tokens * std::mem::size_of::<u32>()) as u64;
@@ -1072,7 +1072,13 @@ mod tests {
         assert_eq!(small, expected_for(2, 1));
 
         model
-            .forward_batch(&ctx, &[(&[1, 2, 3, 4], &[1, 1, 1, 1]), (&[5, 6, 7, 8], &[1, 1, 1, 1])])
+            .forward_batch(
+                &ctx,
+                &[
+                    (&[1, 2, 3, 4], &[1, 1, 1, 1]),
+                    (&[5, 6, 7, 8], &[1, 1, 1, 1]),
+                ],
+            )
             .unwrap();
         let large = model.scratch_bytes();
         assert_eq!(large, expected_for(8, 2));
