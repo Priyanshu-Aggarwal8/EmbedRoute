@@ -23,13 +23,21 @@
   - Generation-fenced `RouteStore` (`Generation(u64)`, `Upsert`/`Delete` tombstones, cache purging on rebuild, `write_atomic` temp + `sync_all` + rename commits), `EMBEDROUTE_ROUTE_STATE_PATH` startup seeding/recovery, `POST /v1/routes/mutate`, GPU cosine scorer factory wiring, and generation-fenced `POST /v1/routes/reload` reporting `embed_ms` separately from `accept_to_visible_ms`.
   - End-to-end retrieval benchmark module (`crates/router/src/eval.rs`), `embedroute-server bench-retrieval [corpus.json] [iters]` CLI, and `POST /v1/studio/bench-retrieval` measuring `Recall@1/5/10`, `NDCG@10`, `MRR`, latency (`p50`/`p95`), throughput (`q/s`), `weight_bytes`, `index_bytes`, and Linux `VmRSS` across precisions and `dense`/`ivf`/`hybrid` modes (verified on `bge-small-en-v1.5` Vulkan, including bare-metal RTX 4050 Laptop GPU and Intel(R) Graphics integrated GPU telemetry in `BENCHMARKS.md`).
   - Windows DX12 CI runtime job (`test-windows-dx12` in `.github/workflows/ci.yml`) and HLSL FXC `X3663` uniform-loop fix in `attention.wgsl` and `attention_varlen.wgsl` (`41/41` DX12 differential tests passing locally).
+- **`v5.2.0` (Unreleased on `main` — Memory Accounting, BEIR/MTEB Evaluation & Studio Inspection):**
+  - Cross-platform process RSS lookup (consolidated Windows RSS and macOS RSS alongside Linux `VmRSS`), `weight_bytes()` across CPU weight structs and `Nomic`/`ModernBERT`/`ViT`/CPU backends, `GpuMemoryBreakdown` encoder scratch tracking, and decoder KV/scratch byte reporting in `RetrievalBenchmarkRow`.
+  - Optional reranking stage with deltas in `bench-retrieval`, dependency-free `examples/convert_beir_corpus.py` BEIR/MTEB converter (`--self-test` exit `0`), consolidated benchmarks + live GPU monitor, Studio `Compute Matrix | Retrieval Quality` segmented view, and `GET /v1/routes/state` + Route State inspector.
+- **`v5.3.0` (Unreleased on `main` — CRC32 WAL Durability, Incremental Deltas & Pipeline Cache):**
+  - CRC32 WAL and compaction replacing per-mutation route snapshot rewrites, deterministic WAL/snapshot crash fault-injection test suite, incremental route embedding with IVF/BM25 deltas and tombstone GC, and on-disk `wgpu` `PipelineCache` persistence with fallback.
+- **`v6.0.0` (Unreleased on `main` — Qdrant RAG Showcase & CI/Doc Hardening):**
+  - Self-contained Qdrant RAG showcase (`examples/rag_showcase/rag_demo.py`, `--dry-run` exit `0`), `cargo doc --no-deps --workspace` (exit `0` locally, including with `RUSTDOCFLAGS="-D warnings"`) across `embedroute-core`, `embedroute-gpu`, `embedroute-router`, `embedroute-server`, and `embedroute-benches`, and CI drift checks in `.github/workflows/ci.yml` (`cargo doc` + Python example checks).
 
-## Deferred & Future Enhancements (`v5.2+` & Ecosystem)
+## Pending External Verification (Before Tagging `v6.0.0`)
+- **GitHub Actions CI Matrix on `main`:** `clippy-and-naga`, `frontend-check`, `test-vulkan-lavapipe`, `test-macos-metal`, and `test-windows-dx12` runs are **pending external verification** (`gh` CLI is not installed locally).
+- **Clean-Room `crates.io` Install:** Installing published `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` crates from `crates.io` in a clean environment is **pending external verification**.
+- **Live `docs.rs` Build Logs:** Remote `docs.rs` builds for all four published crates are **pending external verification** (local `cargo doc --no-deps --workspace` passed with exit `0`).
+
+## Deferred & Future Enhancements (`v6.x` & Ecosystem)
 - **`crates.io` Ecosystem Publish:** Publish `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` (requires `crates.io` API token and release tag).
-- **Pre-Compiled WGSL Pipeline Cache:** Persist compiled `wgpu` pipeline caches to disk across cold starts where supported by backend drivers.
 - **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal).
-- **Large-Scale BEIR / MTEB Corpus Evaluation & Rerank Stage:** Add reproducible external BEIR/MTEB corpus loaders and include cross-encoder / ColBERT `MaxSim` reranking inside `bench-retrieval`.
-- **Cross-Platform Process Memory & True GPU VRAM Reporting:** Add Windows/macOS process RSS reporting alongside Linux `VmRSS`, plus `weight_bytes()` tracking for `Nomic`, `ModernBERT`, and CPU backends and `wgpu` allocation tracking for scratch/KV buffers.
-- **Full Incremental Document Store (Beyond Route Manifests):** Extend `RouteStore` semantics with crash-injected WAL/append-log recovery tests, tombstone compaction/GC watermarks, and incremental IVF/BM25 delta updates without full matrix rebuilds.
-- **Studio UI Tabs for Retrieval Benchmarks & Route Mutations:** Surface `POST /v1/studio/bench-retrieval` and `POST /v1/routes/mutate` directly in the web Studio frontend.
+- **Studio Route Mutation Controls:** Extend Studio beyond the `GET /v1/routes/state` inspector with interactive mutation forms for `POST /v1/routes/mutate`.
 - **Distributed Routing & HA Control Plane:** Replicated generation log / consensus across multiple EmbedRoute nodes for multi-replica cache and tombstone consistency.

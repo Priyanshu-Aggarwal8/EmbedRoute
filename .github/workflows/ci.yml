@@ -24,6 +24,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check rustdoc builds cleanly
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
+      - name: Verify Python example checks
+        run: |
+          python3 examples/convert_beir_corpus.py --self-test
+          python3 examples/rag_showcase/rag_demo.py --dry-run
       - name: Install naga-cli
         run: cargo install naga-cli --locked --version 31.0.1
       - name: Validate WGSL shaders to SPIR-V, MSL, and HLSL
