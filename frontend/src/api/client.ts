@@ -14,6 +14,8 @@ import {
   LoadModelResponseSchema,
   type LoadModelResponse,
   LoadVisionResponseSchema,
+  MutationOutcomeSchema,
+  type MutationOutcome,
   type PrecisionChoice,
   type PrometheusMetrics,
   parsePrometheusMetrics,
@@ -25,6 +27,8 @@ import {
   type RetrievalRerankStrategy,
   RouteDecisionSchema,
   type RouteDecision,
+  RouteStateSummarySchema,
+  type RouteStateSummary,
   SseChunkSchema,
   StartDownloadResponseSchema,
   StudioCatalogResponseSchema,
@@ -243,6 +247,34 @@ export async function reloadRoutesManifest(
     apiKey,
   });
   return data;
+}
+
+export type RouteMutationPayload =
+  | {
+      op: 'upsert';
+      generation: number;
+      route: { name: string; utterances: string[]; threshold: number };
+    }
+  | {
+      op: 'delete';
+      generation: number;
+      name: string;
+    };
+
+export async function fetchRouteState(apiKey?: string): Promise<RouteStateSummary> {
+  const { data } = await requestJson('/v1/routes/state', RouteStateSummarySchema, { apiKey });
+  return data;
+}
+
+export async function mutateRoute(
+  mutation: RouteMutationPayload,
+  apiKey?: string,
+): Promise<{ data: MutationOutcome; latencyMs: number }> {
+  return requestJson('/v1/routes/mutate', MutationOutcomeSchema, {
+    method: 'POST',
+    body: mutation,
+    apiKey,
+  });
 }
 
 export async function fetchGpuStatus(apiKey?: string): Promise<GpuStatusResponse> {

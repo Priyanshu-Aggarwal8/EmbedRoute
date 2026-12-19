@@ -14,7 +14,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use embedroute_core::{SamplingParams, max_abs_diff};
-use embedroute_router::{RouteDecision, RouteMutation, RouteStore, TextEmbedder};
+use embedroute_router::{
+    RouteDecision, RouteMutation, RouteStateSummary, RouteStore, TextEmbedder,
+};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -404,7 +406,7 @@ struct ReloadRoutesResponse {
     accept_to_visible_ms: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
 }
@@ -443,6 +445,7 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
         .route("/v1/routes/mutate", post(mutate_route))
+        .route("/v1/routes/state", get(route_state))
         .fallback(get(studio_spa_fallback))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -923,6 +926,34 @@ async fn mutate_route(
     );
 
     Ok(Json(outcome))
+}
+
+fn route_state_from_store(
+    store: Option<&RouteStore>,
+) -> Result<Json<RouteStateSummary>, (StatusCode, Json<ErrorBody>)> {
+    let Some(store) = store else {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorBody {
+                error: "route state inspection requires a configured RouteStore".to_string(),
+            }),
+        ));
+    };
+    let summary = store.snapshot_summary().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    Ok(Json(summary))
+}
+
+async fn route_state(
+    State(state): State<AppState>,
+) -> Result<Json<RouteStateSummary>, (StatusCode, Json<ErrorBody>)> {
+    route_state_from_store(state.route_store.as_deref())
 }
 
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -2561,4 +2592,98 @@ async fn studio_verify(
         "min_required_cos": min_cos,
         "latency_ms": latency_ms,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedroute_router::{Generation, RouteDefinition, RouterConfig, RouterError};
+
+    struct FixedDimEmbedder;
+
+    impl TextEmbedder for FixedDimEmbedder {
+        fn dim(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+            if text.contains("invoice") {
+                Ok(vec![1.0, 0.0])
+            } else {
+                Ok(vec![0.0, 1.0])
+            }
+        }
+    }
+
+    #[test]
+    fn route_state_returns_501_without_route_store() {
+        let err = route_state_from_store(None).expect_err("expected 501 without RouteStore");
+        assert_eq!(err.0, StatusCode::NOT_IMPLEMENTED);
+        assert!(err.1.0.error.contains("RouteStore"));
+    }
+
+    #[test]
+    fn route_state_reports_counts_tombstones_and_ignores_stale_mutations() {
+        let store = RouteStore::new(Arc::new(FixedDimEmbedder), RouterConfig::default(), None);
+
+        let applied_upsert = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["invoice".to_string(), "receipt".to_string()],
+                    threshold: 0.75,
+                },
+            })
+            .expect("upsert succeeds");
+        assert!(applied_upsert.applied);
+
+        let ignored_stale = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["old".to_string()],
+                    threshold: 0.5,
+                },
+            })
+            .expect("stale upsert returns outcome");
+        assert!(!ignored_stale.applied);
+        assert_eq!(ignored_stale.active_generation, Generation(2));
+
+        let applied_second = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(3),
+                route: RouteDefinition {
+                    name: "ops".to_string(),
+                    utterances: vec!["deploy".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .expect("second upsert succeeds");
+        assert!(applied_second.applied);
+
+        let applied_delete = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(4),
+                name: "billing".to_string(),
+            })
+            .expect("delete succeeds");
+        assert!(applied_delete.applied);
+
+        let Json(summary) =
+            route_state_from_store(Some(&store)).expect("route_state returns summary");
+        assert_eq!(summary.active_generation, Generation(4));
+        assert_eq!(summary.active_count, 1);
+        assert_eq!(summary.tombstone_count, 1);
+        assert_eq!(summary.routes.len(), 2);
+        assert_eq!(summary.routes[0].name, "billing");
+        assert_eq!(summary.routes[0].kind, "tombstone");
+        assert_eq!(summary.routes[0].generation, Generation(4));
+        assert_eq!(summary.routes[0].utterance_count, None);
+        assert_eq!(summary.routes[1].name, "ops");
+        assert_eq!(summary.routes[1].kind, "active");
+        assert_eq!(summary.routes[1].generation, Generation(3));
+        assert_eq!(summary.routes[1].utterance_count, Some(1));
+    }
 }

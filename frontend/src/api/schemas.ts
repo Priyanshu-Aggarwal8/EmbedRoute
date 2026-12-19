@@ -188,6 +188,31 @@ export const ReloadRoutesResponseSchema = z.object({
   gpu_scorer: z.boolean(),
 });
 
+export const RouteRecordSummarySchema = z.object({
+  name: z.string(),
+  generation: z.number(),
+  kind: z.enum(['active', 'tombstone']),
+  utterance_count: z.number().nullable().optional(),
+});
+export type RouteRecordSummary = z.infer<typeof RouteRecordSummarySchema>;
+
+export const RouteStateSummarySchema = z.object({
+  active_generation: z.number(),
+  active_count: z.number(),
+  tombstone_count: z.number(),
+  routes: z.array(RouteRecordSummarySchema),
+});
+export type RouteStateSummary = z.infer<typeof RouteStateSummarySchema>;
+
+export const MutationOutcomeSchema = z.object({
+  applied: z.boolean(),
+  accepted_generation: z.number(),
+  active_generation: z.number(),
+  embed_ms: z.number(),
+  accept_to_visible_ms: z.number(),
+});
+export type MutationOutcome = z.infer<typeof MutationOutcomeSchema>;
+
 export const BenchmarkRowSchema = z.object({
   model: z.string(),
   adapter: z.string(),

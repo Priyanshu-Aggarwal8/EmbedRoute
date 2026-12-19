@@ -1351,6 +1351,23 @@ pub struct RouteStateSnapshot {
     pub records: BTreeMap<String, RouteRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteRecordSummary {
+    pub name: String,
+    pub generation: Generation,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utterance_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteStateSummary {
+    pub active_generation: Generation,
+    pub active_count: usize,
+    pub tombstone_count: usize,
+    pub routes: Vec<RouteRecordSummary>,
+}
+
 struct RouteStoreState {
     records: BTreeMap<String, RouteRecord>,
     active_generation: Generation,
@@ -1501,6 +1518,41 @@ impl RouteStore {
                 RouteRecord::Tombstone { .. } => None,
             })
             .collect())
+    }
+
+    pub fn snapshot_summary(&self) -> Result<RouteStateSummary, RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        let mut active_count = 0_usize;
+        let mut tombstone_count = 0_usize;
+        let mut routes = Vec::with_capacity(guard.records.len());
+        for (name, record) in &guard.records {
+            match record {
+                RouteRecord::Active { generation, route } => {
+                    active_count += 1;
+                    routes.push(RouteRecordSummary {
+                        name: name.clone(),
+                        generation: *generation,
+                        kind: "active".to_string(),
+                        utterance_count: Some(route.utterances.len()),
+                    });
+                }
+                RouteRecord::Tombstone { generation } => {
+                    tombstone_count += 1;
+                    routes.push(RouteRecordSummary {
+                        name: name.clone(),
+                        generation: *generation,
+                        kind: "tombstone".to_string(),
+                        utterance_count: None,
+                    });
+                }
+            }
+        }
+        Ok(RouteStateSummary {
+            active_generation: guard.active_generation,
+            active_count,
+            tombstone_count,
+            routes,
+        })
     }
 
     pub fn seed_if_empty(
@@ -2438,6 +2490,79 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_summary_tracks_active_tombstones_and_stale_outcomes() {
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::new(embedder, RouterConfig::default(), None);
+
+        let initial = store.snapshot_summary().unwrap();
+        assert_eq!(initial.active_generation, Generation(0));
+        assert_eq!(initial.active_count, 0);
+        assert_eq!(initial.tombstone_count, 0);
+        assert!(initial.routes.is_empty());
+
+        let up_billing = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["check my invoice".to_string(), "billing help".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(up_billing.applied);
+
+        let up_compute = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(3),
+                route: RouteDefinition {
+                    name: "compute".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.75,
+                },
+            })
+            .unwrap();
+        assert!(up_compute.applied);
+
+        let stale = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec!["stale invoice".to_string()],
+                    threshold: 0.5,
+                },
+            })
+            .unwrap();
+        assert!(!stale.applied);
+        assert_eq!(stale.active_generation, Generation(3));
+
+        let deleted = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(4),
+                name: "billing".to_string(),
+            })
+            .unwrap();
+        assert!(deleted.applied);
+
+        let summary = store.snapshot_summary().unwrap();
+        assert_eq!(summary.active_generation, Generation(4));
+        assert_eq!(summary.active_count, 1);
+        assert_eq!(summary.tombstone_count, 1);
+        assert_eq!(summary.routes.len(), 2);
+
+        assert_eq!(summary.routes[0].name, "billing");
+        assert_eq!(summary.routes[0].generation, Generation(4));
+        assert_eq!(summary.routes[0].kind, "tombstone");
+        assert_eq!(summary.routes[0].utterance_count, None);
+
+        assert_eq!(summary.routes[1].name, "compute");
+        assert_eq!(summary.routes[1].generation, Generation(3));
+        assert_eq!(summary.routes[1].kind, "active");
+        assert_eq!(summary.routes[1].utterance_count, Some(1));
     }
 
     #[test]
