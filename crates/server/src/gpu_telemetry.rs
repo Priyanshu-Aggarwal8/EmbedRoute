@@ -107,15 +107,18 @@ fn parse_optional_f64(raw: &str) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+#[cfg(target_os = "windows")]
 fn command_no_window(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(program);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+fn command_no_window(program: &str) -> Command {
+    Command::new(program)
 }
 
 fn nvidia_smi_available() -> bool {
