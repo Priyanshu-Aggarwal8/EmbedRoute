@@ -212,6 +212,27 @@ export const BenchmarkReportSchema = z.object({
 });
 export type BenchmarkReport = z.infer<typeof BenchmarkReportSchema>;
 
+export const RetrievalRerankStrategySchema = z.enum(['none', 'cross_encoder', 'maxsim']);
+export type RetrievalRerankStrategy = z.infer<typeof RetrievalRerankStrategySchema>;
+
+export const RetrievalQualityMetricsSchema = z.object({
+  recall_at_1: z.number(),
+  recall_at_5: z.number(),
+  recall_at_10: z.number(),
+  ndcg_at_10: z.number(),
+  mrr: z.number(),
+});
+export type RetrievalQualityMetrics = z.infer<typeof RetrievalQualityMetricsSchema>;
+
+export const RetrievalStageReportSchema = z.object({
+  stage: z.string(),
+  quality: RetrievalQualityMetricsSchema,
+  delta_vs_first_stage: RetrievalQualityMetricsSchema,
+  p50_ms: z.number(),
+  p95_ms: z.number(),
+});
+export type RetrievalStageReport = z.infer<typeof RetrievalStageReportSchema>;
+
 export const RetrievalBenchmarkRowSchema = z.object({
   model: z.string(),
   adapter: z.string(),
@@ -232,6 +253,12 @@ export const RetrievalBenchmarkRowSchema = z.object({
   weight_bytes: z.number().nullable().optional(),
   index_bytes: z.number(),
   process_rss_bytes: z.number().nullable().optional(),
+  scratch_bytes: z.number().nullable().optional(),
+  kv_cache_bytes: z.number().nullable().optional(),
+  peak_vram_estimate_bytes: z.number().nullable().optional(),
+  rerank: RetrievalRerankStrategySchema.optional().default('none'),
+  rerank_top_k: z.number().nullable().optional(),
+  stages: z.array(RetrievalStageReportSchema).optional().default([]),
 });
 export type RetrievalBenchmarkRow = z.infer<typeof RetrievalBenchmarkRowSchema>;
 

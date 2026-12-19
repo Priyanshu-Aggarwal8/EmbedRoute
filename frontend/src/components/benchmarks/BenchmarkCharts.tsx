@@ -16,6 +16,7 @@ export function GroupedBarChart({
   ariaLabel,
   height = 248,
   valueFormatter,
+  maxValue,
 }: {
   readonly categories: readonly string[];
   readonly series: readonly GroupedBarSeries[];
@@ -23,6 +24,7 @@ export function GroupedBarChart({
   readonly ariaLabel: string;
   readonly height?: number;
   readonly valueFormatter?: (v: number) => string;
+  readonly maxValue?: number;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const activeIdx =
@@ -37,7 +39,7 @@ export function GroupedBarChart({
 
   const allVals = series.flatMap((s) => s.values.filter((v): v is number => v !== null && Number.isFinite(v)));
   const rawMax = allVals.length > 0 ? Math.max(...allVals, 0.01) : 1;
-  const maxVal = rawMax * 1.14;
+  const maxVal = maxValue !== undefined && maxValue > 0 ? maxValue : rawMax * 1.14;
 
   const W = 720;
   const H = height;
@@ -102,7 +104,13 @@ export function GroupedBarChart({
                   fontFamily="var(--font-mono)"
                   opacity="0.78"
                 >
-                  {val >= 1000 ? `${(val / 1000).toFixed(1)}k` : val >= 10 ? val.toFixed(0) : val.toFixed(1)}
+                  {val >= 1000
+                    ? `${(val / 1000).toFixed(1)}k`
+                    : val >= 10
+                      ? val.toFixed(0)
+                      : maxValue !== undefined && maxValue <= 2
+                        ? val.toFixed(2)
+                        : val.toFixed(1)}
                 </text>
               </g>
             );
@@ -591,6 +599,119 @@ export function LiveMetricSplineChart({
           })}
         </svg>
       )}
+    </div>
+  );
+}
+
+export interface MemoryBreakdownItem {
+  readonly id: string;
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly segments: readonly {
+    readonly key: string;
+    readonly label: string;
+    readonly bytes: number | null | undefined;
+    readonly color: string;
+  }[];
+  readonly peakEstimateBytes?: number | null;
+  readonly processRssBytes?: number | null;
+}
+
+function formatChartBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return 'n/a';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function MemoryBreakdownBars({
+  items,
+  className,
+}: {
+  readonly items: readonly MemoryBreakdownItem[];
+  readonly className?: string;
+}) {
+  const totals = items.map((item) =>
+    item.segments.reduce(
+      (sum, seg) =>
+        sum + (seg.bytes !== null && seg.bytes !== undefined && Number.isFinite(seg.bytes) ? Math.max(0, seg.bytes) : 0),
+      0,
+    ),
+  );
+  const maxTotal = Math.max(...totals, 1);
+  const legend = items[0]?.segments ?? [];
+
+  return (
+    <div className={cn('space-y-3', className)}>
+      {legend.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-[11px]">
+          {legend.map((seg) => (
+            <span key={seg.key} className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: seg.color }} />
+              <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>{seg.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="space-y-3">
+        {items.map((item, idx) => {
+          const total = totals[idx] ?? 0;
+          const rowPct = total > 0 ? Math.max(3, (total / maxTotal) * 100) : 0;
+          return (
+            <div key={item.id} className="space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="font-bold">{item.label}</span>
+                  {item.subtitle && (
+                    <span className="opacity-70" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                      {item.subtitle}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 tabular-nums">
+                  <span style={{ color: 'var(--md-sys-color-primary)' }}>
+                    buf {formatChartBytes(total)}
+                  </span>
+                  {item.peakEstimateBytes !== undefined && item.peakEstimateBytes !== null && (
+                    <span style={{ color: 'var(--md-ext-warn)' }}>
+                      peak {formatChartBytes(item.peakEstimateBytes)}
+                    </span>
+                  )}
+                  <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    RSS {formatChartBytes(item.processRssBytes)}
+                  </span>
+                </div>
+              </div>
+              <div
+                className="flex h-3 w-full overflow-hidden rounded-full"
+                style={{ backgroundColor: 'var(--md-sys-color-surface-container-highest)' }}
+              >
+                <div className="flex h-full overflow-hidden rounded-full transition-all duration-300" style={{ width: `${rowPct}%` }}>
+                  {item.segments.map((seg) => {
+                    const val =
+                      seg.bytes !== null && seg.bytes !== undefined && Number.isFinite(seg.bytes)
+                        ? Math.max(0, seg.bytes)
+                        : 0;
+                    if (val <= 0 || total <= 0) return null;
+                    return (
+                      <div
+                        key={seg.key}
+                        className="h-full"
+                        style={{
+                          width: `${(val / total) * 100}%`,
+                          backgroundColor: seg.color,
+                        }}
+                        title={`${item.label} · ${seg.label}: ${formatChartBytes(seg.bytes)}`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

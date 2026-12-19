@@ -22,6 +22,7 @@ import {
   ReloadRoutesResponseSchema,
   RetrievalBenchmarkReportSchema,
   type RetrievalBenchmarkReport,
+  type RetrievalRerankStrategy,
   RouteDecisionSchema,
   type RouteDecision,
   SseChunkSchema,
@@ -276,6 +277,8 @@ export async function runRetrievalBenchmark(
     max_seq_len: number;
     include_cpu: boolean;
     adapter?: string;
+    rerank?: RetrievalRerankStrategy;
+    rerank_top_k?: number;
   },
   apiKey?: string,
 ): Promise<{ data: RetrievalBenchmarkReport; latencyMs: number }> {

@@ -9,12 +9,15 @@ import type {
   GpuStatusResponse,
   PrecisionChoice,
   RetrievalBenchmarkReport,
+  RetrievalRerankStrategy,
 } from '@/api/schemas';
 import {
   GroupedBarChart,
   HorizontalSpeedupChart,
+  MemoryBreakdownBars,
   WeightFootprintBars,
   type GroupedBarSeries,
+  type MemoryBreakdownItem,
 } from '@/components/benchmarks/BenchmarkCharts';
 import {
   TaskManagerGpuMonitor,
@@ -47,10 +50,24 @@ import {
   type VerifiedDeviceId,
 } from '@/data/verifiedBenchmarks';
 
-type ExplorerTab = 'throughput' | 'kernels' | 'retrieval' | 'tables';
+type PrimaryView = 'compute' | 'retrieval';
+type ExplorerTab = 'throughput' | 'kernels' | 'tables';
 type BackendFilter = 'both' | BackendKey;
 
 const RUNNER_PRECISIONS: readonly PrecisionChoice[] = ['f32', 'f16', 'f16_hw', 'i8', 'i4'];
+const RERANK_OPTIONS: readonly { value: RetrievalRerankStrategy; label: string }[] = [
+  { value: 'none', label: 'None' },
+  { value: 'cross_encoder', label: 'Cross-Encoder' },
+  { value: 'maxsim', label: 'ColBERT MaxSim' },
+];
+const SERIES_COLORS = [
+  'var(--er-series-1)',
+  'var(--er-series-2)',
+  'var(--er-series-3)',
+  'var(--er-series-4)',
+  'var(--er-series-5)',
+  'var(--er-series-6)',
+] as const;
 const MAX_SAMPLES = 60;
 
 function normalizePrecisionKey(raw: string): string {
@@ -63,6 +80,29 @@ function normalizePrecisionKey(raw: string): string {
 function bytesToMb(bytes: number | null | undefined): number | null {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return null;
   return bytes / (1024 * 1024);
+}
+
+function formatBytesCompact(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return 'n/a';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function formatSignedDelta(value: number): string {
+  return `${value >= 0 ? '+' : ''}${value.toFixed(3)}`;
+}
+
+function deltaTone(value: number): 'ok' | 'err' | 'neutral' {
+  if (value > 1e-6) return 'ok';
+  if (value < -1e-6) return 'err';
+  return 'neutral';
+}
+
+function rerankLabel(strategy: RetrievalRerankStrategy | undefined): string {
+  if (strategy === 'cross_encoder') return 'Cross-Encoder';
+  if (strategy === 'maxsim') return 'ColBERT MaxSim';
+  return 'None';
 }
 
 function timeStampLabel(ms: number): string {
@@ -83,11 +123,14 @@ export function BenchmarksPage() {
   } = useStudio();
 
   // Live runner state
+  const [primaryView, setPrimaryView] = useState<PrimaryView>('compute');
   const [adapterSelector, setAdapterSelector] = useState<string>('');
   const [precisions, setPrecisions] = useState<PrecisionChoice[]>(['f32', 'f16', 'f16_hw', 'i8', 'i4']);
   const [batchesInput, setBatchesInput] = useState('1, 8, 32');
   const [iters, setIters] = useState(5);
   const [includeCpu, setIncludeCpu] = useState(true);
+  const [rerankStrategy, setRerankStrategy] = useState<RetrievalRerankStrategy>('none');
+  const [rerankTopK, setRerankTopK] = useState(20);
   const [runningMatrix, setRunningMatrix] = useState(false);
   const [runningRetrieval, setRunningRetrieval] = useState(false);
   const [report, setReport] = useState<BenchmarkReport | null>(null);
@@ -227,6 +270,7 @@ export function BenchmarksPage() {
       return;
     }
     setRunningRetrieval(true);
+    const effectiveTopK = Math.max(1, Math.min(1000, Math.round(rerankTopK) || 20));
     try {
       const res = await runRetrievalBenchmark(
         {
@@ -236,6 +280,8 @@ export function BenchmarksPage() {
           max_seq_len: maxSeqLen,
           include_cpu: includeCpu,
           adapter: adapterSelector || undefined,
+          rerank: rerankStrategy,
+          rerank_top_k: rerankStrategy === 'none' ? undefined : effectiveTopK,
         },
         apiKey || undefined,
       );
@@ -478,6 +524,50 @@ export function BenchmarksPage() {
     return out;
   }, [retrievalReport]);
 
+  const liveRetrievalQualitySeries = useMemo<GroupedBarSeries[]>(() => {
+    if (!retrievalReport) return [];
+    return retrievalReport.rows.map((r, idx) => ({
+      key: `${idx}-${r.backend}-${r.precision}-${r.mode}`,
+      label: `${r.precision} · ${r.mode}${r.rerank && r.rerank !== 'none' ? ` + ${rerankLabel(r.rerank)}` : ''}`,
+      color: SERIES_COLORS[idx % SERIES_COLORS.length]!,
+      values: [r.recall_at_1, r.recall_at_5, r.recall_at_10, r.ndcg_at_10, r.mrr],
+      formatValue: (v) => v.toFixed(3),
+    }));
+  }, [retrievalReport]);
+
+  const liveRetrievalMemoryItems = useMemo<MemoryBreakdownItem[]>(() => {
+    if (!retrievalReport) return [];
+    return retrievalReport.rows.map((r, idx) => ({
+      id: `${idx}-${r.backend}-${r.precision}-${r.mode}`,
+      label: `${r.precision} (${r.backend})`,
+      subtitle: r.mode,
+      segments: [
+        { key: 'weights', label: 'weight_bytes', bytes: r.weight_bytes, color: 'var(--er-series-1)' },
+        { key: 'index', label: 'index_bytes', bytes: r.index_bytes, color: 'var(--er-series-3)' },
+        { key: 'scratch', label: 'scratch_bytes', bytes: r.scratch_bytes, color: 'var(--er-series-5)' },
+        { key: 'kv', label: 'kv_cache_bytes', bytes: r.kv_cache_bytes, color: 'var(--er-series-6)' },
+      ],
+      peakEstimateBytes: r.peak_vram_estimate_bytes,
+      processRssBytes: r.process_rss_bytes,
+    }));
+  }, [retrievalReport]);
+
+  const retrievalSummary = useMemo(() => {
+    if (!retrievalReport || retrievalReport.rows.length === 0) return null;
+    const bestMrr = Math.max(...retrievalReport.rows.map((r) => r.mrr));
+    const bestNdcg10 = Math.max(...retrievalReport.rows.map((r) => r.ndcg_at_10));
+    const bestQps = Math.max(...retrievalReport.rows.map((r) => r.queries_per_sec));
+    const peakEstimates = retrievalReport.rows
+      .map((r) => r.peak_vram_estimate_bytes)
+      .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
+    const peakVramBytes = peakEstimates.length > 0 ? Math.max(...peakEstimates) : null;
+    const stageDeltas = retrievalReport.rows
+      .flatMap((r) => (r.stages ?? []).slice(1))
+      .map((s) => s.delta_vs_first_stage.mrr);
+    const bestMrrDelta = stageDeltas.length > 0 ? Math.max(...stageDeltas) : null;
+    return { bestMrr, bestNdcg10, bestQps, peakVramBytes, bestMrrDelta };
+  }, [retrievalReport]);
+
   const activeKernelDevice =
     VERIFIED_DEVICES.find((d) => d.id === kernelDevice) ?? VERIFIED_DEVICES[0]!;
   const activeTableDevice =
@@ -503,7 +593,53 @@ export function BenchmarksPage() {
         }
       />
 
-      {/* TOP SUMMARY STRIP */}
+      {/* TOP-LEVEL VIEW TOGGLE */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Benchmark view"
+          className="inline-flex rounded-xl border p-0.5 font-mono text-xs"
+          style={{
+            borderColor: 'var(--md-sys-color-outline-variant)',
+            backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+          }}
+        >
+          {(
+            [
+              { id: 'compute', label: 'Compute Matrix' },
+              { id: 'retrieval', label: 'Retrieval Quality' },
+            ] as const
+          ).map((view) => (
+            <button
+              key={view.id}
+              type="button"
+              role="tab"
+              aria-selected={primaryView === view.id}
+              onClick={() => setPrimaryView(view.id)}
+              className="cursor-pointer rounded-lg px-3.5 py-1.5 font-bold transition-colors"
+              style={
+                primaryView === view.id
+                  ? {
+                      backgroundColor: 'var(--md-sys-color-primary-container)',
+                      color: 'var(--md-sys-color-on-primary-container)',
+                    }
+                  : { color: 'var(--md-sys-color-on-surface-variant)' }
+              }
+            >
+              {view.label}
+            </button>
+          ))}
+        </div>
+
+        <span className="font-mono text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+          {primaryView === 'compute'
+            ? 'Throughput, latency & kernel baselines'
+            : 'Recall@K, NDCG@10, MRR, rerank deltas & buffer memory'}
+        </span>
+      </div>
+
+      {/* TOP SUMMARY STRIP (COMPUTE MATRIX) */}
+      {primaryView === 'compute' && (
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
           <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
@@ -573,14 +709,21 @@ export function BenchmarksPage() {
           </div>
         </MagicBentoCard>
       </section>
+      )}
 
       {/* LIVE BENCHMARK RUNNER */}
       <MagicBentoCard className="min-w-0 space-y-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <BoltIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+            {primaryView === 'compute' ? (
+              <BoltIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+            ) : (
+              <BenchmarksIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+            )}
             <h2 className="text-sm font-black tracking-tight uppercase">
-              Run Live GPU Benchmark
+              {primaryView === 'compute'
+                ? 'Run Live GPU Benchmark'
+                : 'Run Live Retrieval Quality Benchmark'}
             </h2>
           </div>
           <span className="font-mono text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
@@ -588,7 +731,13 @@ export function BenchmarksPage() {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1.15fr)_minmax(0,0.85fr)_6.5rem_auto]">
+        <div
+          className={
+            primaryView === 'compute'
+              ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1.15fr)_minmax(0,0.85fr)_6.5rem_auto]'
+              : 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.15fr)_minmax(0,0.9fr)_6rem_6rem_auto]'
+          }
+        >
           <div className="min-w-0">
             <label htmlFor="bench-adapter-select" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
               Target GPU Adapter
@@ -633,18 +782,56 @@ export function BenchmarksPage() {
             </select>
           </div>
 
-          <div className="min-w-0">
-            <label htmlFor="bench-batches-input" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-              {isVision ? 'Batch Size (ViT)' : 'Batch Sizes'}
-            </label>
-            <input
-              id="bench-batches-input"
-              value={isVision ? '1' : batchesInput}
-              disabled={isVision}
-              onChange={(e) => setBatchesInput(e.target.value)}
-              className="m3-input px-3 py-2 font-mono text-xs disabled:opacity-60"
-            />
-          </div>
+          {primaryView === 'compute' ? (
+            <div className="min-w-0">
+              <label htmlFor="bench-batches-input" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                {isVision ? 'Batch Size (ViT)' : 'Batch Sizes'}
+              </label>
+              <input
+                id="bench-batches-input"
+                value={isVision ? '1' : batchesInput}
+                disabled={isVision}
+                onChange={(e) => setBatchesInput(e.target.value)}
+                className="m3-input px-3 py-2 font-mono text-xs disabled:opacity-60"
+              />
+            </div>
+          ) : (
+            <>
+              <div className="min-w-0">
+                <label htmlFor="bench-rerank-select" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                  Rerank Strategy
+                </label>
+                <select
+                  id="bench-rerank-select"
+                  value={rerankStrategy}
+                  onChange={(e) => setRerankStrategy(e.target.value as RetrievalRerankStrategy)}
+                  className="m3-input px-3 py-2 font-mono text-xs"
+                >
+                  {RERANK_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="min-w-0">
+                <label htmlFor="bench-rerank-topk-input" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                  Rerank top_k
+                </label>
+                <input
+                  id="bench-rerank-topk-input"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={rerankTopK}
+                  disabled={rerankStrategy === 'none'}
+                  onChange={(e) => setRerankTopK(Number(e.target.value) || 20)}
+                  className="m3-input px-3 py-2 font-mono text-xs tabular-nums disabled:opacity-60"
+                />
+              </div>
+            </>
+          )}
 
           <div className="min-w-0">
             <label htmlFor="bench-iters-input" className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
@@ -654,7 +841,7 @@ export function BenchmarksPage() {
               id="bench-iters-input"
               type="number"
               min={1}
-              max={50}
+              max={primaryView === 'retrieval' ? 10 : 50}
               value={iters}
               onChange={(e) => setIters(Number(e.target.value) || 5)}
               className="m3-input px-3 py-2 font-mono text-xs tabular-nums"
@@ -662,20 +849,25 @@ export function BenchmarksPage() {
           </div>
 
           <div className="flex flex-wrap items-end gap-2">
-            <Magnet strength={0.14}>
-              <Button variant="primary" onClick={() => void handleRunMatrix()} disabled={busy || !online}>
-                {runningMatrix ? <M3CircularProgress /> : <PlayIcon className="h-4 w-4" />}
-                <span>{runningMatrix ? 'Running...' : 'Run Matrix'}</span>
-              </Button>
-            </Magnet>
-            <Button
-              variant="tonal"
-              onClick={() => void handleRunRetrieval()}
-              disabled={busy || !online || isVision}
-            >
-              {runningRetrieval ? <M3CircularProgress /> : <BenchmarksIcon className="h-4 w-4" />}
-              <span>{runningRetrieval ? 'Measuring...' : 'Retrieval'}</span>
-            </Button>
+            {primaryView === 'compute' ? (
+              <Magnet strength={0.14}>
+                <Button variant="primary" onClick={() => void handleRunMatrix()} disabled={busy || !online}>
+                  {runningMatrix ? <M3CircularProgress /> : <PlayIcon className="h-4 w-4" />}
+                  <span>{runningMatrix ? 'Running...' : 'Run Matrix'}</span>
+                </Button>
+              </Magnet>
+            ) : (
+              <Magnet strength={0.14}>
+                <Button
+                  variant="primary"
+                  onClick={() => void handleRunRetrieval()}
+                  disabled={busy || !online || isVision}
+                >
+                  {runningRetrieval ? <M3CircularProgress /> : <BenchmarksIcon className="h-4 w-4" />}
+                  <span>{runningRetrieval ? 'Measuring...' : 'Run Retrieval'}</span>
+                </Button>
+              </Magnet>
+            )}
           </div>
         </div>
 
@@ -716,7 +908,7 @@ export function BenchmarksPage() {
       />
 
       {/* LATEST LIVE RUN RESULTS */}
-      {report && (
+      {primaryView === 'compute' && report && (
         <section className="space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
@@ -814,6 +1006,7 @@ export function BenchmarksPage() {
       )}
 
       {/* VERIFIED BENCHMARK COMPARISON EXPLORER */}
+      {primaryView === 'compute' && (
       <section className="space-y-4">
         <MagicBentoCard className="p-4 sm:p-5">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -822,7 +1015,6 @@ export function BenchmarksPage() {
                 [
                   { id: 'throughput', label: 'Throughput & Latency' },
                   { id: 'kernels', label: 'Kernel Microbenches' },
-                  { id: 'retrieval', label: 'Retrieval & Footprint' },
                   { id: 'tables', label: 'Verified Tables' },
                 ] as const
               ).map((tab) => (
@@ -1066,59 +1258,6 @@ export function BenchmarksPage() {
           </div>
         )}
 
-        {activeTab === 'retrieval' && (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-              <MagicBentoCard className="min-w-0 space-y-4 p-5">
-                <div>
-                  <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
-                    VRAM FOOTPRINT // bge-small-en-v1.5
-                  </div>
-                  <h3 className="text-base font-black tracking-tight uppercase">
-                    GPU Weight Compression
-                  </h3>
-                </div>
-                <WeightFootprintBars items={WEIGHT_FOOTPRINT_POINTS} />
-                <p className="font-mono text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                  i8_packed cuts resident weight buffers from 126.46 MB to 65.71 MB while keeping cosine similarity at 0.99985 and 100% route accuracy.
-                </p>
-              </MagicBentoCard>
-
-              <MagicBentoCard className="min-w-0 space-y-3 p-5">
-                <div>
-                  <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
-                    QUALITY METRICS // i8_packed (16 docs, 8 queries)
-                  </div>
-                  <h3 className="text-base font-black tracking-tight uppercase">
-                    Dense vs IVF vs Hybrid Retrieval
-                  </h3>
-                </div>
-                <GroupedBarChart
-                  categories={['Recall@1', 'Recall@5', 'Recall@10', 'NDCG@10', 'MRR']}
-                  series={retrievalQualitySeries}
-                  ariaLabel="Retrieval quality metrics comparing dense, IVF, and hybrid modes"
-                  valueFormatter={(v) => v.toFixed(3)}
-                />
-              </MagicBentoCard>
-            </div>
-
-            <MagicBentoCard className="min-w-0 space-y-3 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-black tracking-tight uppercase">
-                  Dense Retrieval Throughput (q/s)
-                </h3>
-                <Badge tone="ok">RTX 4050 vs Intel iGPU{retrievalReport ? ' + Live Run' : ''}</Badge>
-              </div>
-              <GroupedBarChart
-                categories={PRECISION_ORDER}
-                series={retrievalQpsSeries}
-                unit=" q/s"
-                ariaLabel="Retrieval queries per second across hardware and precisions"
-              />
-            </MagicBentoCard>
-          </div>
-        )}
-
         {activeTab === 'tables' && (
           <MagicBentoCard className="min-w-0 space-y-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1224,6 +1363,272 @@ export function BenchmarksPage() {
           </MagicBentoCard>
         )}
       </section>
+      )}
+
+      {/* RETRIEVAL QUALITY VIEW */}
+      {primaryView === 'retrieval' && (
+        <section className="space-y-4">
+          {retrievalReport && retrievalSummary && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
+                  <div className="font-mono text-[10px] uppercase" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    Peak Live MRR
+                  </div>
+                  <div className="mt-1 font-mono text-2xl font-black tabular-nums" style={{ color: 'var(--md-sys-color-primary)' }}>
+                    {retrievalSummary.bestMrr.toFixed(3)}
+                  </div>
+                </MagicBentoCard>
+                <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
+                  <div className="font-mono text-[10px] uppercase" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    Peak Live NDCG@10
+                  </div>
+                  <div className="mt-1 font-mono text-2xl font-black tabular-nums" style={{ color: 'var(--md-ext-success)' }}>
+                    {retrievalSummary.bestNdcg10.toFixed(3)}
+                  </div>
+                </MagicBentoCard>
+                <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
+                  <div className="font-mono text-[10px] uppercase" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    Peak Throughput
+                  </div>
+                  <div className="mt-1 font-mono text-2xl font-black tabular-nums">
+                    {retrievalSummary.bestQps.toFixed(1)} q/s
+                  </div>
+                </MagicBentoCard>
+                <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
+                  <div className="font-mono text-[10px] uppercase" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    {retrievalSummary.bestMrrDelta !== null ? 'Best Stage Delta' : 'Peak VRAM Est.'}
+                  </div>
+                  <div className="mt-1 font-mono text-2xl font-black tabular-nums">
+                    {retrievalSummary.bestMrrDelta !== null
+                      ? `${formatSignedDelta(retrievalSummary.bestMrrDelta)} MRR`
+                      : formatBytesCompact(retrievalSummary.peakVramBytes)}
+                  </div>
+                </MagicBentoCard>
+              </div>
+
+              <MagicBentoCard className="min-w-0 space-y-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <BenchmarksIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
+                    <Badge tone="tertiary">
+                      Live Retrieval · {retrievalReport.adapter} · {retrievalReport.model} ({retrievalReport.dim}d)
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="tonal"
+                      onClick={() => void copyText(retrievalReport.markdown, 'Retrieval Markdown')}
+                    >
+                      <CopyIcon className="h-3.5 w-3.5" />
+                      Copy Markdown
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outlined"
+                      onClick={() => downloadJson(retrievalReport, 'embedroute-retrieval-benchmark.json')}
+                    >
+                      <DownloadIcon className="h-3.5 w-3.5" />
+                      Export JSON
+                    </Button>
+                  </div>
+                </div>
+
+                <div
+                  className="overflow-x-auto rounded-xl border"
+                  style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                  tabIndex={0}
+                >
+                  <table className="w-full border-collapse text-left font-mono text-xs">
+                    <caption className="visually-hidden">Live retrieval quality, stage deltas, latency, throughput, and memory breakdown</caption>
+                    <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+                      <tr>
+                        <th scope="col" className="px-3 py-2.5">Precision</th>
+                        <th scope="col" className="px-3 py-2.5">Mode / Rerank</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">R@1</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">R@5</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">R@10</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">NDCG@10</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">MRR</th>
+                        <th scope="col" className="px-3 py-2.5">Stage Deltas</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">p50 / p95</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">q/s</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">weight_bytes</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">index_bytes</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">scratch_bytes</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">kv_cache_bytes</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">process_rss_bytes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+                      {retrievalReport.rows.map((r, idx) => {
+                        const rerankStages = (r.stages ?? []).slice(1);
+                        return (
+                          <tr key={`${idx}-${r.backend}-${r.precision}-${r.mode}`}>
+                            <td className="px-3 py-2">
+                              <div className="font-semibold">{r.precision}</div>
+                              <div className="text-[10px] opacity-70">{r.backend}</div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <div>{r.mode}</div>
+                              {r.rerank && r.rerank !== 'none' && (
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                  <Badge tone="info">
+                                    {rerankLabel(r.rerank)}
+                                    {r.rerank_top_k ? ` @${r.rerank_top_k}` : ''}
+                                  </Badge>
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right tabular-nums">{r.recall_at_1.toFixed(3)}</td>
+                            <td className="px-3 py-2 text-right tabular-nums">{r.recall_at_5.toFixed(3)}</td>
+                            <td className="px-3 py-2 text-right tabular-nums">{r.recall_at_10.toFixed(3)}</td>
+                            <td className="px-3 py-2 text-right tabular-nums">{r.ndcg_at_10.toFixed(3)}</td>
+                            <td className="px-3 py-2 text-right font-semibold tabular-nums">{r.mrr.toFixed(3)}</td>
+                            <td className="px-3 py-2">
+                              {rerankStages.length > 0 ? (
+                                <div className="flex flex-col gap-1">
+                                  {rerankStages.map((st) => (
+                                    <div key={st.stage} className="flex flex-wrap items-center gap-1">
+                                      <Badge tone={deltaTone(st.delta_vs_first_stage.mrr)}>
+                                        {formatSignedDelta(st.delta_vs_first_stage.mrr)} MRR
+                                      </Badge>
+                                      <Badge tone={deltaTone(st.delta_vs_first_stage.ndcg_at_10)}>
+                                        {formatSignedDelta(st.delta_vs_first_stage.ndcg_at_10)} NDCG
+                                      </Badge>
+                                      <span
+                                        className="text-[10px] opacity-70"
+                                        title={`${st.stage}: p50 ${st.p50_ms.toFixed(2)} ms · p95 ${st.p95_ms.toFixed(2)} ms`}
+                                      >
+                                        {st.p50_ms.toFixed(2)} ms
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <Badge tone="neutral">stage1</Badge>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {r.p50_ms.toFixed(2)} / {r.p95_ms.toFixed(2)} ms
+                            </td>
+                            <td className="px-3 py-2 text-right tabular-nums">{r.queries_per_sec.toFixed(1)}</td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {formatBytesCompact(r.weight_bytes)}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {formatBytesCompact(r.index_bytes)}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {formatBytesCompact(r.scratch_bytes)}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {formatBytesCompact(r.kv_cache_bytes)}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+                              {formatBytesCompact(r.process_rss_bytes)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </MagicBentoCard>
+
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                <MagicBentoCard className="min-w-0 space-y-3 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+                        LIVE QUALITY // {retrievalReport.model}
+                      </div>
+                      <h3 className="text-base font-black tracking-tight uppercase">
+                        Recall@K, NDCG@10 &amp; MRR
+                      </h3>
+                    </div>
+                    <Badge tone="ok">Higher is better</Badge>
+                  </div>
+                  <GroupedBarChart
+                    categories={['Recall@1', 'Recall@5', 'Recall@10', 'NDCG@10', 'MRR']}
+                    series={liveRetrievalQualitySeries}
+                    ariaLabel="Live retrieval quality metrics across precisions and modes"
+                    valueFormatter={(v) => v.toFixed(3)}
+                    maxValue={1}
+                  />
+                </MagicBentoCard>
+
+                <MagicBentoCard className="min-w-0 space-y-4 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+                        LIVE MEMORY BREAKDOWN
+                      </div>
+                      <h3 className="text-base font-black tracking-tight uppercase">
+                        Weights, Index, Scratch &amp; KV Cache
+                      </h3>
+                    </div>
+                    <Badge>Bytes by Buffer</Badge>
+                  </div>
+                  <MemoryBreakdownBars items={liveRetrievalMemoryItems} />
+                </MagicBentoCard>
+              </div>
+            </div>
+          )}
+
+          {/* VERIFIED RETRIEVAL & FOOTPRINT BASELINES */}
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            <MagicBentoCard className="min-w-0 space-y-4 p-5">
+              <div>
+                <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+                  VRAM FOOTPRINT // bge-small-en-v1.5
+                </div>
+                <h3 className="text-base font-black tracking-tight uppercase">
+                  GPU Weight Compression
+                </h3>
+              </div>
+              <WeightFootprintBars items={WEIGHT_FOOTPRINT_POINTS} />
+              <p className="font-mono text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                i8_packed cuts resident weight buffers from 126.46 MB to 65.71 MB while keeping cosine similarity at 0.99985 and 100% route accuracy.
+              </p>
+            </MagicBentoCard>
+
+            <MagicBentoCard className="min-w-0 space-y-3 p-5">
+              <div>
+                <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+                  QUALITY METRICS // i8_packed (16 docs, 8 queries)
+                </div>
+                <h3 className="text-base font-black tracking-tight uppercase">
+                  Dense vs IVF vs Hybrid Retrieval
+                </h3>
+              </div>
+              <GroupedBarChart
+                categories={['Recall@1', 'Recall@5', 'Recall@10', 'NDCG@10', 'MRR']}
+                series={retrievalQualitySeries}
+                ariaLabel="Retrieval quality metrics comparing dense, IVF, and hybrid modes"
+                valueFormatter={(v) => v.toFixed(3)}
+                maxValue={1}
+              />
+            </MagicBentoCard>
+          </div>
+
+          <MagicBentoCard className="min-w-0 space-y-3 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-black tracking-tight uppercase">
+                Dense Retrieval Throughput (q/s)
+              </h3>
+              <Badge tone="ok">RTX 4050 vs Intel iGPU{retrievalReport ? ' + Live Run' : ''}</Badge>
+            </div>
+            <GroupedBarChart
+              categories={PRECISION_ORDER}
+              series={retrievalQpsSeries}
+              unit=" q/s"
+              ariaLabel="Retrieval queries per second across hardware and precisions"
+            />
+          </MagicBentoCard>
+        </section>
+      )}
     </div>
   );
 }
