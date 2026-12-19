@@ -315,9 +315,9 @@ fn parse_bench_retrieval_args(
         if let Some(val) = arg.strip_prefix("--rerank=") {
             rerank = val.parse::<RetrievalRerankStrategy>()?;
         } else if arg == "--rerank" {
-            let val = iter
-                .next()
-                .ok_or_else(|| "--rerank requires a value (none|cross_encoder|maxsim)".to_string())?;
+            let val = iter.next().ok_or_else(|| {
+                "--rerank requires a value (none|cross_encoder|maxsim)".to_string()
+            })?;
             rerank = val.parse::<RetrievalRerankStrategy>()?;
         } else if let Some(val) = arg.strip_prefix("--rerank-top-k=") {
             rerank_top_k = val
@@ -478,18 +478,16 @@ async fn main() {
             return;
         }
         Some("bench-retrieval") => {
-            let (corpus_path, iters, rerank, rerank_top_k) =
-                match parse_bench_retrieval_args(args) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        tracing::error!(error = %err, "invalid bench-retrieval arguments");
-                        print_usage();
-                        std::process::exit(1);
-                    }
-                };
-            if let Err(err) =
-                run_bench_retrieval(&cfg, corpus_path, iters, rerank, rerank_top_k)
+            let (corpus_path, iters, rerank, rerank_top_k) = match parse_bench_retrieval_args(args)
             {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::error!(error = %err, "invalid bench-retrieval arguments");
+                    print_usage();
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = run_bench_retrieval(&cfg, corpus_path, iters, rerank, rerank_top_k) {
                 tracing::error!(error = %err, "retrieval benchmark failed");
                 std::process::exit(1);
             }
