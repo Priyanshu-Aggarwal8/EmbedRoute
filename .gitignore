@@ -12,3 +12,6 @@ __pycache__/
 docs/walkthroughs/
 frontend/node_modules/
 /dist
+.env
+.env.*
+!.env.example
