@@ -243,60 +243,117 @@ fn tokenize_lexical(text: &str) -> Vec<String> {
 
 #[derive(Debug, Clone)]
 struct SparseIndex {
+    df: HashMap<String, usize>,
     idf: HashMap<String, f32>,
+    postings: HashMap<String, Vec<usize>>,
     doc_tfs: Vec<HashMap<String, f32>>,
     doc_lens: Vec<f32>,
+    doc_active: Vec<bool>,
+    active_docs: usize,
+    total_len: usize,
     avgdl: f32,
 }
 
 impl SparseIndex {
-    fn from_routes(routes: &[RouteDefinition]) -> Self {
-        let mut docs_tokens = Vec::new();
-        let mut df: HashMap<String, usize> = HashMap::new();
-        let mut total_len = 0_usize;
+    fn empty() -> Self {
+        Self {
+            df: HashMap::new(),
+            idf: HashMap::new(),
+            postings: HashMap::new(),
+            doc_tfs: Vec::new(),
+            doc_lens: Vec::new(),
+            doc_active: Vec::new(),
+            active_docs: 0,
+            total_len: 0,
+            avgdl: 1.0,
+        }
+    }
 
+    fn from_routes(routes: &[RouteDefinition]) -> Self {
+        let mut idx = Self::empty();
+        let mut slot = 0_usize;
         for route in routes {
             for utt in &route.utterances {
-                let toks = tokenize_lexical(utt);
-                total_len += toks.len();
-                let mut tf_map: HashMap<String, f32> = HashMap::new();
-                for tok in toks {
-                    *tf_map.entry(tok).or_insert(0.0) += 1.0;
-                }
-                for term in tf_map.keys() {
-                    *df.entry(term.clone()).or_insert(0) += 1;
-                }
-                docs_tokens.push(tf_map);
+                idx.set_slot(slot, utt);
+                slot += 1;
             }
         }
+        idx.recompute_stats();
+        idx
+    }
 
-        let n = docs_tokens.len().max(1) as f32;
-        let avgdl = (total_len as f32 / n).max(1.0);
-        let idf = df
-            .into_iter()
-            .map(|(term, count)| {
-                let c = count as f32;
-                let weight = (((n - c + 0.5) / (c + 0.5)) + 1.0).ln().max(0.0);
-                (term, weight)
-            })
-            .collect();
-        let doc_lens = docs_tokens
-            .iter()
-            .map(|m| m.values().sum::<f32>())
-            .collect();
+    fn set_slot(&mut self, slot: usize, text: &str) {
+        if slot < self.doc_active.len() && self.doc_active[slot] {
+            self.remove_slot(slot);
+        }
+        while self.doc_tfs.len() <= slot {
+            self.doc_tfs.push(HashMap::new());
+            self.doc_lens.push(0.0);
+            self.doc_active.push(false);
+        }
+        let toks = tokenize_lexical(text);
+        let doc_len = toks.len();
+        self.total_len += doc_len;
+        let mut tf_map: HashMap<String, f32> = HashMap::new();
+        for tok in toks {
+            *tf_map.entry(tok).or_insert(0.0) += 1.0;
+        }
+        for term in tf_map.keys() {
+            *self.df.entry(term.clone()).or_insert(0) += 1;
+            self.postings.entry(term.clone()).or_default().push(slot);
+        }
+        self.doc_tfs[slot] = tf_map;
+        self.doc_lens[slot] = doc_len as f32;
+        self.doc_active[slot] = true;
+        self.active_docs += 1;
+    }
 
-        Self {
-            idf,
-            doc_tfs: docs_tokens,
-            doc_lens,
-            avgdl,
+    fn remove_slot(&mut self, slot: usize) {
+        if slot >= self.doc_active.len() || !self.doc_active[slot] {
+            return;
+        }
+        self.doc_active[slot] = false;
+        self.active_docs = self.active_docs.saturating_sub(1);
+        let old_tf = std::mem::take(&mut self.doc_tfs[slot]);
+        let old_len: usize = old_tf.values().map(|&v| v.round() as usize).sum();
+        self.total_len = self.total_len.saturating_sub(old_len);
+        self.doc_lens[slot] = 0.0;
+        for term in old_tf.keys() {
+            let remove_term = if let Some(count) = self.df.get_mut(term) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            };
+            if remove_term {
+                self.df.remove(term);
+                self.idf.remove(term);
+                self.postings.remove(term);
+            } else if let Some(slots) = self.postings.get_mut(term)
+                && let Some(pos) = slots.iter().position(|&s| s == slot)
+            {
+                slots.swap_remove(pos);
+            }
+        }
+    }
+
+    fn recompute_stats(&mut self) {
+        let n = self.active_docs.max(1) as f32;
+        self.avgdl = (self.total_len as f32 / n).max(1.0);
+        self.idf.clear();
+        self.idf.reserve(self.df.len());
+        for (term, &count) in &self.df {
+            let c = count as f32;
+            let weight = (((n - c + 0.5) / (c + 0.5)) + 1.0).ln().max(0.0);
+            self.idf.insert(term.clone(), weight);
         }
     }
 
     fn score_query(&self, query: &str) -> Vec<f32> {
+        let mut scores = vec![0.0_f32; self.doc_tfs.len()];
         let q_terms = tokenize_lexical(query);
-        if q_terms.is_empty() || self.doc_tfs.is_empty() {
-            return vec![0.0; self.doc_tfs.len()];
+        if q_terms.is_empty() || self.active_docs == 0 {
+            return scores;
         }
         let k1 = 1.5_f32;
         let b = 0.75_f32;
@@ -311,23 +368,31 @@ impl SparseIndex {
             }
         }
         if max_possible <= 0.0 {
-            return vec![0.0; self.doc_tfs.len()];
+            return scores;
         }
 
-        self.doc_tfs
-            .iter()
-            .zip(self.doc_lens.iter())
-            .map(|(tf_map, &dl)| {
-                let mut sum = 0.0_f32;
-                let norm = k1 * (1.0 - b + b * (dl / self.avgdl));
-                for &(term, idf_w) in &uniq_q {
-                    if let Some(&tf) = tf_map.get(term) {
-                        sum += idf_w * ((tf * (k1 + 1.0)) / (tf + norm));
+        for &(term, idf_w) in &uniq_q {
+            if let Some(slots) = self.postings.get(term) {
+                for &slot in slots {
+                    if !self.doc_active[slot] {
+                        continue;
+                    }
+                    if let Some(&tf) = self.doc_tfs[slot].get(term) {
+                        let dl = self.doc_lens[slot];
+                        let norm = k1 * (1.0 - b + b * (dl / self.avgdl));
+                        scores[slot] += idf_w * ((tf * (k1 + 1.0)) / (tf + norm));
                     }
                 }
-                (sum / max_possible).clamp(0.0, 1.0)
-            })
-            .collect()
+            }
+        }
+        for (slot, score) in scores.iter_mut().enumerate() {
+            if self.doc_active[slot] {
+                *score = (*score / max_possible).clamp(0.0, 1.0);
+            } else {
+                *score = 0.0;
+            }
+        }
+        scores
     }
 }
 
@@ -337,6 +402,7 @@ struct IvfIndex {
     num_clusters: usize,
     nprobe: usize,
     buckets: Vec<Vec<usize>>,
+    build_active_count: usize,
 }
 
 impl IvfIndex {
@@ -350,19 +416,34 @@ impl IvfIndex {
         if clusters == 0 || num_utt <= clusters || dim == 0 {
             return None;
         }
-        let k = clusters.min(num_utt);
+        let active_rows: Vec<usize> = (0..num_utt).collect();
+        Self::build_active(matrix, &active_rows, dim, clusters, nprobe)
+    }
+
+    fn build_active(
+        matrix: &[f32],
+        active_rows: &[usize],
+        dim: usize,
+        clusters: usize,
+        nprobe: usize,
+    ) -> Option<Self> {
+        let num_active = active_rows.len();
+        if clusters == 0 || num_active <= clusters || dim == 0 {
+            return None;
+        }
+        let k = clusters.min(num_active);
         let probe = nprobe.clamp(1, k);
         let mut centroids = Vec::with_capacity(k * dim);
         for c in 0..k {
-            let src_idx = (c * num_utt) / k;
-            centroids.extend_from_slice(&matrix[src_idx * dim..(src_idx + 1) * dim]);
+            let src_slot = active_rows[(c * num_active) / k];
+            centroids.extend_from_slice(&matrix[src_slot * dim..(src_slot + 1) * dim]);
         }
 
-        let mut assign = vec![0_usize; num_utt];
+        let mut assign = vec![0_usize; num_active];
         for _iter in 0..8 {
             let mut sums = vec![0.0_f32; k * dim];
             let mut counts = vec![0_usize; k];
-            for (u_idx, slot) in assign.iter_mut().enumerate() {
+            for (&u_idx, slot) in active_rows.iter().zip(assign.iter_mut()) {
                 let row = &matrix[u_idx * dim..(u_idx + 1) * dim];
                 let mut best_c = 0_usize;
                 let mut best_sim = f32::NEG_INFINITY;
@@ -390,7 +471,7 @@ impl IvfIndex {
         }
 
         let mut buckets = vec![Vec::new(); k];
-        for (u_idx, &c) in assign.iter().enumerate() {
+        for (&u_idx, &c) in active_rows.iter().zip(assign.iter()) {
             buckets[c].push(u_idx);
         }
         Some(Self {
@@ -398,7 +479,36 @@ impl IvfIndex {
             num_clusters: k,
             nprobe: probe,
             buckets,
+            build_active_count: num_active,
         })
+    }
+
+    fn remove_slots(&mut self, slots: &[usize]) {
+        if slots.is_empty() {
+            return;
+        }
+        let mut sorted = slots.to_vec();
+        sorted.sort_unstable();
+        for bucket in &mut self.buckets {
+            bucket.retain(|u| sorted.binary_search(u).is_err());
+        }
+    }
+
+    fn insert_rows(&mut self, matrix: &[f32], dim: usize, slots: &[usize]) {
+        for &slot in slots {
+            let row = &matrix[slot * dim..(slot + 1) * dim];
+            let mut best_c = 0_usize;
+            let mut best_sim = f32::NEG_INFINITY;
+            for c in 0..self.num_clusters {
+                let c_row = &self.centroids[c * dim..(c + 1) * dim];
+                let sim: f32 = row.iter().zip(c_row.iter()).map(|(a, b)| a * b).sum();
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_c = c;
+                }
+            }
+            self.buckets[best_c].push(slot);
+        }
     }
 
     fn score_query(
@@ -553,8 +663,11 @@ pub struct SemanticRouter {
     embedder: Arc<dyn TextEmbedder>,
     config: RouterConfig,
     routes: Vec<RouteDefinition>,
+    route_rows: BTreeMap<String, Vec<usize>>,
     utterance_matrix: Vec<f32>,
     utterance_route_idx: Vec<usize>,
+    utterance_active: Vec<bool>,
+    free_slots: Vec<usize>,
     dim: usize,
     cache: RwLock<ExactCache>,
     semantic_cache: RwLock<SemanticCache>,
@@ -659,12 +772,23 @@ impl SemanticRouter {
         config: RouterConfig,
         ivf: Option<IvfIndex>,
     ) -> Self {
+        let mut route_rows: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (slot, &route_idx) in utterance_route_idx.iter().enumerate() {
+            route_rows
+                .entry(routes[route_idx].name.clone())
+                .or_default()
+                .push(slot);
+        }
+        let utterance_active = vec![true; utterance_route_idx.len()];
         let sparse = (config.hybrid_alpha > 0.0).then(|| SparseIndex::from_routes(&routes));
         Self {
             embedder,
             routes,
+            route_rows,
             utterance_matrix,
             utterance_route_idx,
+            utterance_active,
+            free_slots: Vec::new(),
             dim,
             cache: RwLock::new(ExactCache::new(config.exact_cache_capacity)),
             semantic_cache: RwLock::new(SemanticCache::disabled()),
@@ -678,6 +802,250 @@ impl SemanticRouter {
             default_top_k: 0,
             config,
         }
+    }
+
+    fn apply_mutation_incremental(
+        &self,
+        mutation: &RouteMutation,
+        semantic_cache: Option<(usize, f32)>,
+        scorer_factory: Option<&MatrixScorerFactory>,
+    ) -> Result<(Self, f64), RouterError> {
+        let sem_cache = match semantic_cache {
+            Some((cap, threshold)) => {
+                if !threshold.is_finite() || !(-1.0..=1.0).contains(&threshold) {
+                    return Err(RouterError::InvalidThreshold {
+                        name: "semantic_cache".to_string(),
+                        threshold,
+                    });
+                }
+                SemanticCache::new(cap, threshold)
+            }
+            None => SemanticCache::disabled(),
+        };
+
+        let mut routes = self.routes.clone();
+        let mut route_rows = self.route_rows.clone();
+        let mut utterance_matrix = self.utterance_matrix.clone();
+        let mut utterance_route_idx = self.utterance_route_idx.clone();
+        let mut utterance_active = self.utterance_active.clone();
+        let mut free_slots = self.free_slots.clone();
+        let mut ivf = self.ivf.clone();
+        let mut sparse = self.sparse.clone();
+        let mut dim = self.dim;
+        let mut removed_slots = Vec::new();
+        let mut inserted_slots = Vec::new();
+        let mut active_changed = false;
+        let mut embed_ms = 0.0_f64;
+
+        match mutation {
+            RouteMutation::Upsert { route, .. } => {
+                if route.utterances.is_empty() {
+                    return Err(RouterError::EmptyUtterances {
+                        name: route.name.clone(),
+                    });
+                }
+                if !route.threshold.is_finite() || !(-1.0..=1.0).contains(&route.threshold) {
+                    return Err(RouterError::InvalidThreshold {
+                        name: route.name.clone(),
+                        threshold: route.threshold,
+                    });
+                }
+                if dim == 0 {
+                    dim = self.embedder.dim();
+                }
+                if dim == 0 {
+                    return Err(RouterError::EmbeddingDimMismatch {
+                        expected: 1,
+                        actual: 0,
+                    });
+                }
+
+                let utterance_texts: Vec<Cow<'_, str>> = route
+                    .utterances
+                    .iter()
+                    .map(|u| apply_prefix(self.config.document_prefix.as_deref(), u))
+                    .collect();
+                let utterance_refs: Vec<&str> = utterance_texts.iter().map(Cow::as_ref).collect();
+                let embed_start = Instant::now();
+                let embedded = self.embedder.embed_batch(&utterance_refs)?;
+                embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
+                if embedded.len() != utterance_texts.len() {
+                    return Err(RouterError::EmbedFailed(format!(
+                        "batch embed returned {} vectors for {} utterances",
+                        embedded.len(),
+                        utterance_texts.len()
+                    )));
+                }
+                let mut normalized = Vec::with_capacity(embedded.len());
+                for raw in embedded {
+                    if raw.len() != dim {
+                        return Err(RouterError::EmbeddingDimMismatch {
+                            expected: dim,
+                            actual: raw.len(),
+                        });
+                    }
+                    normalized.push(l2_normalize_cpu(&raw));
+                }
+
+                if let Some(old_slots) = route_rows.remove(&route.name) {
+                    for slot in old_slots {
+                        if utterance_active[slot] {
+                            utterance_active[slot] = false;
+                            utterance_route_idx[slot] = usize::MAX;
+                            utterance_matrix[slot * dim..(slot + 1) * dim].fill(0.0);
+                            free_slots.push(slot);
+                            removed_slots.push(slot);
+                            if let Some(sp) = sparse.as_mut() {
+                                sp.remove_slot(slot);
+                            }
+                        }
+                    }
+                }
+
+                let route_idx = if let Some(pos) = routes.iter().position(|r| r.name == route.name)
+                {
+                    routes[pos] = route.clone();
+                    pos
+                } else {
+                    let pos = routes.len();
+                    routes.push(route.clone());
+                    pos
+                };
+
+                let mut new_slots = Vec::with_capacity(normalized.len());
+                for (utt, vec) in route.utterances.iter().zip(normalized) {
+                    let slot = if let Some(reused) = free_slots.pop() {
+                        utterance_route_idx[reused] = route_idx;
+                        utterance_active[reused] = true;
+                        utterance_matrix[reused * dim..(reused + 1) * dim].copy_from_slice(&vec);
+                        reused
+                    } else {
+                        let s = utterance_route_idx.len();
+                        utterance_route_idx.push(route_idx);
+                        utterance_active.push(true);
+                        utterance_matrix.extend_from_slice(&vec);
+                        s
+                    };
+                    if let Some(sp) = sparse.as_mut() {
+                        sp.set_slot(slot, utt);
+                    }
+                    inserted_slots.push(slot);
+                    new_slots.push(slot);
+                }
+                route_rows.insert(route.name.clone(), new_slots);
+                if let Some(sp) = sparse.as_mut() {
+                    sp.recompute_stats();
+                }
+                active_changed = true;
+            }
+            RouteMutation::Delete { name, .. } => {
+                if let Some(old_slots) = route_rows.remove(name) {
+                    for slot in old_slots {
+                        if utterance_active[slot] {
+                            utterance_active[slot] = false;
+                            utterance_route_idx[slot] = usize::MAX;
+                            utterance_matrix[slot * dim..(slot + 1) * dim].fill(0.0);
+                            free_slots.push(slot);
+                            removed_slots.push(slot);
+                            if let Some(sp) = sparse.as_mut() {
+                                sp.remove_slot(slot);
+                            }
+                        }
+                    }
+                    if let Some(del_idx) = routes.iter().position(|r| &r.name == name) {
+                        routes.remove(del_idx);
+                        for (slot, r_idx) in utterance_route_idx.iter_mut().enumerate() {
+                            if utterance_active[slot] && *r_idx > del_idx {
+                                *r_idx -= 1;
+                            }
+                        }
+                    }
+                    if let Some(sp) = sparse.as_mut() {
+                        sp.recompute_stats();
+                    }
+                    active_changed = true;
+                }
+            }
+        }
+
+        let matrix_scorer = if routes.is_empty() {
+            utterance_matrix.clear();
+            utterance_route_idx.clear();
+            utterance_active.clear();
+            free_slots.clear();
+            route_rows.clear();
+            ivf = None;
+            sparse = (self.config.hybrid_alpha > 0.0).then(SparseIndex::empty);
+            None
+        } else if active_changed {
+            let total_slots = utterance_active.len();
+            let tombstoned_count = free_slots.len();
+            let active_count = total_slots.saturating_sub(tombstoned_count);
+
+            if self.config.ivf_clusters == 0 || active_count <= self.config.ivf_clusters {
+                ivf = None;
+            } else {
+                let needs_rebuild = match &ivf {
+                    None => true,
+                    Some(existing) => {
+                        tombstoned_count.saturating_mul(4) > total_slots
+                            || active_count > existing.build_active_count.saturating_mul(2)
+                    }
+                };
+                if needs_rebuild {
+                    let active_rows: Vec<usize> = utterance_active
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, &active)| active.then_some(slot))
+                        .collect();
+                    ivf = IvfIndex::build_active(
+                        &utterance_matrix,
+                        &active_rows,
+                        dim,
+                        self.config.ivf_clusters,
+                        self.config.ivf_nprobe.max(1),
+                    );
+                } else if let Some(existing) = ivf.as_mut() {
+                    existing.remove_slots(&removed_slots);
+                    existing.insert_rows(&utterance_matrix, dim, &inserted_slots);
+                }
+            }
+
+            if let Some(factory) = scorer_factory
+                && active_count >= 64
+            {
+                factory(&utterance_matrix, utterance_route_idx.len())
+            } else {
+                None
+            }
+        } else {
+            self.matrix_scorer.clone()
+        };
+
+        Ok((
+            Self {
+                embedder: self.embedder.clone(),
+                config: self.config.clone(),
+                routes,
+                route_rows,
+                utterance_matrix,
+                utterance_route_idx,
+                utterance_active,
+                free_slots,
+                dim,
+                cache: RwLock::new(ExactCache::new(self.config.exact_cache_capacity)),
+                semantic_cache: RwLock::new(sem_cache),
+                total_requests: AtomicU64::new(0),
+                l1_hits: AtomicU64::new(0),
+                l1_5_hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                matrix_scorer,
+                ivf,
+                sparse,
+                default_top_k: self.default_top_k,
+            },
+            embed_ms,
+        ))
     }
 
     pub fn save_index(&self, path: impl AsRef<Path>, model_tag: &str) -> Result<(), RouterError> {
@@ -874,6 +1242,7 @@ impl SemanticRouter {
                     num_clusters,
                     nprobe: probe,
                     buckets,
+                    build_active_count: saved_utt,
                 })
             }
         } else {
@@ -944,7 +1313,25 @@ impl SemanticRouter {
     pub fn with_hybrid_alpha(mut self, alpha: f32) -> Self {
         let clamped = alpha.clamp(0.0, 1.0);
         self.config.hybrid_alpha = clamped;
-        self.sparse = (clamped > 0.0).then(|| SparseIndex::from_routes(&self.routes));
+        self.sparse = (clamped > 0.0).then(|| {
+            let mut idx = SparseIndex::empty();
+            for route in &self.routes {
+                if let Some(slots) = self.route_rows.get(&route.name) {
+                    for (&slot, utt) in slots.iter().zip(&route.utterances) {
+                        if self.utterance_active[slot] {
+                            idx.set_slot(slot, utt);
+                        }
+                    }
+                }
+            }
+            while idx.doc_tfs.len() < self.utterance_route_idx.len() {
+                idx.doc_tfs.push(HashMap::new());
+                idx.doc_lens.push(0.0);
+                idx.doc_active.push(false);
+            }
+            idx.recompute_stats();
+            idx
+        });
         self
     }
 
@@ -1042,8 +1429,13 @@ impl SemanticRouter {
             };
         }
         let mut route_max = vec![f32::NEG_INFINITY; self.routes.len()];
-        for (&route_idx, &score) in self.utterance_route_idx.iter().zip(utterance_scores.iter()) {
-            if score > route_max[route_idx] {
+        for (slot, (&route_idx, &score)) in self
+            .utterance_route_idx
+            .iter()
+            .zip(utterance_scores.iter())
+            .enumerate()
+        {
+            if self.utterance_active[slot] && score > route_max[route_idx] {
                 route_max[route_idx] = score;
             }
         }
@@ -1093,6 +1485,10 @@ impl SemanticRouter {
     fn cpu_utterance_scores(&self, query_vec: &[f32]) -> Vec<f32> {
         let mut scores = Vec::with_capacity(self.utterance_route_idx.len());
         for u_idx in 0..self.utterance_route_idx.len() {
+            if !self.utterance_active[u_idx] {
+                scores.push(f32::NEG_INFINITY);
+                continue;
+            }
             let row = &self.utterance_matrix[u_idx * self.dim..(u_idx + 1) * self.dim];
             let dot: f32 = row.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
             scores.push(dot);
@@ -1368,6 +1764,8 @@ impl RouteRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteStateSnapshot {
     pub generation: Generation,
+    #[serde(default)]
+    pub tombstone_gc_watermark: Generation,
     pub records: BTreeMap<String, RouteRecord>,
 }
 
@@ -1401,6 +1799,7 @@ fn default_wal_compact_every() -> usize {
 struct RouteStoreState {
     records: BTreeMap<String, RouteRecord>,
     active_generation: Generation,
+    tombstone_gc_watermark: Generation,
     wal_entries_since_compact: usize,
 }
 
@@ -1443,6 +1842,7 @@ impl RouteStore {
             state: Mutex::new(RouteStoreState {
                 records: BTreeMap::new(),
                 active_generation: Generation(0),
+                tombstone_gc_watermark: Generation(0),
                 wal_entries_since_compact: 0,
             }),
             router: RwLock::new(router),
@@ -1473,6 +1873,9 @@ impl RouteStore {
             wal_entries_since_compact = entries.len();
             for mutation in entries {
                 let incoming_gen = mutation.generation();
+                if incoming_gen <= snapshot.tombstone_gc_watermark {
+                    continue;
+                }
                 if let Some(existing) = snapshot.records.get(mutation.name())
                     && incoming_gen <= existing.generation()
                 {
@@ -1498,6 +1901,7 @@ impl RouteStore {
             state: Mutex::new(RouteStoreState {
                 records: snapshot.records,
                 active_generation: snapshot.generation,
+                tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
                 wal_entries_since_compact,
             }),
             router: RwLock::new(Arc::new(router)),
@@ -1517,6 +1921,26 @@ impl RouteStore {
 
     pub fn wal(&self) -> Option<&RouteWal> {
         self.wal.as_ref()
+    }
+
+    pub fn tombstone_gc_watermark(&self) -> Result<Generation, RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        Ok(guard.tombstone_gc_watermark)
+    }
+
+    pub fn compact_tombstones(&self, watermark: Generation) -> Result<usize, RouterError> {
+        let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        let before = guard.records.len();
+        guard.records.retain(|_, record| match record {
+            RouteRecord::Tombstone { generation } => *generation > watermark,
+            RouteRecord::Active { .. } => true,
+        });
+        let removed = before - guard.records.len();
+        guard.tombstone_gc_watermark = guard.tombstone_gc_watermark.max(watermark);
+        if let Some(path) = &self.state_path {
+            compact_state_locked(path, self.wal.as_ref(), &mut guard, self.fault_hook.as_ref())?;
+        }
+        Ok(removed)
     }
 
     pub fn compact_snapshot(&self) -> Result<(), RouterError> {
@@ -1669,7 +2093,7 @@ impl RouteStore {
         )?;
         let next_gen = guard.active_generation.max(generation);
         if let Some(path) = &self.state_path {
-            persist_route_state(path, next_gen, &next_records)?;
+            persist_route_state(path, next_gen, guard.tombstone_gc_watermark, &next_records)?;
             if let Some(wal) = &self.wal {
                 wal.truncate()?;
             }
@@ -1691,6 +2115,16 @@ impl RouteStore {
         let incoming_gen = mutation.generation();
         let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
 
+        if incoming_gen <= guard.tombstone_gc_watermark {
+            return Ok(MutationOutcome {
+                applied: false,
+                accepted_generation: incoming_gen,
+                active_generation: guard.active_generation,
+                embed_ms: 0.0,
+                accept_to_visible_ms: accepted_at.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
         if let Some(existing) = guard.records.get(mutation.name())
             && incoming_gen <= existing.generation()
         {
@@ -1703,16 +2137,19 @@ impl RouteStore {
             });
         }
 
-        let mut next_records = guard.records.clone();
-        apply_mutation_to_records(&mut next_records, mutation.clone());
-
-        let (next_router, embed_ms) = build_router_from_records(
-            self.embedder.clone(),
-            &self.config,
+        let current_router = self
+            .router
+            .read()
+            .map_err(|_| RouterError::CachePoisoned)?
+            .clone();
+        let (next_router, embed_ms) = current_router.apply_mutation_incremental(
+            &mutation,
             self.semantic_cache,
             self.scorer_factory.as_ref(),
-            &next_records,
         )?;
+
+        let mut next_records = guard.records.clone();
+        apply_mutation_to_records(&mut next_records, mutation.clone());
         let next_gen = guard.active_generation.max(incoming_gen);
         let opened_wal = match (&self.wal, &self.state_path) {
             (None, Some(path)) => Some(RouteWal::open(wal_path_for(path))?),
@@ -1778,7 +2215,13 @@ fn compact_state_locked(
     guard: &mut RouteStoreState,
     fault_hook: Option<&PersistenceFaultHook>,
 ) -> Result<(), RouterError> {
-    persist_route_state_with_hook(path, guard.active_generation, &guard.records, fault_hook)?;
+    persist_route_state_with_hook(
+        path,
+        guard.active_generation,
+        guard.tombstone_gc_watermark,
+        &guard.records,
+        fault_hook,
+    )?;
     if let Some(wal) = wal {
         wal.truncate()?;
     }
@@ -1822,19 +2265,22 @@ fn build_router_from_records(
 fn persist_route_state(
     path: &Path,
     generation: Generation,
+    tombstone_gc_watermark: Generation,
     records: &BTreeMap<String, RouteRecord>,
 ) -> Result<(), RouterError> {
-    persist_route_state_with_hook(path, generation, records, None)
+    persist_route_state_with_hook(path, generation, tombstone_gc_watermark, records, None)
 }
 
 fn persist_route_state_with_hook(
     path: &Path,
     generation: Generation,
+    tombstone_gc_watermark: Generation,
     records: &BTreeMap<String, RouteRecord>,
     fault_hook: Option<&PersistenceFaultHook>,
 ) -> Result<(), RouterError> {
     let snapshot = RouteStateSnapshot {
         generation,
+        tombstone_gc_watermark,
         records: records.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&snapshot)
@@ -2845,6 +3291,7 @@ mod tests {
         );
         let snapshot = RouteStateSnapshot {
             generation: Generation(5),
+            tombstone_gc_watermark: Generation(0),
             records,
         };
         std::fs::write(&state_path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
@@ -2918,6 +3365,7 @@ mod tests {
         );
         let snapshot = RouteStateSnapshot {
             generation: Generation(10),
+            tombstone_gc_watermark: Generation(0),
             records,
         };
         std::fs::write(&state_path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
@@ -2940,6 +3388,712 @@ mod tests {
             RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
         assert_eq!(recovered.active_generation().unwrap(), Generation(10));
         assert!(!recovered.current_router().unwrap().route("check my invoice").unwrap().matched);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_upsert_and_delete_embed_only_mutated_route_utterances() {
+        struct RecordingBatchEmbedder {
+            batches: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl RecordingBatchEmbedder {
+            fn new() -> Self {
+                Self {
+                    batches: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn take_batches(&self) -> Vec<Vec<String>> {
+                std::mem::take(&mut *self.batches.lock().unwrap())
+            }
+        }
+
+        impl TextEmbedder for RecordingBatchEmbedder {
+            fn dim(&self) -> usize {
+                3
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("alpha") || lower.contains("invoice") {
+                    Ok(vec![1.0, 0.0, 0.0])
+                } else if lower.contains("beta") || lower.contains("shader") {
+                    Ok(vec![0.0, 1.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 0.0, 1.0])
+                }
+            }
+
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(texts.iter().map(|t| (*t).to_string()).collect());
+                texts.iter().map(|t| self.embed(t)).collect()
+            }
+        }
+
+        let embedder = Arc::new(RecordingBatchEmbedder::new());
+        let store = RouteStore::new(
+            embedder.clone(),
+            RouterConfig {
+                document_prefix: Some("doc: ".to_string()),
+                exact_cache_capacity: 16,
+                ..Default::default()
+            },
+            None,
+        );
+
+        let up_a = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "alpha".to_string(),
+                    utterances: vec!["alpha one".to_string(), "alpha two".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(up_a.applied);
+        assert_eq!(
+            embedder.take_batches(),
+            vec![vec!["doc: alpha one".to_string(), "doc: alpha two".to_string()]]
+        );
+
+        let up_b = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "beta".to_string(),
+                    utterances: vec![
+                        "beta one".to_string(),
+                        "beta two".to_string(),
+                        "beta three".to_string(),
+                    ],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(up_b.applied);
+        assert_eq!(
+            embedder.take_batches(),
+            vec![vec![
+                "doc: beta one".to_string(),
+                "doc: beta two".to_string(),
+                "doc: beta three".to_string(),
+            ]]
+        );
+
+        // Updating route alpha embeds only alpha's new utterance.
+        let upd_a = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(3),
+                route: RouteDefinition {
+                    name: "alpha".to_string(),
+                    utterances: vec!["invoice check".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(upd_a.applied);
+        assert_eq!(
+            embedder.take_batches(),
+            vec![vec!["doc: invoice check".to_string()]]
+        );
+
+        // Deleting a nonexistent route succeeds, records a tombstone, and embeds nothing.
+        let del_missing = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(4),
+                name: "nonexistent".to_string(),
+            })
+            .unwrap();
+        assert!(del_missing.applied);
+        assert!(embedder.take_batches().is_empty());
+        assert_eq!(store.snapshot_summary().unwrap().tombstone_count, 1);
+
+        // Deleting alpha embeds nothing and leaves beta active.
+        let del_a = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(5),
+                name: "alpha".to_string(),
+            })
+            .unwrap();
+        assert!(del_a.applied);
+        assert!(embedder.take_batches().is_empty());
+        let r = store.current_router().unwrap();
+        assert!(!r.route("invoice check").unwrap().matched);
+        assert_eq!(r.route("shader run").unwrap().route, "beta");
+
+        // Deleting the last active route yields an empty router with zero embeds.
+        embedder.take_batches();
+        let del_b = store
+            .apply(RouteMutation::Delete {
+                generation: Generation(6),
+                name: "beta".to_string(),
+            })
+            .unwrap();
+        assert!(del_b.applied);
+        assert!(embedder.take_batches().is_empty());
+        let empty = store.current_router().unwrap();
+        assert_eq!(empty.num_utterances(), 0);
+        assert!(!empty.route("shader run").unwrap().matched);
+        assert_eq!(empty.route("shader run").unwrap().route, "fallback");
+
+        // Upserting into the emptied router re-initializes the matrix with only the new route.
+        embedder.take_batches();
+        let re_add = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(7),
+                route: RouteDefinition {
+                    name: "delta".to_string(),
+                    utterances: vec!["delta ready".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(re_add.applied);
+        assert_eq!(
+            embedder.take_batches(),
+            vec![vec!["doc: delta ready".to_string()]]
+        );
+        let restored = store.current_router().unwrap();
+        assert_eq!(restored.dim(), 3);
+        assert_eq!(restored.route("delta ready").unwrap().route, "delta");
+    }
+
+    #[test]
+    fn incremental_dense_ivf_and_hybrid_scores_match_fresh_rebuild() {
+        struct DeterministicEmbedder;
+
+        impl TextEmbedder for DeterministicEmbedder {
+            fn dim(&self) -> usize {
+                8
+            }
+
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                let lower = text.to_ascii_lowercase();
+                let mut v = vec![0.01_f32; 8];
+                if let Some(bucket) = lower
+                    .split('_')
+                    .nth(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    v[bucket % 8] = 1.0;
+                    v[(bucket + 3) % 8] = 0.25;
+                } else {
+                    for (i, b) in lower.bytes().enumerate() {
+                        v[i % 8] += f32::from(b % 7) * 0.05;
+                    }
+                }
+                Ok(v)
+            }
+        }
+
+        fn assert_decisions_match(
+            inc: &SemanticRouter,
+            fresh: &SemanticRouter,
+            queries: &[&str],
+            top_k: usize,
+        ) {
+            for &q in queries {
+                let d_inc = inc.route_with_top_k(q, top_k).unwrap();
+                let d_fresh = fresh.route_with_top_k(q, top_k).unwrap();
+                assert_eq!(d_inc.matched, d_fresh.matched, "matched mismatch for {q}");
+                assert_eq!(d_inc.route, d_fresh.route, "route mismatch for {q}");
+                assert!(
+                    (d_inc.score - d_fresh.score).abs() <= 1e-4,
+                    "score mismatch for {q}: inc={} fresh={}",
+                    d_inc.score,
+                    d_fresh.score
+                );
+                assert_eq!(d_inc.top_k.len(), d_fresh.top_k.len(), "top_k len for {q}");
+                for (c_inc, c_fresh) in d_inc.top_k.iter().zip(d_fresh.top_k.iter()) {
+                    assert_eq!(c_inc.route, c_fresh.route, "top_k route for {q}");
+                    assert!(
+                        (c_inc.score - c_fresh.score).abs() <= 1e-4,
+                        "top_k score for {q} route {}: inc={} fresh={}",
+                        c_inc.route,
+                        c_inc.score,
+                        c_fresh.score
+                    );
+                }
+            }
+        }
+
+        let embedder: Arc<dyn TextEmbedder> = Arc::new(DeterministicEmbedder);
+        let queries = [
+            "q_0 refund invoice",
+            "q_1 kubernetes pod restart",
+            "q_2 wgsl shader compiler",
+            "q_3 database migration plan",
+            "q_4 billing statement tax",
+            "q_5 oauth token revoke",
+            "unmatched random phrase",
+        ];
+
+        // 1. Dense + Hybrid (alpha = 0.45) and pure Dense (alpha = 0.0).
+        for alpha in [0.0_f32, 0.45_f32] {
+            let cfg = RouterConfig {
+                exact_cache_capacity: 0,
+                hybrid_alpha: alpha,
+                ..Default::default()
+            };
+            let store = RouteStore::new(embedder.clone(), cfg.clone(), None);
+            let initial = vec![
+                RouteDefinition {
+                    name: "billing".to_string(),
+                    utterances: vec![
+                        "u_0 refund invoice discrepancy".to_string(),
+                        "u_0 billing statement tax".to_string(),
+                    ],
+                    threshold: 0.3,
+                },
+                RouteDefinition {
+                    name: "ops".to_string(),
+                    utterances: vec![
+                        "u_1 restart kubernetes pod".to_string(),
+                        "u_1 drain cluster node".to_string(),
+                    ],
+                    threshold: 0.3,
+                },
+                RouteDefinition {
+                    name: "gpu".to_string(),
+                    utterances: vec!["u_2 compile wgsl shader pipeline".to_string()],
+                    threshold: 0.3,
+                },
+                RouteDefinition {
+                    name: "db".to_string(),
+                    utterances: vec!["u_3 schema database migration".to_string()],
+                    threshold: 0.3,
+                },
+            ];
+            let mut next_gen = 1_u64;
+            for route in initial {
+                store
+                    .apply(RouteMutation::Upsert {
+                        generation: Generation(next_gen),
+                        route,
+                    })
+                    .unwrap();
+                next_gen += 1;
+            }
+            // Upsert existing route (shrink utterances), delete one, add one.
+            store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(next_gen),
+                    route: RouteDefinition {
+                        name: "billing".to_string(),
+                        utterances: vec!["u_4 billing invoice tax ledger".to_string()],
+                        threshold: 0.3,
+                    },
+                })
+                .unwrap();
+            next_gen += 1;
+            store
+                .apply(RouteMutation::Delete {
+                    generation: Generation(next_gen),
+                    name: "db".to_string(),
+                })
+                .unwrap();
+            next_gen += 1;
+            store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(next_gen),
+                    route: RouteDefinition {
+                        name: "auth".to_string(),
+                        utterances: vec![
+                            "u_5 oauth token revoke".to_string(),
+                            "u_5 rotate api key".to_string(),
+                        ],
+                        threshold: 0.3,
+                    },
+                })
+                .unwrap();
+
+            let inc = store.current_router().unwrap();
+            let fresh =
+                SemanticRouter::new(embedder.clone(), store.active_routes().unwrap(), cfg).unwrap();
+            assert_decisions_match(&inc, &fresh, &queries, 10);
+        }
+
+        // 2. IVF incremental updates, rebuild (>25% tombstoned & >2x active rows), and <= clusters guard.
+        let ivf_cfg = RouterConfig {
+            exact_cache_capacity: 0,
+            ivf_clusters: 4,
+            ivf_nprobe: 2,
+            hybrid_alpha: 0.3,
+            ..Default::default()
+        };
+        let ivf_store = RouteStore::new(embedder.clone(), ivf_cfg.clone(), None);
+        let mut next_gen = 1_u64;
+        for c in 0..4_usize {
+            ivf_store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(next_gen),
+                    route: RouteDefinition {
+                        name: format!("c{c}"),
+                        utterances: (0..4).map(|i| format!("u_{c} term{c} item{i}")).collect(),
+                        threshold: 0.3,
+                    },
+                })
+                .unwrap();
+            next_gen += 1;
+        }
+        assert_eq!(ivf_store.current_router().unwrap().ivf_cluster_count(), 4);
+
+        // Incremental upsert replacing c0 with same utterance count keeps tombstoned ratio 0%.
+        ivf_store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(next_gen),
+                route: RouteDefinition {
+                    name: "c0".to_string(),
+                    utterances: (0..4)
+                        .map(|i| format!("u_0 refund invoice item{i}"))
+                        .collect(),
+                    threshold: 0.3,
+                },
+            })
+            .unwrap();
+        next_gen += 1;
+        // Adding a 5th route increases active rows without triggering >2x rebuild yet.
+        ivf_store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(next_gen),
+                route: RouteDefinition {
+                    name: "c4".to_string(),
+                    utterances: vec![
+                        "u_4 billing statement tax".to_string(),
+                        "u_4 ledger audit".to_string(),
+                    ],
+                    threshold: 0.3,
+                },
+            })
+            .unwrap();
+        next_gen += 1;
+        let inc_ivf = ivf_store.current_router().unwrap();
+        let fresh_ivf =
+            SemanticRouter::new(embedder.clone(), ivf_store.active_routes().unwrap(), ivf_cfg.clone())
+                .unwrap();
+        assert_decisions_match(
+            &inc_ivf,
+            &fresh_ivf,
+            &[
+                "q_0 refund invoice",
+                "q_1 term1",
+                "q_2 term2",
+                "q_3 term3",
+                "q_4 billing statement tax",
+            ],
+            5,
+        );
+
+        // Delete two routes (tombstoned ratio > 25%) -> triggers rebuild over active rows.
+        for name in ["c2", "c3"] {
+            ivf_store
+                .apply(RouteMutation::Delete {
+                    generation: Generation(next_gen),
+                    name: name.to_string(),
+                })
+                .unwrap();
+            next_gen += 1;
+        }
+        let after_gc_rebuild = ivf_store.current_router().unwrap();
+        assert_eq!(after_gc_rebuild.ivf_cluster_count(), 4);
+        let fresh_after_del = SemanticRouter::new(
+            embedder.clone(),
+            ivf_store.active_routes().unwrap(),
+            ivf_cfg.clone(),
+        )
+        .unwrap();
+        assert_decisions_match(
+            &after_gc_rebuild,
+            &fresh_after_del,
+            &["q_0 refund invoice", "q_1 term1", "q_4 billing statement tax"],
+            5,
+        );
+
+        // Grow active count > 2x build_active_count -> triggers rebuild.
+        ivf_store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(next_gen),
+                route: RouteDefinition {
+                    name: "big".to_string(),
+                    utterances: (0..24)
+                        .map(|i| format!("u_5 oauth token revoke {i}"))
+                        .collect(),
+                    threshold: 0.3,
+                },
+            })
+            .unwrap();
+        next_gen += 1;
+        assert_eq!(ivf_store.current_router().unwrap().ivf_cluster_count(), 4);
+
+        // Delete down to <= clusters (active_rows == 4 <= 4) -> IVF disables cleanly.
+        for name in ["big", "c1", "c4"] {
+            ivf_store
+                .apply(RouteMutation::Delete {
+                    generation: Generation(next_gen),
+                    name: name.to_string(),
+                })
+                .unwrap();
+            next_gen += 1;
+        }
+        let small = ivf_store.current_router().unwrap();
+        assert_eq!(small.ivf_cluster_count(), 0);
+        assert_eq!(small.route("q_0 refund invoice").unwrap().route, "c0");
+
+        // 3. MatrixScorer refresh with >= 64 active rows ensures deleted slots never win.
+        struct FullMatrixScorer {
+            dim: usize,
+            matrix: Vec<f32>,
+            num_rows: usize,
+        }
+        impl MatrixScorer for FullMatrixScorer {
+            fn score_queries(
+                &self,
+                queries: &[f32],
+                num_queries: usize,
+            ) -> Result<Vec<f32>, RouterError> {
+                let mut out = Vec::with_capacity(num_queries * self.num_rows);
+                for q in 0..num_queries {
+                    let qr = &queries[q * self.dim..(q + 1) * self.dim];
+                    for r in 0..self.num_rows {
+                        let rr = &self.matrix[r * self.dim..(r + 1) * self.dim];
+                        out.push(qr.iter().zip(rr.iter()).map(|(a, b)| a * b).sum());
+                    }
+                }
+                Ok(out)
+            }
+        }
+        let factory: MatrixScorerFactory = Arc::new(|matrix, num_rows| {
+            Some(Arc::new(FullMatrixScorer {
+                dim: 8,
+                matrix: matrix.to_vec(),
+                num_rows,
+            }))
+        });
+        let scored_store = RouteStore::new(
+            embedder,
+            RouterConfig {
+                exact_cache_capacity: 0,
+                ..Default::default()
+            },
+            None,
+        )
+        .with_matrix_scorer_factory(factory)
+        .unwrap();
+        scored_store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "keep_many".to_string(),
+                    utterances: (0..64).map(|i| format!("u_1 keep {i}")).collect(),
+                    threshold: 0.5,
+                },
+            })
+            .unwrap();
+        scored_store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "ephemeral".to_string(),
+                    utterances: vec!["u_6 ephemeral".to_string()],
+                    threshold: 0.5,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            scored_store
+                .current_router()
+                .unwrap()
+                .route("q_6 test")
+                .unwrap()
+                .route,
+            "ephemeral"
+        );
+        scored_store
+            .apply(RouteMutation::Delete {
+                generation: Generation(3),
+                name: "ephemeral".to_string(),
+            })
+            .unwrap();
+        let after_scorer_del = scored_store.current_router().unwrap();
+        let miss = after_scorer_del.route("q_6 test").unwrap();
+        assert_ne!(miss.route, "ephemeral");
+    }
+
+    #[test]
+    fn incremental_compact_tombstones_reclaims_old_and_fences_stale_writes() {
+        // Legacy snapshot JSON without tombstone_gc_watermark still deserializes cleanly.
+        let legacy: RouteStateSnapshot =
+            serde_json::from_str(r#"{"generation":7,"records":{}}"#).unwrap();
+        assert_eq!(legacy.generation, Generation(7));
+        assert_eq!(legacy.tombstone_gc_watermark, Generation(0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_incremental_gc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("routes.state.json");
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::load_or_new(
+            embedder.clone(),
+            RouterConfig::default(),
+            state_path.clone(),
+        )
+        .unwrap()
+        .with_wal_compact_every(100);
+
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "keep".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "old_del".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(3),
+                name: "old_del".to_string(),
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(4),
+                route: RouteDefinition {
+                    name: "new_del".to_string(),
+                    utterances: vec!["gpu compute".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(6),
+                name: "new_del".to_string(),
+            })
+            .unwrap();
+        assert!(store.wal().unwrap().len_bytes() > 0);
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(0));
+
+        let removed = store.compact_tombstones(Generation(4)).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(4));
+        assert_eq!(store.wal().unwrap().len_bytes(), 0);
+
+        let summary = store.snapshot_summary().unwrap();
+        assert_eq!(summary.active_generation, Generation(6));
+        assert_eq!(summary.active_count, 1);
+        assert_eq!(summary.tombstone_count, 1);
+        assert!(summary.routes.iter().any(|r| r.name == "keep" && r.kind == "active"));
+        assert!(
+            summary
+                .routes
+                .iter()
+                .any(|r| r.name == "new_del" && r.kind == "tombstone" && r.generation == Generation(6))
+        );
+        assert!(!summary.routes.iter().any(|r| r.name == "old_del"));
+
+        // Any mutation <= watermark is fenced without invoking the embedder.
+        let calls_before = embedder.call_count();
+        for stale_gen in [Generation(3), Generation(4)] {
+            let outcome = store
+                .apply(RouteMutation::Upsert {
+                    generation: stale_gen,
+                    route: RouteDefinition {
+                        name: "old_del".to_string(),
+                        utterances: vec!["compile wgsl shader".to_string()],
+                        threshold: 0.8,
+                    },
+                })
+                .unwrap();
+            assert!(!outcome.applied);
+            assert_eq!(outcome.active_generation, Generation(6));
+        }
+        let stale_keep = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(4),
+                route: RouteDefinition {
+                    name: "keep".to_string(),
+                    utterances: vec!["gpu shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!stale_keep.applied);
+        assert_eq!(embedder.call_count(), calls_before);
+
+        // Newer tombstone (gen 6) still fences gen 5 even though gen 5 > watermark 4.
+        let still_fenced = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(5),
+                route: RouteDefinition {
+                    name: "new_del".to_string(),
+                    utterances: vec!["gpu compute".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(!still_fenced.applied);
+
+        // Mutation strictly newer than watermark succeeds for the GC'd route.
+        let resurrected = store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(5),
+                route: RouteDefinition {
+                    name: "old_del".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        assert!(resurrected.applied);
+        drop(store);
+
+        // Inject a stale WAL entry <= watermark to verify recovery also enforces the watermark.
+        let wal = RouteWal::open(wal_path_for(&state_path)).unwrap();
+        wal.append_and_sync(&RouteMutation::Upsert {
+            generation: Generation(4),
+            route: RouteDefinition {
+                name: "ghost".to_string(),
+                utterances: vec!["ghost route".to_string()],
+                threshold: 0.5,
+            },
+        })
+        .unwrap();
+        drop(wal);
+
+        let recovered =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
+        assert_eq!(recovered.tombstone_gc_watermark().unwrap(), Generation(4));
+        assert_eq!(recovered.active_generation().unwrap(), Generation(6));
+        let rec_summary = recovered.snapshot_summary().unwrap();
+        assert!(!rec_summary.routes.iter().any(|r| r.name == "ghost"));
+        assert!(rec_summary.routes.iter().any(|r| r.name == "keep" && r.kind == "active"));
+        assert!(
+            rec_summary
+                .routes
+                .iter()
+                .any(|r| r.name == "new_del" && r.kind == "tombstone")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
