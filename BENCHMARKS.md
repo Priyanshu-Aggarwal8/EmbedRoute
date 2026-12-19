@@ -4,25 +4,134 @@ All bare-metal and baseline GPU/CPU benchmarks for **EmbedRoute** are consolidat
 
 - **RTX 4050 & Intel(R) Graphics:** Measured on `main` @ `71bcbc8` (Windows `x86_64`, compiled with `cargo 1.100.1` `x86_64-pc-windows-gnu` release profile) using `BAAI/bge-small-en-v1.5` (`384`-dim) and `cargo bench -p embedroute-benches --bench kernels`.
 - **GeForce MX450 Baseline:** Historical `v4.2.0`/`v5.0.0` Vulkan reference originally recorded on `NVIDIA GeForce MX450`.
+- **AMD RDNA (Linux RADV / Windows DX12) & Apple M1–M4 (Metal):** `pending capture` — bare-metal AMD RDNA and Apple Silicon hardware are not available on the current Windows RTX 4050 capture host. No values are estimated or interpolated.
 
 ---
 
-## Side-by-Side Hardware Comparison
+## Reproducible Capture Protocol
 
-| Metric / Workload | `Intel Core 5 210H` (CPU) | `Intel(R) Graphics` (iGPU) | `NVIDIA MX450` (Baseline) | `NVIDIA RTX 4050 Laptop` (6 GB) |
-| --- | --- | --- | --- | --- |
-| **`bge-small` `batch=32` (Vulkan best)** | `12.1–18.1 vec/s` | `127.5 vec/s` (`f16_hw`, `6.42x`) | `390.5 vec/s` (`f16_hw`, `22.50x`) | **`1779.4 vec/s`** (`i8_packed`, `147.78x`) |
-| **`bge-small` `batch=32` (DX12 best)** | `12.1–22.0 vec/s` | `170.8 vec/s` (`f16_packed`, `7.71x`) | n/a | **`2066.3 vec/s`** (`f16_packed`, `162.66x`) |
-| **`bge-small` `batch=1` (Vulkan best)** | `9.5–9.7 vec/s` | `23.2 vec/s` (`f16_hw`, `43.77 ms`) | n/a | **`90.9 vec/s`** (`i8_packed`, `10.92 ms`) |
-| **`bge-small` `batch=1` (DX12 best)** | `10.1–17.3 vec/s` | `33.4 vec/s` (`f16_packed`, `27.89 ms`) | n/a | **`65.1 vec/s`** (`f32`, `15.65 ms`) |
-| **Warmed `bench 50` (`i8_packed`, Vulkan)** | — | `33.77 ms` (`29.6 vec/s`) | — | **`6.92 ms`** (`132.2 vec/s`) |
-| **Warmed `bench 50` (`i4_packed`, Vulkan)** | — | `38.69 ms` (`25.9 vec/s`) | `17.95 ms` (`65.6 vec/s`) | **`8.86 ms`** (`114.9 vec/s`) |
-| **`bench-retrieval` dense (`i8_packed`, Vulkan)** | `14.2–14.4 q/s` | `24.1 q/s` (`40.94 ms`) | — | **`96.0 q/s`** (`10.53 ms`) |
-| **`384`-dim `6L` (`seq64`, `F16Auto` kernel)** | `83.65–85.20 ms` | `23.84 ms` (`3.57x`) | `8.71 ms` (`10.3x`) | **`4.64 ms`** (`18.0x`) |
-| **`384`-dim `6L` (`batch=8`, `F16Packed`)** | `673.88–705.97 ms` | `166.82 ms` (`4.23x`) | `33.55 ms` (`21.3x`) | **`10.91 ms`** (`61.8x`) |
-| **`768`-dim `6L` (`seq64`, `I8Packed` kernel)** | `494.26–539.28 ms` | `60.71 ms` (`8.88x`) | `17.53 ms` (`31.8x`) | **`7.87 ms`** (`62.8x`) |
-| **Shared-KV FlashAttention (`seq512`, `768d`)** | `109.71–126.15 ms` | `164.97 ms` (`0.67x`) | `36.86 ms` (`4.32x`) | **`12.15 ms`** (`10.38x`) |
-| **Cosine Matrix (`4096 x 384`)** | `774.53–776.71 µs` | `1.30 ms` (`0.60x`) | `1.02 ms` (`1.14x`) | **`186.35 µs`** (`4.17x`) |
+Use the commands below to capture bare-metal vendor telemetry (CLI flags verified against `crates/server/src/main.rs` and `examples/convert_beir_corpus.py`).
+
+### Required Host Metadata
+
+Record all of the following alongside every submitted benchmark run:
+
+| Field | What to Record |
+| --- | --- |
+| **GPU Name** | Exact `wgpu` adapter name, device class (`DiscreteGpu` / `IntegratedGpu`), and VRAM or unified memory capacity |
+| **Driver Version** | Exact driver/stack version (e.g., Mesa RADV version on Linux, AMD Adrenalin on Windows, macOS/Metal version on Apple Silicon) |
+| **Backend** | `wgpu` backend (`vulkan` / `dx12` / `metal`), `supports_shader_f16` capability flag, and any `WGPU_BACKEND` or `EMBEDROUTE_ADAPTER` override |
+| **OS** | OS name, release/build, kernel version, and CPU architecture |
+| **RAM** | Total system RAM (note unified/shared memory for iGPU and Apple Silicon) |
+| **Commit SHA** | Exact git commit SHA (`git rev-parse --short HEAD`), plus `rustc`/`cargo` version and target triple |
+| **Model & Corpus** | Checkpoint ID/dim (e.g., `BAAI/bge-small-en-v1.5`, `384`-dim) and retrieval corpus ID, doc/query counts, and `--seed` |
+
+### Environment Variables
+
+- `EMBEDROUTE_MODEL` (required): path to model weights (e.g., `model.safetensors`).
+- `EMBEDROUTE_VOCAB` (required unless `tokenizer.json` or `vocab.txt` sits beside `EMBEDROUTE_MODEL`): path to tokenizer/vocab file.
+- `EMBEDROUTE_ROUTES` (required only for `serve` and `eval-routes`; optional for `verify`, `bench`, `bench-matrix`, and `bench-retrieval`).
+- `WGPU_BACKEND`: `vulkan`, `dx12`, or `metal`.
+- `EMBEDROUTE_ADAPTER` (optional): substring match to pin a specific GPU adapter on multi-GPU hosts.
+- `EMBEDROUTE_BACKEND=cpu` (optional): force CPU reference execution.
+- `EMBEDROUTE_PRECISION` (optional): `f32`, `f16`, `f16_hw`, `i8`, or `i4` (note: `bench-matrix` and `bench-retrieval` automatically sweep all five precisions).
+- `EMBEDROUTE_MAX_SEQ_LEN` (optional, default `128`), `EMBEDROUTE_MODEL_NAME` (optional, default `bge-small-en-v1.5`), `EMBEDROUTE_CONFIG`, `EMBEDROUTE_ARCH`, `EMBEDROUTE_POOLING`.
+
+### Exact Capture Commands
+
+```sh
+# 1. End-to-end precision x batch matrix (sweeps f32, f16, f16_hw, i8, i4 across batch 1/8/32)
+#    Prints JSON report followed by a markdown table.
+WGPU_BACKEND=vulkan \
+EMBEDROUTE_MODEL=/path/to/model.safetensors \
+EMBEDROUTE_VOCAB=/path/to/tokenizer.json \
+embedroute-server bench-matrix 30
+
+# 2. Convert a BEIR (or MTEB) dataset into deterministic RetrievalCorpus JSON
+#    Flags: --format {beir,mteb} (default beir), --input, --output, --seed (default 0),
+#           --max-queries, --max-docs, --self-test
+python examples/convert_beir_corpus.py \
+  --format beir \
+  --input /path/to/beir-dataset-dir \
+  --output corpus.json \
+  --seed 0
+
+# 3. Retrieval quality, latency, and memory breakdown with MaxSim reranking
+#    Usage: bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N]
+#    Sweeps f32, f16, f16_hw, i8, i4 across dense, ivf(c=4,p=2), and hybrid(a=0.35).
+#    Record the full JSON output (including reported memory breakdown fields) and markdown table.
+WGPU_BACKEND=vulkan \
+EMBEDROUTE_MODEL=/path/to/model.safetensors \
+EMBEDROUTE_VOCAB=/path/to/tokenizer.json \
+embedroute-server bench-retrieval corpus.json 5 --rerank maxsim --rerank-top-k 20
+
+# 4. Supporting single-request parity, warmed latency, and kernel microbenchmarks
+embedroute-server verify
+embedroute-server bench 50
+cargo bench -p embedroute-benches --bench kernels
+```
+
+Windows PowerShell 5.1 equivalent for step 1 (`AMD RDNA`, `DX12`):
+
+```powershell
+$env:WGPU_BACKEND = "dx12"
+$env:EMBEDROUTE_MODEL = "C:\path\to\model.safetensors"
+$env:EMBEDROUTE_VOCAB = "C:\path\to\tokenizer.json"
+embedroute-server bench-matrix 30
+embedroute-server bench-retrieval corpus.json 5 --rerank maxsim --rerank-top-k 20
+```
+
+For Apple Silicon (`M1–M4`), replace `WGPU_BACKEND=vulkan` with `WGPU_BACKEND=metal`. For Linux `AMD RDNA` (`RADV`), keep `WGPU_BACKEND=vulkan`.
+
+---
+
+## Side-by-Side Vendor Parity Comparison
+
+*Existing verified rows (`RTX 4050`, `Intel iGPU`, `MX450`) were captured with `bench-matrix 10` and default retrieval corpus (`16` docs / `8` queries, `iters=3`). Pending vendor columns target the `bench-matrix 30` and `bench-retrieval <corpus.json> 5 --rerank maxsim --rerank-top-k 20` protocol above.*
+
+| Metric / Workload | `Intel Core 5 210H` (CPU) | `Intel(R) Graphics` (iGPU) | `NVIDIA MX450` (Baseline) | `NVIDIA RTX 4050 Laptop` (6 GB) | `AMD RDNA` (Linux RADV) | `AMD RDNA` (Windows DX12) | `Apple M1–M4` (Metal) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **`bge-small` `batch=32` (Vulkan best)** | `12.1–18.1 vec/s` | `127.5 vec/s` (`f16_hw`, `6.42x`) | `390.5 vec/s` (`f16_hw`, `22.50x`) | **`1779.4 vec/s`** (`i8_packed`, `147.78x`) | `pending capture` | `n/a` | `n/a` |
+| **`bge-small` `batch=32` (DX12 best)** | `12.1–22.0 vec/s` | `170.8 vec/s` (`f16_packed`, `7.71x`) | `n/a` | **`2066.3 vec/s`** (`f16_packed`, `162.66x`) | `n/a` | `pending capture` | `n/a` |
+| **`bge-small` `batch=32` (Metal best)** | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `pending capture` |
+| **`bge-small` `batch=1` (Vulkan best)** | `9.5–9.7 vec/s` | `23.2 vec/s` (`f16_hw`, `43.77 ms`) | `n/a` | **`90.9 vec/s`** (`i8_packed`, `10.92 ms`) | `pending capture` | `n/a` | `n/a` |
+| **`bge-small` `batch=1` (DX12 best)** | `10.1–17.3 vec/s` | `33.4 vec/s` (`f16_packed`, `27.89 ms`) | `n/a` | **`65.1 vec/s`** (`f32`, `15.65 ms`) | `n/a` | `pending capture` | `n/a` |
+| **`bge-small` `batch=1` (Metal best)** | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `pending capture` |
+| **Warmed `bench 50` (`i8_packed`)** | — | `33.77 ms` (`29.6 vec/s`, Vulkan) | — | **`6.92 ms`** (`132.2 vec/s`, Vulkan) | `pending capture` | `pending capture` | `pending capture` |
+| **Warmed `bench 50` (`i4_packed`)** | — | `38.69 ms` (`25.9 vec/s`, Vulkan) | `17.95 ms` (`65.6 vec/s`, Vulkan) | **`8.86 ms`** (`114.9 vec/s`, Vulkan) | `pending capture` | `pending capture` | `pending capture` |
+| **`bench-retrieval` dense (`i8_packed`)** | `14.2–14.4 q/s` | `24.1 q/s` (`40.94 ms`, Vulkan) | — | **`96.0 q/s`** (`10.53 ms`, Vulkan) | `pending capture` | `pending capture` | `pending capture` |
+| **`384`-dim `6L` (`seq64`, `F16Auto` kernel)** | `83.65–85.20 ms` | `23.84 ms` (`3.57x`) | `8.71 ms` (`10.3x`) | **`4.64 ms`** (`18.0x`) | `pending capture` | `pending capture` | `pending capture` |
+| **`384`-dim `6L` (`batch=8`, `F16Packed`)** | `673.88–705.97 ms` | `166.82 ms` (`4.23x`) | `33.55 ms` (`21.3x`) | **`10.91 ms`** (`61.8x`) | `pending capture` | `pending capture` | `pending capture` |
+| **`768`-dim `6L` (`seq64`, `I8Packed` kernel)** | `494.26–539.28 ms` | `60.71 ms` (`8.88x`) | `17.53 ms` (`31.8x`) | **`7.87 ms`** (`62.8x`) | `pending capture` | `pending capture` | `pending capture` |
+| **Shared-KV FlashAttention (`seq512`, `768d`)** | `109.71–126.15 ms` | `164.97 ms` (`0.67x`) | `36.86 ms` (`4.32x`) | **`12.15 ms`** (`10.38x`) | `pending capture` | `pending capture` | `pending capture` |
+| **Cosine Matrix (`4096 x 384`)** | `774.53–776.71 µs` | `1.30 ms` (`0.60x`) | `1.02 ms` (`1.14x`) | **`186.35 µs`** (`4.17x`) | `pending capture` | `pending capture` | `pending capture` |
+
+### Side-by-Side Retrieval Quality & Footprint Parity
+
+*Verified rows below come from Sections 1.4 and 2.4 (default corpus: `16` docs, `8` queries, `iters=3`, no reranker). Pending vendor slots use `bench-retrieval <corpus.json> 5 --rerank maxsim --rerank-top-k 20`. No values are estimated or interpolated.*
+
+| Hardware / Backend | Precision | Mode / Rerank | Corpus | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) | Status |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Intel Core 5 210H` (CPU) | `cpu_f32` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `73.37` | `80.68` | `14.4` | `n/a` | `24.0` | verified |
+| `Intel Core 5 210H` (CPU) | `cpu_f32` | `ivf(c=4,p=2)` | default (`16/8`, `i=3`) | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `76.72` | `92.44` | `13.2` | `n/a` | `30.2` | verified |
+| `Intel Core 5 210H` (CPU) | `cpu_f32` | `hybrid(a=0.35)` | default (`16/8`, `i=3`) | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `74.79` | `92.34` | `13.7` | `n/a` | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `f32` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `12.98` | `14.64` | `76.4` | `126.46` | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `f16_hw` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `11.14` | `12.27` | `90.9` | `85.96` | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `i8_packed` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | **`10.53`** | `12.23` | **`96.0`** | `65.71` | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `i8_packed` | `ivf(c=4,p=2)` | default (`16/8`, `i=3`) | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `10.87` | `11.97` | `94.1` | `65.71` | `30.2` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `i8_packed` | `hybrid(a=0.35)` | default (`16/8`, `i=3`) | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `10.76` | `12.26` | `91.8` | `65.71` | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `i4_packed` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.886` | `0.854` | `11.08` | `12.85` | `89.8` | **`55.59`** | `24.0` | verified |
+| `NVIDIA RTX 4050` (Vulkan) | `i8_packed` | `maxsim(top_k=20)` | BEIR/MTEB (`i=5`) | — | — | — | — | — | — | — | — | — | — | pending capture |
+| `Intel(R) Graphics` (Vulkan) | `f32` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `45.43` | `54.46` | `21.9` | `126.46` | `24.0` | verified |
+| `Intel(R) Graphics` (Vulkan) | `f16_hw` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | `45.20` | `51.98` | `22.3` | `85.96` | `24.0` | verified |
+| `Intel(R) Graphics` (Vulkan) | `i8_packed` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.893` | `0.875` | **`40.94`** | `51.23` | **`24.1`** | `65.71` | `24.0` | verified |
+| `Intel(R) Graphics` (Vulkan) | `i8_packed` | `ivf(c=4,p=2)` | default (`16/8`, `i=3`) | `0.500` | `0.875` | `0.938` | `0.846` | `0.833` | `45.49` | `49.58` | `22.9` | `65.71` | `30.2` | verified |
+| `Intel(R) Graphics` (Vulkan) | `i8_packed` | `hybrid(a=0.35)` | default (`16/8`, `i=3`) | `0.688` | `1.000` | `1.000` | `0.966` | `1.000` | `42.98` | `50.01` | `23.3` | `65.71` | `24.0` | verified |
+| `Intel(R) Graphics` (Vulkan) | `i4_packed` | `dense` | default (`16/8`, `i=3`) | `0.500` | `0.938` | `1.000` | `0.886` | `0.854` | `44.39` | `50.28` | `22.4` | **`55.59`** | `24.0` | verified |
+| `NVIDIA MX450` (Vulkan) | — | — | not recorded in v4.2/v5.0 | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | `n/a` | n/a |
+| `AMD RDNA` (Linux RADV) | `f32`/`f16_hw`/`i8_packed`/`i4_packed` | `dense` / `ivf` / `hybrid` + `maxsim(top_k=20)` | BEIR/MTEB (`i=5`) | — | — | — | — | — | — | — | — | — | — | pending capture |
+| `AMD RDNA` (Windows DX12) | `f32`/`f16_packed`/`i8_packed`/`i4_packed` | `dense` / `ivf` / `hybrid` + `maxsim(top_k=20)` | BEIR/MTEB (`i=5`) | — | — | — | — | — | — | — | — | — | — | pending capture |
+| `Apple M1–M4` (Metal) | `f32`/`f16_hw`/`i8_packed`/`i4_packed` | `dense` / `ivf` / `hybrid` + `maxsim(top_k=20)` | BEIR/MTEB (`i=5`) | — | — | — | — | — | — | — | — | — | — | pending capture |
 
 ---
 
@@ -310,3 +419,45 @@ Kernel-level microbenchmarks (`cargo bench -p embedroute-benches --bench kernels
 | Router L1 exact cache hit | `200.58 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `17.88 µs` | n/a | n/a |
 | Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `169.04 µs` (vs `1.15 ms` flat) | n/a | `6.82x` |
+
+---
+
+## 4. Pending Bare-Metal Vendor Captures
+
+These slots are intentionally empty until bare-metal captures are run on external hardware. Follow the **Reproducible Capture Protocol** at the top of this file and replace `pending capture` cells with exact tool output.
+
+### 4.1 AMD RDNA (Linux RADV, Vulkan) — `pending capture`
+
+| Metadata | Value |
+| --- | --- |
+| **GPU Adapter** | `pending capture` |
+| **Driver Version** | `pending capture` (Mesa RADV) |
+| **Backend / `f16`** | `wgpu` **Vulkan** (`supports_shader_f16=pending capture`) |
+| **OS / Kernel** | `pending capture` (Linux) |
+| **RAM** | `pending capture` |
+| **Commit SHA / Toolchain** | `pending capture` |
+| **Model / Corpus** | `pending capture` |
+
+### 4.2 AMD RDNA (Windows DirectX 12) — `pending capture`
+
+| Metadata | Value |
+| --- | --- |
+| **GPU Adapter** | `pending capture` |
+| **Driver Version** | `pending capture` (AMD Adrenalin) |
+| **Backend / `f16`** | `wgpu` **DirectX 12 (`Dx12`)** (`supports_shader_f16=pending capture`) |
+| **OS / Build** | `pending capture` (Windows) |
+| **RAM** | `pending capture` |
+| **Commit SHA / Toolchain** | `pending capture` |
+| **Model / Corpus** | `pending capture` |
+
+### 4.3 Apple M1–M4 (macOS, Metal) — `pending capture`
+
+| Metadata | Value |
+| --- | --- |
+| **GPU Adapter** | `pending capture` |
+| **Driver Version** | `pending capture` (macOS / Metal) |
+| **Backend / `f16`** | `wgpu` **Metal** (`supports_shader_f16=pending capture`) |
+| **OS / Build** | `pending capture` (macOS `arm64`) |
+| **RAM (Unified)** | `pending capture` |
+| **Commit SHA / Toolchain** | `pending capture` |
+| **Model / Corpus** | `pending capture` |
