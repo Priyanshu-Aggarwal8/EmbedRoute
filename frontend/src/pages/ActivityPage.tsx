@@ -104,12 +104,13 @@ export function ActivityPage() {
   const handleMutateSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmedName = routeName.trim();
-    const gen = Number.parseInt(mutationGen, 10);
+    const trimmedGen = mutationGen.trim();
+    const gen = /^\d+$/.test(trimmedGen) ? Number(trimmedGen) : NaN;
     if (!trimmedName) {
       setRouteError('Route name is required.');
       return;
     }
-    if (!Number.isFinite(gen) || gen < 0) {
+    if (!Number.isSafeInteger(gen) || gen < 0) {
       setRouteError('Generation must be a non-negative integer.');
       return;
     }

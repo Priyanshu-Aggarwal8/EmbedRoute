@@ -123,14 +123,22 @@ impl RouteWal {
         frame.extend_from_slice(&payload);
 
         let mut file = self.file.lock().map_err(|_| RouterError::CachePoisoned)?;
-        file.seek(SeekFrom::End(0))?;
-        file.write_all(&frame)?;
+        let start_offset = file.seek(SeekFrom::End(0))?;
+        if let Err(err) = file.write_all(&frame) {
+            rollback_wal_write(&mut file, start_offset);
+            return Err(err.into());
+        }
         if let Some(hook) = fault_hook {
+            // Release the file lock across BeforeWalSync so fault-injection hooks can inspect/modify
+            // the WAL file without deadlocking; hook errors return before sync_data() as injected.
             drop(file);
             hook(PersistenceFaultPoint::BeforeWalSync)?;
             file = self.file.lock().map_err(|_| RouterError::CachePoisoned)?;
         }
-        file.sync_data()?;
+        if let Err(err) = file.sync_data() {
+            rollback_wal_write(&mut file, start_offset);
+            return Err(err.into());
+        }
         Ok(frame.len())
     }
 
@@ -230,6 +238,12 @@ impl RouteWal {
         file.sync_data()?;
         Ok(())
     }
+}
+
+fn rollback_wal_write(file: &mut File, start_offset: u64) {
+    let _ = file.set_len(start_offset);
+    let _ = file.seek(SeekFrom::Start(start_offset));
+    let _ = file.sync_data();
 }
 
 #[cfg(test)]
@@ -375,6 +389,30 @@ mod tests {
         assert!(err.to_string().contains("CRC32 mismatch"));
         // Must not truncate on mid-file corruption.
         assert_eq!(wal.len_bytes(), original_len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_wal_write_keeps_subsequent_appends_replayable() {
+        let dir = temp_dir("rollback_write");
+        let path = wal_path_for(&dir.join("routes.json"));
+        let wal = RouteWal::open(path).unwrap();
+
+        let start_offset = wal.append_and_sync(&sample_upsert(1, "alpha")).unwrap() as u64;
+        {
+            let mut file = wal.file.lock().unwrap();
+            file.seek(SeekFrom::End(0)).unwrap();
+            file.write_all(b"\x10\x00\x00\x00\xde\xad\xbe\xefpartial").unwrap();
+            rollback_wal_write(&mut file, start_offset);
+        }
+        assert_eq!(wal.len_bytes(), start_offset);
+
+        wal.append_and_sync(&sample_upsert(2, "beta")).unwrap();
+        let replayed = wal.replay().unwrap();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].name(), "alpha");
+        assert_eq!(replayed[1].name(), "beta");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

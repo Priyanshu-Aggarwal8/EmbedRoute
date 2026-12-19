@@ -981,6 +981,38 @@ impl SemanticRouter {
             let total_slots = utterance_active.len();
             let tombstoned_count = free_slots.len();
             let active_count = total_slots.saturating_sub(tombstoned_count);
+            let tombstone_ratio_high = tombstoned_count.saturating_mul(4) > total_slots;
+
+            if tombstone_ratio_high {
+                let mut new_matrix = Vec::with_capacity(active_count * dim);
+                let mut new_route_idx = Vec::with_capacity(active_count);
+                let mut new_route_rows = BTreeMap::new();
+                for (r_idx, route) in routes.iter().enumerate() {
+                    let Some(old_slots) = route_rows.get(&route.name) else {
+                        continue;
+                    };
+                    let mut new_slots = Vec::with_capacity(old_slots.len());
+                    for &old_slot in old_slots {
+                        if utterance_active[old_slot] {
+                            let new_slot = new_route_idx.len();
+                            new_matrix.extend_from_slice(
+                                &utterance_matrix[old_slot * dim..(old_slot + 1) * dim],
+                            );
+                            new_route_idx.push(r_idx);
+                            new_slots.push(new_slot);
+                        }
+                    }
+                    new_route_rows.insert(route.name.clone(), new_slots);
+                }
+                utterance_matrix = new_matrix;
+                utterance_route_idx = new_route_idx;
+                utterance_active = vec![true; utterance_route_idx.len()];
+                route_rows = new_route_rows;
+                free_slots.clear();
+                if self.config.hybrid_alpha > 0.0 {
+                    sparse = Some(SparseIndex::from_routes(&routes));
+                }
+            }
 
             if self.config.ivf_clusters == 0 || active_count <= self.config.ivf_clusters {
                 ivf = None;
@@ -988,19 +1020,14 @@ impl SemanticRouter {
                 let needs_rebuild = match &ivf {
                     None => true,
                     Some(existing) => {
-                        tombstoned_count.saturating_mul(4) > total_slots
+                        tombstone_ratio_high
                             || active_count > existing.build_active_count.saturating_mul(2)
                     }
                 };
                 if needs_rebuild {
-                    let active_rows: Vec<usize> = utterance_active
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(slot, &active)| active.then_some(slot))
-                        .collect();
-                    ivf = IvfIndex::build_active(
+                    ivf = IvfIndex::build(
                         &utterance_matrix,
-                        &active_rows,
+                        utterance_route_idx.len(),
                         dim,
                         self.config.ivf_clusters,
                         self.config.ivf_nprobe.max(1),
@@ -1931,15 +1958,28 @@ impl RouteStore {
     pub fn compact_tombstones(&self, watermark: Generation) -> Result<usize, RouterError> {
         let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
         let before = guard.records.len();
-        guard.records.retain(|_, record| match record {
+        let mut next_records = guard.records.clone();
+        next_records.retain(|_, record| match record {
             RouteRecord::Tombstone { generation } => *generation > watermark,
             RouteRecord::Active { .. } => true,
         });
-        let removed = before - guard.records.len();
-        guard.tombstone_gc_watermark = guard.tombstone_gc_watermark.max(watermark);
+        let removed = before - next_records.len();
+        let next_watermark = guard.tombstone_gc_watermark.max(watermark);
         if let Some(path) = &self.state_path {
-            compact_state_locked(path, self.wal.as_ref(), &mut guard, self.fault_hook.as_ref())?;
+            persist_route_state_with_hook(
+                path,
+                guard.active_generation,
+                next_watermark,
+                &next_records,
+                self.fault_hook.as_ref(),
+            )?;
+            if let Some(wal) = &self.wal {
+                wal.truncate()?;
+            }
+            guard.wal_entries_since_compact = 0;
         }
+        guard.records = next_records;
+        guard.tombstone_gc_watermark = next_watermark;
         Ok(removed)
     }
 
@@ -2015,6 +2055,18 @@ impl RouteStore {
             .read()
             .map(|g| g.clone())
             .map_err(|_| RouterError::CachePoisoned)
+    }
+
+    pub fn current_router_with_generation(
+        &self,
+    ) -> Result<(Arc<SemanticRouter>, Generation), RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        let router = self
+            .router
+            .read()
+            .map_err(|_| RouterError::CachePoisoned)?
+            .clone();
+        Ok((router, guard.active_generation))
     }
 
     pub fn active_generation(&self) -> Result<Generation, RouterError> {
@@ -2131,8 +2183,19 @@ impl RouteStore {
                 &next_records,
                 self.fault_hook.as_ref(),
             )?;
-            if let Some(wal) = &self.wal {
-                wal.truncate()?;
+            if let Some(wal) = &self.wal
+                && let Err(first_err) = wal.truncate()
+            {
+                tracing::warn!(
+                    error = %first_err,
+                    "WAL truncate failed after snapshot replace; retrying once"
+                );
+                if let Err(retry_err) = wal.truncate() {
+                    tracing::warn!(
+                        error = %retry_err,
+                        "WAL truncate retry failed after snapshot replace; deferring to subsequent compaction"
+                    );
+                }
             }
         }
         let mut router_guard = self
@@ -2190,7 +2253,10 @@ impl RouteStore {
         generation: Generation,
     ) -> Result<bool, RouterError> {
         let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
-        if !guard.records.is_empty() {
+        if !guard.records.is_empty()
+            || guard.active_generation.0 > 0
+            || guard.tombstone_gc_watermark.0 > 0
+        {
             return Ok(false);
         }
         let mut next_records = BTreeMap::new();
@@ -4210,6 +4276,300 @@ mod tests {
                 .iter()
                 .any(|r| r.name == "new_del" && r.kind == "tombstone")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_tombstones_fault_leaves_memory_watermark_and_tombstones_unchanged() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_compact_tombstones_fault_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("routes.state.json");
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook: PersistenceFaultHook = {
+            let armed = armed.clone();
+            Arc::new(move |point| {
+                if point == PersistenceFaultPoint::AfterSnapshotTempWrite
+                    && armed.load(Ordering::SeqCst)
+                {
+                    return Err(RouterError::Io(std::io::Error::other(
+                        "injected AfterSnapshotTempWrite",
+                    )));
+                }
+                Ok(())
+            })
+        };
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let store = RouteStore::load_or_new(
+            embedder,
+            RouterConfig::default(),
+            state_path,
+        )
+        .unwrap()
+        .with_wal_compact_every(100)
+        .with_persistence_fault_hook(hook);
+
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(1),
+                route: RouteDefinition {
+                    name: "keep".to_string(),
+                    utterances: vec!["check my invoice".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(2),
+                route: RouteDefinition {
+                    name: "old_del".to_string(),
+                    utterances: vec!["compile wgsl shader".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(3),
+                name: "old_del".to_string(),
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(4),
+                route: RouteDefinition {
+                    name: "new_del".to_string(),
+                    utterances: vec!["gpu compute".to_string()],
+                    threshold: 0.8,
+                },
+            })
+            .unwrap();
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(6),
+                name: "new_del".to_string(),
+            })
+            .unwrap();
+        let wal_len_before = store.wal().unwrap().len_bytes();
+        assert!(wal_len_before > 0);
+
+        armed.store(true, Ordering::SeqCst);
+        let err = store.compact_tombstones(Generation(4)).unwrap_err();
+        assert!(err.to_string().contains("AfterSnapshotTempWrite"));
+
+        // In-memory watermark, tombstones, and WAL must remain unchanged on snapshot failure.
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(0));
+        assert_eq!(store.wal().unwrap().len_bytes(), wal_len_before);
+        let summary = store.snapshot_summary().unwrap();
+        assert_eq!(summary.active_count, 1);
+        assert_eq!(summary.tombstone_count, 2);
+        assert!(summary.routes.iter().any(|r| {
+            r.name == "old_del" && r.kind == "tombstone" && r.generation == Generation(3)
+        }));
+        assert!(summary.routes.iter().any(|r| {
+            r.name == "new_del" && r.kind == "tombstone" && r.generation == Generation(6)
+        }));
+
+        // Once the fault clears, compaction advances watermark and drops the old tombstone.
+        armed.store(false, Ordering::SeqCst);
+        assert_eq!(store.compact_tombstones(Generation(4)).unwrap(), 1);
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(4));
+        assert_eq!(store.wal().unwrap().len_bytes(), 0);
+        assert_eq!(store.snapshot_summary().unwrap().tombstone_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ivf_compacts_slots_on_high_tombstones_without_subsequent_rebuild_thrash() {
+        struct BucketEmbedder;
+        impl TextEmbedder for BucketEmbedder {
+            fn dim(&self) -> usize {
+                8
+            }
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                let mut v = vec![0.01_f32; 8];
+                let bucket = text
+                    .to_ascii_lowercase()
+                    .split('_')
+                    .nth(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                v[bucket % 8] = 1.0;
+                Ok(v)
+            }
+        }
+
+        let embedder: Arc<dyn TextEmbedder> = Arc::new(BucketEmbedder);
+        let cfg = RouterConfig {
+            exact_cache_capacity: 0,
+            ivf_clusters: 4,
+            ivf_nprobe: 2,
+            hybrid_alpha: 0.3,
+            ..Default::default()
+        };
+        let store = RouteStore::new(embedder.clone(), cfg.clone(), None);
+        let mut next_gen = 1_u64;
+        for c in 0..5_usize {
+            store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(next_gen),
+                    route: RouteDefinition {
+                        name: format!("c{c}"),
+                        utterances: (0..4).map(|i| format!("u_{c} term{c} item{i}")).collect(),
+                        threshold: 0.3,
+                    },
+                })
+                .unwrap();
+            next_gen += 1;
+        }
+        let initial = store.current_router().unwrap();
+        assert!(initial.free_slots.is_empty());
+        assert_eq!(initial.utterance_active.len(), 20);
+        // After crossing >2x of the initial 8-row IVF build, build_active_count advances to 20.
+        assert_eq!(initial.ivf.as_ref().unwrap().build_active_count, 20);
+
+        // Deleting 4/20 (20%, not > 25%) removes incrementally without compacting or rebuilding.
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(next_gen),
+                name: "c4".to_string(),
+            })
+            .unwrap();
+        next_gen += 1;
+        let after_one_del = store.current_router().unwrap();
+        assert_eq!(after_one_del.free_slots.len(), 4);
+        assert_eq!(after_one_del.ivf.as_ref().unwrap().build_active_count, 20);
+
+        // Deleting another 4/20 (40% > 25%) physically compacts slots and rebuilds IVF/sparse.
+        store
+            .apply(RouteMutation::Delete {
+                generation: Generation(next_gen),
+                name: "c3".to_string(),
+            })
+            .unwrap();
+        next_gen += 1;
+        let compacted = store.current_router().unwrap();
+        assert!(compacted.free_slots.is_empty());
+        assert_eq!(compacted.utterance_active.len(), 12);
+        assert!(compacted.utterance_active.iter().all(|&a| a));
+        assert_eq!(compacted.utterance_route_idx.len(), 12);
+        assert_eq!(compacted.utterance_matrix.len(), 12 * 8);
+        assert_eq!(
+            compacted.route_rows.values().map(Vec::len).sum::<usize>(),
+            12
+        );
+        assert!(
+            compacted
+                .route_rows
+                .values()
+                .flatten()
+                .all(|&slot| slot < 12)
+        );
+        assert_eq!(compacted.sparse.as_ref().unwrap().doc_tfs.len(), 12);
+        assert_eq!(compacted.ivf.as_ref().unwrap().build_active_count, 12);
+
+        let fresh = SemanticRouter::new(embedder, store.active_routes().unwrap(), cfg).unwrap();
+        for q in ["q_0 term0", "q_1 term1", "q_2 term2"] {
+            let inc_d = compacted.route_with_top_k(q, 5).unwrap();
+            let fresh_d = fresh.route_with_top_k(q, 5).unwrap();
+            assert_eq!(inc_d.route, fresh_d.route);
+            assert!((inc_d.score - fresh_d.score).abs() <= 1e-4);
+        }
+
+        // Subsequent mutations stay incremental and do not keep thrashing IVF rebuilds.
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(next_gen),
+                route: RouteDefinition {
+                    name: "c5".to_string(),
+                    utterances: vec!["u_5 alpha".to_string(), "u_5 beta".to_string()],
+                    threshold: 0.3,
+                },
+            })
+            .unwrap();
+        next_gen += 1;
+        let after_add = store.current_router().unwrap();
+        assert!(after_add.free_slots.is_empty());
+        assert_eq!(after_add.ivf.as_ref().unwrap().build_active_count, 12);
+
+        store
+            .apply(RouteMutation::Upsert {
+                generation: Generation(next_gen),
+                route: RouteDefinition {
+                    name: "c5".to_string(),
+                    utterances: vec!["u_5 gamma".to_string()],
+                    threshold: 0.3,
+                },
+            })
+            .unwrap();
+        let after_shrink = store.current_router().unwrap();
+        assert_eq!(after_shrink.free_slots.len(), 1);
+        assert_eq!(after_shrink.ivf.as_ref().unwrap().build_active_count, 12);
+    }
+
+    #[test]
+    fn seed_if_empty_returns_false_after_deleting_and_compacting_all_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_seed_after_gc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("routes.state.json");
+
+        let embedder = Arc::new(KeywordEmbedder::new());
+        let fresh_mem = RouteStore::new(embedder.clone(), RouterConfig::default(), None);
+        let seed_routes = vec![RouteDefinition {
+            name: "billing".to_string(),
+            utterances: vec!["check my invoice".to_string()],
+            threshold: 0.8,
+        }];
+        assert!(fresh_mem.seed_if_empty(seed_routes.clone(), Generation(1)).unwrap());
+
+        let store = RouteStore::load_or_new(
+            embedder.clone(),
+            RouterConfig::default(),
+            state_path.clone(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .apply(RouteMutation::Upsert {
+                    generation: Generation(1),
+                    route: seed_routes[0].clone(),
+                })
+                .unwrap()
+                .applied
+        );
+        assert!(
+            store
+                .apply(RouteMutation::Delete {
+                    generation: Generation(2),
+                    name: "billing".to_string(),
+                })
+                .unwrap()
+                .applied
+        );
+        assert_eq!(store.compact_tombstones(Generation(2)).unwrap(), 1);
+        assert_eq!(store.snapshot_summary().unwrap().active_count, 0);
+        assert_eq!(store.snapshot_summary().unwrap().tombstone_count, 0);
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), Generation(2));
+
+        assert!(!store.seed_if_empty(seed_routes.clone(), Generation(1)).unwrap());
+        assert!(store.active_routes().unwrap().is_empty());
+        drop(store);
+
+        let reopened =
+            RouteStore::load_or_new(embedder, RouterConfig::default(), state_path).unwrap();
+        assert!(!reopened.seed_if_empty(seed_routes, Generation(1)).unwrap());
+        assert!(reopened.active_routes().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -239,6 +239,15 @@ pub fn build_replication_client() -> Result<reqwest::Client, ServerError> {
         .map_err(|e| ServerError::Replication(e.to_string()))
 }
 
+pub(crate) fn sync_hot_router_from_store(
+    store: &RouteStore,
+    router_handle: &HotRouter,
+) -> Result<(bool, Generation), ServerError> {
+    let (next, store_gen) = store.current_router_with_generation()?;
+    let (swapped, active_gen) = router_handle.swap_if_at_least(store_gen.0, next)?;
+    Ok((swapped, Generation(active_gen)))
+}
+
 pub async fn sync_replica_once(
     client: &reqwest::Client,
     config: &ReplicationConfig,
@@ -278,8 +287,7 @@ pub async fn sync_replica_once(
             store_clone.replace_from_snapshot(snapshot)?;
             let active_gen = store_clone.active_generation()?;
             let watermark = store_clone.tombstone_gc_watermark()?;
-            let next_router = store_clone.current_router()?;
-            router_clone.swap_if_at_least(active_gen.0, next_router)?;
+            sync_hot_router_from_store(&store_clone, &router_clone)?;
             Ok::<_, ServerError>((active_gen, watermark))
         })
         .await
@@ -302,6 +310,9 @@ pub async fn sync_replica_once(
     let log: http::RouteLogResponse = serde_json::from_slice(&body)?;
     let remote_gen = log.active_generation.0;
     if log.entries.is_empty() {
+        if store.active_generation()?.0 > hot_router.current_generation()? {
+            sync_hot_router_from_store(store, hot_router)?;
+        }
         lag_gauge.store(remote_gen.saturating_sub(local_gen.0), Ordering::Release);
         return Ok(ReplicationSyncOutcome::UpToDate {
             active_generation: local_gen,
@@ -312,12 +323,22 @@ pub async fn sync_replica_once(
     let store_clone = store.clone();
     let router_clone = hot_router.clone();
     let (applied_count, active_gen) = tokio::task::spawn_blocking(move || {
-        let outcomes = store_clone.apply_batch(entries)?;
+        let outcomes = match store_clone.apply_batch(entries) {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                if let Err(sync_err) = sync_hot_router_from_store(&store_clone, &router_clone) {
+                    tracing::warn!(
+                        error = %sync_err,
+                        "failed to sync hot router after replica apply_batch error"
+                    );
+                }
+                return Err(err.into());
+            }
+        };
         let applied_count = outcomes.iter().filter(|o| o.applied).count();
         let active_gen = store_clone.active_generation()?;
         if applied_count > 0 {
-            let next_router = store_clone.current_router()?;
-            router_clone.swap_if_at_least(active_gen.0, next_router)?;
+            sync_hot_router_from_store(&store_clone, &router_clone)?;
         }
         Ok::<_, ServerError>((applied_count, active_gen))
     })

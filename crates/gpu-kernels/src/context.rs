@@ -10,6 +10,7 @@ const PIPELINE_CACHE_MAGIC: [u8; 8] = *b"WGPUPLCH";
 const PIPELINE_CACHE_HEADER_VERSION: u32 = 1;
 const PIPELINE_CACHE_HEADER_LEN: usize = 64;
 const PIPELINE_CACHE_HASH_SPACE: u64 = 0xFEDCBA9_876543210;
+const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 static PIPELINE_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -115,6 +116,41 @@ fn load_pipeline_cache_file(
     let Some(path) = pipeline_cache_path(dir, adapter_info) else {
         return PipelineCacheLoad::Unsupported;
     };
+    match std::fs::metadata(&path).map(|m| m.len()) {
+        Ok(len) if len > MAX_PIPELINE_CACHE_BYTES => {
+            tracing::warn!(
+                path = %path.display(),
+                size = len,
+                max_bytes = MAX_PIPELINE_CACHE_BYTES,
+                "pipeline cache file exceeds size limit; falling back to empty cache"
+            );
+            return PipelineCacheLoad::Ready {
+                path,
+                data: None,
+                status: "corrupt_fallback",
+            };
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return PipelineCacheLoad::Ready {
+                path,
+                data: None,
+                status: "miss",
+            };
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to stat pipeline cache file; falling back to empty cache"
+            );
+            return PipelineCacheLoad::Ready {
+                path,
+                data: None,
+                status: "corrupt_fallback",
+            };
+        }
+    }
     match std::fs::read(&path) {
         Ok(bytes) => match validate_pipeline_cache_bytes(&bytes, adapter_info) {
             Ok(()) => PipelineCacheLoad::Ready {
@@ -323,6 +359,7 @@ impl GpuContext {
             })
             .await?;
 
+        // EMBEDROUTE_PIPELINE_CACHE_DIR should point to a private, owner-only directory.
         let cache_dir = std::env::var_os("EMBEDROUTE_PIPELINE_CACHE_DIR")
             .filter(|v| v.to_str().map(|s| !s.trim().is_empty()).unwrap_or(true))
             .map(PathBuf::from);

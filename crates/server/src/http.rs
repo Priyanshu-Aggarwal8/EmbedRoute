@@ -870,18 +870,27 @@ async fn mutate_route(
         ));
     };
     let router_handle = state.router.clone();
-    let mut outcome = tokio::task::spawn_blocking(move || {
-        let outcome = store.apply(mutation)?;
-        if outcome.applied {
-            let next = store.current_router()?;
-            let (swapped, active_gen) =
-                router_handle.swap_if_at_least(outcome.active_generation.0, next)?;
-            let mut adjusted = outcome;
-            adjusted.applied = swapped;
-            adjusted.active_generation = crate::Generation(active_gen);
-            Ok::<_, crate::ServerError>(adjusted)
-        } else {
-            Ok::<_, crate::ServerError>(outcome)
+    let mut outcome = tokio::task::spawn_blocking(move || match store.apply(mutation) {
+        Ok(outcome) => {
+            if outcome.applied {
+                let (swapped, active_gen) =
+                    crate::sync_hot_router_from_store(&store, &router_handle)?;
+                let mut adjusted = outcome;
+                adjusted.applied = swapped;
+                adjusted.active_generation = active_gen;
+                Ok::<_, crate::ServerError>(adjusted)
+            } else {
+                Ok::<_, crate::ServerError>(outcome)
+            }
+        }
+        Err(err) => {
+            if let Err(sync_err) = crate::sync_hot_router_from_store(&store, &router_handle) {
+                tracing::warn!(
+                    error = %sync_err,
+                    "failed to sync hot router after route mutation error"
+                );
+            }
+            Err(err.into())
         }
     })
     .await
@@ -1066,15 +1075,23 @@ async fn replicate_routes(
     };
     let router_handle = state.router.clone();
     let (outcomes, active_generation) = tokio::task::spawn_blocking(move || {
-        let outcomes = store.apply_batch(req.mutations)?;
+        let outcomes = match store.apply_batch(req.mutations) {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                if let Err(sync_err) = crate::sync_hot_router_from_store(&store, &router_handle) {
+                    tracing::warn!(
+                        error = %sync_err,
+                        "failed to sync hot router after replicated batch error"
+                    );
+                }
+                return Err(err.into());
+            }
+        };
         let any_applied = outcomes.iter().any(|o| o.applied);
-        let store_gen = store.active_generation()?;
         let active_gen = if any_applied {
-            let next = store.current_router()?;
-            let (_, swapped_gen) = router_handle.swap_if_at_least(store_gen.0, next)?;
-            crate::Generation(swapped_gen)
+            crate::sync_hot_router_from_store(&store, &router_handle)?.1
         } else {
-            store_gen
+            store.active_generation()?
         };
         Ok::<_, crate::ServerError>((outcomes, active_gen))
     })
