@@ -861,6 +861,17 @@ async fn mutate_route(
     Json(mutation): Json<RouteMutation>,
 ) -> Result<Json<crate::MutationOutcome>, (StatusCode, Json<ErrorBody>)> {
     let accepted_at = std::time::Instant::now();
+    if let Some(repl) = &state.runtime.replication {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: format!(
+                    "this replica follows control plane '{}'; send mutations to the primary node",
+                    repl.control_plane_url
+                ),
+            }),
+        ));
+    }
     let Some(store) = state.route_store.clone() else {
         return Err((
             StatusCode::NOT_IMPLEMENTED,

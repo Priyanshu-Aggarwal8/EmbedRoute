@@ -32,12 +32,11 @@
   - Self-contained Qdrant RAG showcase (`examples/rag_showcase/rag_demo.py`, `--dry-run` exit `0`), `cargo doc --no-deps --workspace` (exit `0` locally, including with `RUSTDOCFLAGS="-D warnings"`) across `embedroute-core`, `embedroute-gpu`, `embedroute-router`, `embedroute-server`, and `embedroute-benches`, and CI drift checks in `.github/workflows/ci.yml` (`cargo doc` + Python example checks).
 
 ## Pending External Verification (Before Tagging `v6.0.0`)
-- **GitHub Actions CI Matrix on `main`:** `clippy-and-naga`, `frontend-check`, `test-vulkan-lavapipe`, `test-macos-metal`, and `test-windows-dx12` runs are **pending external verification** (`gh` CLI is not installed locally).
-- **Clean-Room `crates.io` Install:** Installing published `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` crates from `crates.io` in a clean environment is **pending external verification**.
-- **Live `docs.rs` Build Logs:** Remote `docs.rs` builds for all four published crates are **pending external verification** (local `cargo doc --no-deps --workspace` passed with exit `0`).
+- **GitHub Actions CI Matrix on `main`:** Verified **green** on `48e9213` (run `50501233666`): `clippy-and-naga`, `frontend-check`, `test-vulkan-lavapipe`, `test-macos-metal`, and `test-windows-dx12` all passed.
+- **Clean-Room `crates.io` Install (`6.0.0`):** `5.1.0` is live on `crates.io`; publishing and clean-room verifying `6.0.0` is **pending** release tag + local `cargo login` (or Trusted Publishing OIDC).
+- **Live `docs.rs` Build Logs:** Remote `docs.rs` builds for `6.0.0` are **pending** publish (local `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` passed with exit `0`).
 
 ## Deferred & Future Enhancements (`v6.x` & Ecosystem)
-- **`crates.io` Ecosystem Publish:** Publish `embedroute-core`, `embedroute-gpu`, `embedroute-router`, and `embedroute-server` (requires `crates.io` API token and release tag).
+- **`crates.io` `6.0.0` Publish & Trusted Publishing (OIDC):** Automate `crates.io` publishing on `v*` tags via GitHub Actions OIDC instead of manual API tokens.
 - **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal).
-- **Studio Route Mutation Controls:** Extend Studio beyond the `GET /v1/routes/state` inspector with interactive mutation forms for `POST /v1/routes/mutate`.
-- **Distributed Routing & HA Control Plane:** Replicated generation log / consensus across multiple EmbedRoute nodes for multi-replica cache and tombstone consistency.
+- **Distributed Leader Election:** Current replicated control plane enforces single-writer follower guards (`409 Conflict` on direct follower `POST /v1/routes/mutate`) with manual primary selection; automatic failover remains future work.

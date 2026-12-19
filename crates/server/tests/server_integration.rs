@@ -2951,3 +2951,43 @@ async fn build_route_store_from_manifest_seeds_and_recovers_tombstones() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mutate_route_rejects_direct_writes_on_follower_replica() {
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        replication: Some(embedroute_server::ReplicationConfig {
+            control_plane_url: "http://primary.internal:8080".to_string(),
+            interval: std::time::Duration::from_secs(30),
+            bearer_token: None,
+        }),
+        ..ServerRuntime::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("http://primary.internal:8080"))
+    );
+}

@@ -22,4 +22,17 @@ export default defineConfig({
       '/v1': 'http://127.0.0.1:8080',
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'vendor-mui', test: /[\\/]node_modules[\\/](@mui|@emotion|@material)[\\/]/ },
+            { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|react-router)[\\/]/ },
+            { name: 'vendor-misc', test: /[\\/]node_modules[\\/](zod|animejs|clsx|tailwind-merge)[\\/]/ },
+          ],
+        },
+      },
+    },
+  },
 });
