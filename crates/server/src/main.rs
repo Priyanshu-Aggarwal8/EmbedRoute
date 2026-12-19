@@ -109,6 +109,7 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .ok()
             .and_then(|v| v.parse::<u64>().ok()),
         api_key: std::env::var("EMBEDROUTE_API_KEY").ok(),
+        admin_key: std::env::var("EMBEDROUTE_ADMIN_KEY").ok(),
         ivf_clusters: std::env::var("EMBEDROUTE_IVF_CLUSTERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok()),
@@ -148,6 +149,18 @@ fn build_verify_embedder(
         force_cpu,
     )
     .map_err(|e| e.to_string())
+}
+
+fn flush_embedder_pipeline_cache(embedder: &BertEmbedder) {
+    if let Some(gpu_ctx) = embedder.gpu_context()
+        && let Err(err) = gpu_ctx.flush_pipeline_cache()
+    {
+        tracing::warn!(
+            error = %err,
+            pipeline_cache_status = gpu_ctx.pipeline_cache_status,
+            "failed to persist wgpu pipeline cache"
+        );
+    }
 }
 
 fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
@@ -191,6 +204,7 @@ fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
         "passed": cos_sim >= min_cos,
     });
     println!("{report}");
+    flush_embedder_pipeline_cache(&target);
     if cos_sim < min_cos {
         return Err(format!(
             "cosine similarity {cos_sim} below threshold {min_cos}"
@@ -275,6 +289,7 @@ fn run_bench(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
             "vec_per_sec": (iters as f64) / total_secs,
         })
     );
+    flush_embedder_pipeline_cache(&embedder);
     Ok(())
 }
 
@@ -302,14 +317,23 @@ fn run_bench_matrix(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
     Ok(())
 }
 
+struct BenchRetrievalArgs {
+    corpus_path: Option<PathBuf>,
+    iters: usize,
+    rerank: RetrievalRerankStrategy,
+    rerank_top_k: usize,
+    include_cpu: bool,
+}
+
 fn parse_bench_retrieval_args(
     args: impl IntoIterator<Item = String>,
-) -> Result<(Option<PathBuf>, usize, RetrievalRerankStrategy, usize), String> {
+) -> Result<BenchRetrievalArgs, String> {
     let mut iter = args.into_iter();
     let mut corpus_path: Option<PathBuf> = None;
     let mut iters: Option<usize> = None;
     let mut rerank = RetrievalRerankStrategy::None;
     let mut rerank_top_k: usize = 20;
+    let mut include_cpu = true;
 
     while let Some(arg) = iter.next() {
         if let Some(val) = arg.strip_prefix("--rerank=") {
@@ -330,6 +354,8 @@ fn parse_bench_retrieval_args(
             rerank_top_k = val
                 .parse::<usize>()
                 .map_err(|_| format!("invalid --rerank-top-k value '{val}'"))?;
+        } else if arg == "--skip-cpu" {
+            include_cpu = false;
         } else if arg.starts_with('-') {
             return Err(format!("unknown bench-retrieval flag '{arg}'"));
         } else if corpus_path.is_none() && iters.is_none() {
@@ -348,24 +374,24 @@ fn parse_bench_retrieval_args(
         }
     }
 
-    Ok((corpus_path, iters.unwrap_or(3), rerank, rerank_top_k))
+    Ok(BenchRetrievalArgs {
+        corpus_path,
+        iters: iters.unwrap_or(3),
+        rerank,
+        rerank_top_k,
+        include_cpu,
+    })
 }
 
-fn run_bench_retrieval(
-    cfg: &ServerConfig,
-    corpus_path: Option<PathBuf>,
-    iters: usize,
-    rerank: RetrievalRerankStrategy,
-    rerank_top_k: usize,
-) -> Result<(), String> {
-    let corpus: RetrievalCorpus = match corpus_path {
+fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(), String> {
+    let corpus: RetrievalCorpus = match args.corpus_path {
         Some(path) => {
             let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
         }
         None => default_retrieval_corpus(),
     };
-    let rerank_top_k = rerank_top_k.clamp(1, corpus.documents.len().max(1));
+    let rerank_top_k = args.rerank_top_k.clamp(1, corpus.documents.len().max(1));
     let spec = ModelEntrySpec {
         id: cfg.model_name.clone(),
         model_path: cfg.model_path.clone(),
@@ -396,9 +422,9 @@ fn run_bench_retrieval(
         &precisions,
         &modes,
         &corpus,
-        iters,
-        true,
-        rerank,
+        args.iters,
+        args.include_cpu,
+        args.rerank,
         rerank_top_k,
     )
     .map_err(|e| e.to_string())?;
@@ -409,8 +435,8 @@ fn run_bench_retrieval(
 
 fn print_usage() {
     println!(
-        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] | --help]\n\
-         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--skip-cpu] | --help]\n\
+         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_API_KEY, EMBEDROUTE_ADMIN_KEY, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
     );
 }
 
@@ -478,8 +504,7 @@ async fn main() {
             return;
         }
         Some("bench-retrieval") => {
-            let (corpus_path, iters, rerank, rerank_top_k) = match parse_bench_retrieval_args(args)
-            {
+            let parsed = match parse_bench_retrieval_args(args) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     tracing::error!(error = %err, "invalid bench-retrieval arguments");
@@ -487,7 +512,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = run_bench_retrieval(&cfg, corpus_path, iters, rerank, rerank_top_k) {
+            if let Err(err) = run_bench_retrieval(&cfg, parsed) {
                 tracing::error!(error = %err, "retrieval benchmark failed");
                 std::process::exit(1);
             }

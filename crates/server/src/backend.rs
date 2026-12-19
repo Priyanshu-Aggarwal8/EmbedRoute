@@ -899,6 +899,65 @@ impl BertEmbedder {
         self.rerank_with_strategy(query, documents, top_n, None)
     }
 
+    pub fn encode_hidden_norm(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batches: Vec<_> = texts
+            .iter()
+            .map(|t| self.tokenizer.encode(t, self.max_seq_len))
+            .collect();
+        let slices: Vec<(&[u32], &[u32])> = batches
+            .iter()
+            .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
+            .collect();
+        let (raw_seqs, _) = self
+            .engine
+            .run_hidden_batch_with_ctx(&slices)
+            .map_err(RouterError::EmbedFailed)?;
+        let dim = self.dim;
+        Ok(raw_seqs
+            .into_iter()
+            .map(|flat| {
+                let mut out = Vec::with_capacity(flat.len());
+                for chunk in flat.chunks_exact(dim) {
+                    out.extend_from_slice(&l2_normalize_cpu(chunk));
+                }
+                out
+            })
+            .collect())
+    }
+
+    pub fn score_maxsim_preencoded(
+        &self,
+        q_toks: &[f32],
+        doc_vecs: &[&[f32]],
+    ) -> Result<Vec<f32>, RouterError> {
+        if doc_vecs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dim = self.dim;
+        let q_len = q_toks.len() / dim;
+        let doc_lens: Vec<usize> = doc_vecs.iter().map(|v| v.len() / dim).collect();
+        let max_doc_len = doc_lens.iter().copied().max().unwrap_or(1).max(1);
+        let mut docs_flat = vec![0.0_f32; doc_vecs.len() * max_doc_len * dim];
+        for (idx, vec) in doc_vecs.iter().enumerate() {
+            let dst = &mut docs_flat[idx * max_doc_len * dim..idx * max_doc_len * dim + vec.len()];
+            dst.copy_from_slice(vec);
+        }
+        let scores = if let Some(ctx) = self.gpu_context() {
+            maxsim_gpu(ctx, q_toks, q_len, &docs_flat, &doc_lens, max_doc_len, dim)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+        } else {
+            maxsim_cpu(q_toks, q_len, &docs_flat, &doc_lens, max_doc_len, dim)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
+        };
+        Ok(scores
+            .into_iter()
+            .map(|s| ((s + 1.0) * 0.5).clamp(0.0, 1.0))
+            .collect())
+    }
+
     pub fn rerank_with_strategy(
         &self,
         query: &str,

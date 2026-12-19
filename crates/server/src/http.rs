@@ -576,10 +576,28 @@ async fn request_context_middleware(
 
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    let is_admin_route = matches!(
+        path.as_str(),
+        "/v1/routes/mutate"
+            | "/v1/routes/reload"
+            | "/v1/routes/replicate"
+            | "/v1/routes/log"
+            | "/v1/models/load"
+            | "/v1/vision/load"
+    ) || (method == "DELETE" && path.starts_with("/v1/models/"));
+    let required_key = if is_admin_route {
+        state
+            .runtime
+            .admin_key
+            .as_deref()
+            .or(state.runtime.api_key.as_deref())
+    } else {
+        state.runtime.api_key.as_deref()
+    };
     if path.starts_with("/v1/")
-        && state.runtime.api_key.is_some()
+        && required_key.is_some()
         && !verify_bearer(
-            state.runtime.api_key.as_deref(),
+            required_key,
             req.headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok()),

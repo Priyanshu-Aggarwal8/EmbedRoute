@@ -20,6 +20,7 @@ use embedroute_core::{
     load_modernbert_from_gguf_file,
 };
 use embedroute_gpu::WeightPrecision;
+use embedroute_router::RouterError;
 pub use embedroute_router::eval::{
     RetrievalRerankStrategy, RetrievalReranker, RetrievalStageReport,
     evaluate_retrieval_corpus_with_reranker,
@@ -404,6 +405,7 @@ pub struct ServerRuntime {
     pub request_timeout: Option<Duration>,
     pub inflight: Option<Arc<Semaphore>>,
     pub api_key: Option<Arc<str>>,
+    pub admin_key: Option<Arc<str>>,
     pub rate_limiter: Option<TokenBucketLimiter>,
     pub cors_origins: Option<Arc<str>>,
     pub replication: Option<ReplicationConfig>,
@@ -418,7 +420,14 @@ impl ServerRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(Arc::from);
-        let replication = ReplicationConfig::from_env(api_key.clone());
+        let admin_key: Option<Arc<str>> = cfg
+            .admin_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from);
+        let replication =
+            ReplicationConfig::from_env(admin_key.clone().or_else(|| api_key.clone()));
         Self {
             request_timeout: cfg
                 .request_timeout_ms
@@ -429,6 +438,7 @@ impl ServerRuntime {
                 .filter(|&cap| cap > 0)
                 .map(|cap| Arc::new(Semaphore::new(cap))),
             api_key,
+            admin_key,
             rate_limiter: cfg
                 .rate_limit_rps
                 .filter(|&r| r > 0.0 && r.is_finite())
@@ -536,6 +546,8 @@ pub struct ServerConfig {
     pub request_timeout_ms: Option<u64>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub admin_key: Option<String>,
     #[serde(default)]
     pub ivf_clusters: Option<usize>,
     #[serde(default)]
@@ -878,6 +890,7 @@ pub fn build_embedder_from_spec(
         max_inflight: None,
         request_timeout_ms: None,
         api_key: None,
+        admin_key: None,
         ivf_clusters: None,
         ivf_nprobe: None,
         models_config_path: None,
@@ -1242,6 +1255,76 @@ pub struct RetrievalBenchmarkReport {
     pub markdown: String,
 }
 
+struct CachedMaxSimReranker<'a> {
+    embedder: &'a backend::BertEmbedder,
+    cache: Mutex<HashMap<String, Vec<f32>>>,
+}
+
+impl<'a> CachedMaxSimReranker<'a> {
+    fn new(embedder: &'a backend::BertEmbedder) -> Self {
+        Self {
+            embedder,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_encode(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, RouterError> {
+        let mut missing_texts: Vec<&str> = Vec::new();
+        {
+            let guard = self.cache.lock().map_err(|_| RouterError::CachePoisoned)?;
+            for &text in texts {
+                if !guard.contains_key(text) && !missing_texts.contains(&text) {
+                    missing_texts.push(text);
+                }
+            }
+        }
+        if !missing_texts.is_empty() {
+            let encoded = self.embedder.encode_hidden_norm(&missing_texts)?;
+            let mut guard = self.cache.lock().map_err(|_| RouterError::CachePoisoned)?;
+            for (text, vec) in missing_texts.into_iter().zip(encoded) {
+                guard.insert(text.to_string(), vec);
+            }
+        }
+        let guard = self.cache.lock().map_err(|_| RouterError::CachePoisoned)?;
+        Ok(texts
+            .iter()
+            .map(|&t| guard.get(t).cloned().unwrap_or_default())
+            .collect())
+    }
+}
+
+impl RetrievalReranker for CachedMaxSimReranker<'_> {
+    fn rerank_candidates(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+        strategy: RetrievalRerankStrategy,
+    ) -> Result<Vec<(usize, f32)>, RouterError> {
+        if strategy != RetrievalRerankStrategy::MaxSim {
+            return self
+                .embedder
+                .rerank_candidates(query, documents, top_k, strategy);
+        }
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_texts = Vec::with_capacity(documents.len() + 1);
+        all_texts.push(query);
+        for d in documents {
+            all_texts.push(d.as_str());
+        }
+        let encoded = self.get_or_encode(&all_texts)?;
+        let q_toks = &encoded[0];
+        let doc_refs: Vec<&[f32]> = encoded[1..].iter().map(Vec::as_slice).collect();
+        let scores = self.embedder.score_maxsim_preencoded(q_toks, &doc_refs)?;
+        let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(top_k);
+        Ok(ranked)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_retrieval_benchmark(
     base: Option<&ServerConfig>,
@@ -1270,9 +1353,15 @@ pub fn run_retrieval_benchmark(
         cpu_spec.force_cpu = Some(true);
         let cpu_emb = build_embedder_from_spec(base, &cpu_spec)?;
         dim = cpu_emb.dim();
-        let cpu_reranker: Option<&dyn RetrievalReranker> = (rerank
-            != RetrievalRerankStrategy::None)
-            .then_some(&*cpu_emb as &dyn RetrievalReranker);
+        let cpu_cached_maxsim = (rerank == RetrievalRerankStrategy::MaxSim)
+            .then(|| CachedMaxSimReranker::new(&cpu_emb));
+        let cpu_reranker: Option<&dyn RetrievalReranker> = match rerank {
+            RetrievalRerankStrategy::None => None,
+            RetrievalRerankStrategy::MaxSim => cpu_cached_maxsim
+                .as_ref()
+                .map(|r| r as &dyn RetrievalReranker),
+            RetrievalRerankStrategy::CrossEncoder => Some(&*cpu_emb as &dyn RetrievalReranker),
+        };
         for &mode in modes {
             let out = evaluate_retrieval_corpus_with_reranker(
                 &*cpu_emb,
@@ -1327,8 +1416,15 @@ pub fn run_retrieval_benchmark(
         };
         dim = emb.dim();
         adapter = emb.adapter_name().to_string();
-        let emb_reranker: Option<&dyn RetrievalReranker> =
-            (rerank != RetrievalRerankStrategy::None).then_some(&*emb as &dyn RetrievalReranker);
+        let emb_cached_maxsim =
+            (rerank == RetrievalRerankStrategy::MaxSim).then(|| CachedMaxSimReranker::new(&emb));
+        let emb_reranker: Option<&dyn RetrievalReranker> = match rerank {
+            RetrievalRerankStrategy::None => None,
+            RetrievalRerankStrategy::MaxSim => emb_cached_maxsim
+                .as_ref()
+                .map(|r| r as &dyn RetrievalReranker),
+            RetrievalRerankStrategy::CrossEncoder => Some(&*emb as &dyn RetrievalReranker),
+        };
         for &mode in modes {
             let out = evaluate_retrieval_corpus_with_reranker(
                 &*emb,

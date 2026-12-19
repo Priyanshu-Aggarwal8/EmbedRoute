@@ -2991,3 +2991,76 @@ async fn mutate_route_rejects_direct_writes_on_follower_replica() {
             .is_some_and(|s| s.contains("http://primary.internal:8080"))
     );
 }
+
+#[tokio::test]
+async fn admin_key_scopes_control_plane_separately_from_api_key() {
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        api_key: Some(Arc::from("data-secret")),
+        admin_key: Some(Arc::from("admin-secret")),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    let embed_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer data-secret")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_ok.status(), StatusCode::OK);
+
+    let mutate_with_data_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer data-secret")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mutate_with_data_key.status(), StatusCode::UNAUTHORIZED);
+
+    let log_with_data_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/routes/log?since_gen=0")
+                .header("authorization", "Bearer data-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_with_data_key.status(), StatusCode::UNAUTHORIZED);
+
+    let mutate_with_admin_key = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer admin-secret")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mutate_with_admin_key.status(), StatusCode::NOT_IMPLEMENTED);
+}

@@ -459,7 +459,33 @@ Observations:
 - `i4_packed` (`55.59 MB`) keeps `dense` `NDCG@10` at `0.905` and dips slightly on `hybrid` (`Recall@10` `0.960` vs `1.000`, `NDCG@10` `0.905` vs `0.923`).
 - Windows process RSS (`process_rss_bytes`) was measured at `155,447,296` bytes (~148 MiB) on `cpu_f32` dense.
 
-Note: `--rerank maxsim` on `100x25` exceeded 300s because `bench-retrieval` currently runs uncached CPU `MaxSim` document-token forward passes across all 3 modes when `include_cpu` is enabled.
+Note: `--rerank maxsim` originally exceeded `300s` due to uncached per-query document-token encoding; adding `CachedMaxSimReranker` and `--skip-cpu` reduced the full 15-row GPU sweep below to `67s` on the same host.
+
+### 3.6 BEIR SciFact with `MaxSim@10` Reranking (`--skip-cpu`, cached token states)
+
+```powershell
+embedroute-server bench-retrieval scifact_100x25.json 1 --rerank maxsim --rerank-top-k 10 --skip-cpu
+```
+
+| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | dR@1 | dNDCG@10 | dMRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gpu | f32 | dense | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.924 | +0.040 | +0.020 | +0.027 | 100.17 | 239.58 | 8.8 | 126.46 | 150.0 |
+| gpu | f32 | ivf(c=4,p=2) | maxsim@10 | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | +0.000 | +0.000 | +0.000 | 33.58 | 45.52 | 29.0 | 126.46 | 156.8 |
+| gpu | f32 | hybrid(a=0.35) | maxsim@10 | 0.900 | 0.960 | 1.000 | 0.948 | 0.932 | +0.080 | +0.024 | +0.034 | 40.74 | 84.26 | 21.0 | 126.46 | 150.0 |
+| gpu | f16_packed | dense | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.924 | +0.040 | +0.020 | +0.027 | 98.52 | 246.15 | 8.8 | 85.96 | 150.0 |
+| gpu | f16_packed | ivf(c=4,p=2) | maxsim@10 | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | +0.000 | +0.000 | +0.000 | 34.06 | 44.50 | 28.3 | 85.96 | 156.8 |
+| gpu | f16_packed | hybrid(a=0.35) | maxsim@10 | 0.900 | 0.960 | 1.000 | 0.948 | 0.932 | +0.080 | +0.024 | +0.034 | 38.22 | 88.89 | 22.1 | 85.96 | 150.0 |
+| gpu | f16_hw | dense | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.924 | +0.040 | +0.020 | +0.027 | 81.73 | 187.40 | 10.5 | 85.96 | 150.0 |
+| gpu | f16_hw | ivf(c=4,p=2) | maxsim@10 | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | +0.000 | +0.000 | +0.000 | 33.25 | 40.12 | 29.0 | 85.96 | 156.8 |
+| gpu | f16_hw | hybrid(a=0.35) | maxsim@10 | 0.900 | 0.960 | 1.000 | 0.948 | 0.932 | +0.080 | +0.024 | +0.034 | 43.35 | 67.52 | 22.8 | 85.96 | 150.0 |
+| gpu | i8_packed | dense | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.924 | +0.040 | +0.020 | +0.027 | 96.20 | 244.72 | 8.6 | 65.71 | 150.0 |
+| gpu | i8_packed | ivf(c=4,p=2) | maxsim@10 | 0.860 | 0.880 | 0.880 | 0.880 | 0.885 | +0.000 | +0.000 | +0.000 | 33.40 | 37.04 | 30.3 | 65.71 | 156.8 |
+| gpu | i8_packed | hybrid(a=0.35) | maxsim@10 | 0.900 | 0.960 | 1.000 | 0.948 | 0.932 | +0.080 | +0.024 | +0.034 | 38.00 | 88.96 | 22.5 | 65.71 | 150.0 |
+| gpu | i4_packed | dense | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.923 | +0.040 | +0.015 | +0.020 | 96.90 | 244.06 | 8.3 | 55.59 | 150.0 |
+| gpu | i4_packed | ivf(c=4,p=2) | maxsim@10 | 0.900 | 0.920 | 0.920 | 0.920 | 0.924 | +0.040 | +0.015 | +0.020 | 33.58 | 41.83 | 28.9 | 55.59 | 156.8 |
+| gpu | i4_packed | hybrid(a=0.35) | maxsim@10 | 0.900 | 0.920 | 0.960 | 0.933 | 0.929 | +0.080 | +0.028 | +0.039 | 35.03 | 63.59 | 25.6 | 55.59 | 150.0 |
+
+Note on stage1 vs stage2 latency: `dense` runs first in each precision sweep and pays the one-time `CachedMaxSimReranker` encoding for candidate documents (`~82–100 ms` p50); `ivf` and `hybrid` reuse cached token vectors (`~33–43 ms` p50). `peak_vram_estimate_bytes` for `f32` was `321,644,948` bytes (`132,605,952` weights + `189,038,996` scratch).
 
 ## 4. Pending Bare-Metal Vendor Captures
 

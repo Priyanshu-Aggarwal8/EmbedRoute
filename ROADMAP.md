@@ -28,15 +28,12 @@
   - Optional reranking stage with deltas in `bench-retrieval`, dependency-free `examples/convert_beir_corpus.py` BEIR/MTEB converter (`--self-test` exit `0`), consolidated benchmarks + live GPU monitor, Studio `Compute Matrix | Retrieval Quality` segmented view, and `GET /v1/routes/state` + Route State inspector.
 - **`v5.3.0` (Unreleased on `main` — CRC32 WAL Durability, Incremental Deltas & Pipeline Cache):**
   - CRC32 WAL and compaction replacing per-mutation route snapshot rewrites, deterministic WAL/snapshot crash fault-injection test suite, incremental route embedding with IVF/BM25 deltas and tombstone GC, and on-disk `wgpu` `PipelineCache` persistence with fallback.
-- **`v6.0.0` (Unreleased on `main` — Qdrant RAG Showcase & CI/Doc Hardening):**
-  - Self-contained Qdrant RAG showcase (`examples/rag_showcase/rag_demo.py`, `--dry-run` exit `0`), `cargo doc --no-deps --workspace` (exit `0` locally, including with `RUSTDOCFLAGS="-D warnings"`) across `embedroute-core`, `embedroute-gpu`, `embedroute-router`, `embedroute-server`, and `embedroute-benches`, and CI drift checks in `.github/workflows/ci.yml` (`cargo doc` + Python example checks).
-
-## Pending External Verification (Before Tagging `v6.0.0`)
-- **GitHub Actions CI Matrix on `main`:** Verified **green** on `48e9213` (run `50501233666`): `clippy-and-naga`, `frontend-check`, `test-vulkan-lavapipe`, `test-macos-metal`, and `test-windows-dx12` all passed.
-- **Clean-Room `crates.io` Install (`6.0.0`):** `5.1.0` is live on `crates.io`; publishing and clean-room verifying `6.0.0` is **pending** release tag + local `cargo login` (or Trusted Publishing OIDC).
-- **Live `docs.rs` Build Logs:** Remote `docs.rs` builds for `6.0.0` are **pending** publish (local `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` passed with exit `0`).
+- **`v6.0.0` (Qdrant RAG Showcase, Live Telemetry, DX12 Parity & `crates.io`/`docs.rs` Live):**
+  - Self-contained Qdrant RAG showcase (`examples/rag_showcase/rag_demo.py`, `--dry-run` exit `0`), `cargo doc --no-deps --workspace` (exit `0` with `RUSTDOCFLAGS="-D warnings"`), CI drift checks in `.github/workflows/ci.yml`, Vite code-splitting (`index-*.js` `61.77 kB` / `18.43 kB` gzip), `POST /v1/routes/mutate` follower write guard (`409 Conflict`), and `PipelineCache` verified (`2098 ms` disabled → `1778 ms` miss → `1402 ms` warm hit on MX450 Vulkan).
+  - Verified live: GitHub Actions CI run `50502252592` (`3333eb1`, all 5 jobs green with Node 24 actions), Release Binaries + multi-arch GHCR run `50502910109` (`success`), all 4 crates published to `crates.io` at `6.0.0` with clean-room `cargo install embedroute-server --version 6.0.0 --locked` passing, and all 4 `docs.rs` `6.0.0` builds returning `HTTP 200`.
 
 ## Deferred & Future Enhancements (`v6.x` & Ecosystem)
-- **`crates.io` `6.0.0` Publish & Trusted Publishing (OIDC):** Automate `crates.io` publishing on `v*` tags via GitHub Actions OIDC instead of manual API tokens.
-- **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal).
+- **Automated `crates.io` Trusted Publishing (OIDC):** Enable Trusted Publishing on `crates.io` settings to switch from `.env.local` tokens to `.github/workflows/publish-crates.yml`.
+- **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal) via the capture protocol in `BENCHMARKS.md`.
 - **Distributed Leader Election:** Current replicated control plane enforces single-writer follower guards (`409 Conflict` on direct follower `POST /v1/routes/mutate`) with manual primary selection; automatic failover remains future work.
+- **Full-Scale BEIR/MTEB Corpus Runs:** Expand beyond the `100×25` BEIR `SciFact` capture to full `SciFact` (`5,183` docs), `NFCorpus`, and `FiQA`.
