@@ -2033,6 +2033,122 @@ impl RouteStore {
             .collect())
     }
 
+    pub fn snapshot(&self) -> Result<RouteStateSnapshot, RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        Ok(RouteStateSnapshot {
+            generation: guard.active_generation,
+            tombstone_gc_watermark: guard.tombstone_gc_watermark,
+            records: guard.records.clone(),
+        })
+    }
+
+    pub fn replay_since(&self, since_gen: Generation) -> Result<Vec<RouteMutation>, RouterError> {
+        let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        let wal_entries = match &self.wal {
+            Some(wal) => wal.replay_since(since_gen)?,
+            None => Vec::new(),
+        };
+        let mut missing: Vec<RouteMutation> = guard
+            .records
+            .iter()
+            .filter(|(name, rec)| {
+                rec.generation() > since_gen
+                    && !wal_entries
+                        .iter()
+                        .any(|m| m.name() == name.as_str() && m.generation() == rec.generation())
+            })
+            .map(|(name, rec)| match rec {
+                RouteRecord::Active { generation, route } => RouteMutation::Upsert {
+                    generation: *generation,
+                    route: route.clone(),
+                },
+                RouteRecord::Tombstone { generation } => RouteMutation::Delete {
+                    generation: *generation,
+                    name: name.clone(),
+                },
+            })
+            .collect();
+        missing.sort_by(|a, b| {
+            a.generation()
+                .cmp(&b.generation())
+                .then_with(|| a.name().cmp(b.name()))
+        });
+        missing.extend(wal_entries);
+        Ok(missing)
+    }
+
+    pub fn apply_batch(
+        &self,
+        mutations: Vec<RouteMutation>,
+    ) -> Result<Vec<MutationOutcome>, RouterError> {
+        let mut outcomes = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            outcomes.push(self.apply(mutation)?);
+        }
+        Ok(outcomes)
+    }
+
+    pub fn replace_from_snapshot(&self, snapshot: RouteStateSnapshot) -> Result<(), RouterError> {
+        let mut guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
+        let should_advance = snapshot.generation >= guard.active_generation
+            || snapshot.tombstone_gc_watermark > guard.tombstone_gc_watermark;
+        if !should_advance {
+            return Ok(());
+        }
+        let next_watermark = guard
+            .tombstone_gc_watermark
+            .max(snapshot.tombstone_gc_watermark);
+        let next_gen = guard.active_generation.max(snapshot.generation);
+        let mut next_records = snapshot.records;
+        if snapshot.generation < guard.active_generation {
+            for (name, rec) in &guard.records {
+                if rec.generation() > next_watermark {
+                    let keep_local = next_records
+                        .get(name)
+                        .is_none_or(|snap_rec| rec.generation() > snap_rec.generation());
+                    if keep_local {
+                        next_records.insert(name.clone(), rec.clone());
+                    }
+                }
+            }
+        }
+        next_records.retain(|_, record| match record {
+            RouteRecord::Tombstone { generation } => *generation > next_watermark,
+            RouteRecord::Active { .. } => true,
+        });
+        let (next_router, _) = build_router_from_records(
+            self.embedder.clone(),
+            &self.config,
+            self.semantic_cache,
+            self.scorer_factory.as_ref(),
+            &next_records,
+        )?;
+        if let Some(path) = &self.state_path {
+            persist_route_state_with_hook(
+                path,
+                next_gen,
+                next_watermark,
+                &next_records,
+                self.fault_hook.as_ref(),
+            )?;
+            if let Some(wal) = &self.wal {
+                wal.truncate()?;
+            }
+        }
+        let mut router_guard = self
+            .router
+            .write()
+            .map_err(|_| RouterError::CachePoisoned)?;
+        *router_guard = Arc::new(next_router);
+        drop(router_guard);
+        guard.records = next_records;
+        guard.active_generation = next_gen;
+        guard.tombstone_gc_watermark = next_watermark;
+        guard.wal_entries_since_compact = 0;
+        self.active_gen.store(next_gen.0, Ordering::Release);
+        Ok(())
+    }
+
     pub fn snapshot_summary(&self) -> Result<RouteStateSummary, RouterError> {
         let guard = self.state.lock().map_err(|_| RouterError::CachePoisoned)?;
         let mut active_count = 0_usize;

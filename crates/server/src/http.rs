@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use embedroute_core::{SamplingParams, max_abs_diff};
 use embedroute_router::{
-    RouteDecision, RouteMutation, RouteStateSummary, RouteStore, TextEmbedder,
+    RouteDecision, RouteMutation, RouteStateSnapshot, RouteStateSummary, RouteStore, TextEmbedder,
 };
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
@@ -446,6 +446,8 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/routes/reload", post(reload_routes))
         .route("/v1/routes/mutate", post(mutate_route))
         .route("/v1/routes/state", get(route_state))
+        .route("/v1/routes/log", get(route_log))
+        .route("/v1/routes/replicate", post(replicate_routes))
         .fallback(get(studio_spa_fallback))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -956,6 +958,174 @@ async fn route_state(
     route_state_from_store(state.route_store.as_deref())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RouteLogQuery {
+    #[serde(default)]
+    pub since_gen: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteLogResponse {
+    pub active_generation: crate::Generation,
+    pub tombstone_gc_watermark: crate::Generation,
+    pub entries: Vec<RouteMutation>,
+    pub snapshot: Option<RouteStateSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicateRoutesRequest {
+    pub mutations: Vec<RouteMutation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicateRoutesResponse {
+    pub outcomes: Vec<crate::MutationOutcome>,
+    pub active_generation: crate::Generation,
+}
+
+async fn route_log(
+    State(state): State<AppState>,
+    Query(query): Query<RouteLogQuery>,
+) -> Response {
+    let Some(store) = state.route_store.clone() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorBody {
+                error: "route replication log requires a configured RouteStore".to_string(),
+            }),
+        )
+            .into_response();
+    };
+    let since = crate::Generation(query.since_gen);
+    let result = tokio::task::spawn_blocking(move || {
+        let watermark = store.tombstone_gc_watermark()?;
+        if since < watermark {
+            let snapshot = store.snapshot()?;
+            return Ok::<_, crate::ServerError>((StatusCode::GONE, RouteLogResponse {
+                active_generation: snapshot.generation,
+                tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
+                entries: Vec::new(),
+                snapshot: Some(snapshot),
+            }));
+        }
+        let entries = store.replay_since(since)?;
+        let wm_after = store.tombstone_gc_watermark()?;
+        if since < wm_after {
+            let snapshot = store.snapshot()?;
+            return Ok((StatusCode::GONE, RouteLogResponse {
+                active_generation: snapshot.generation,
+                tombstone_gc_watermark: snapshot.tombstone_gc_watermark,
+                entries: Vec::new(),
+                snapshot: Some(snapshot),
+            }));
+        }
+        let active_generation = store.active_generation()?;
+        Ok((
+            StatusCode::OK,
+            RouteLogResponse {
+                active_generation,
+                tombstone_gc_watermark: wm_after,
+                entries,
+                snapshot: None,
+            },
+        ))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((status, payload))) => (status, Json(payload)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: err.to_string(),
+            }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: err.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn replicate_routes(
+    State(state): State<AppState>,
+    Json(req): Json<ReplicateRoutesRequest>,
+) -> Result<Json<ReplicateRoutesResponse>, (StatusCode, Json<ErrorBody>)> {
+    let accepted_at = std::time::Instant::now();
+    let Some(store) = state.route_store.clone() else {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorBody {
+                error: "route replication requires a configured RouteStore".to_string(),
+            }),
+        ));
+    };
+    let router_handle = state.router.clone();
+    let (outcomes, active_generation) = tokio::task::spawn_blocking(move || {
+        let outcomes = store.apply_batch(req.mutations)?;
+        let any_applied = outcomes.iter().any(|o| o.applied);
+        let store_gen = store.active_generation()?;
+        let active_gen = if any_applied {
+            let next = store.current_router()?;
+            let (_, swapped_gen) = router_handle.swap_if_at_least(store_gen.0, next)?;
+            crate::Generation(swapped_gen)
+        } else {
+            store_gen
+        };
+        Ok::<_, crate::ServerError>((outcomes, active_gen))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+
+    let applied_count = outcomes.iter().filter(|o| o.applied).count();
+    let latency_ms = accepted_at.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        endpoint = "/v1/routes/replicate",
+        received = outcomes.len(),
+        applied = applied_count,
+        active_generation = active_generation.0,
+        latency_ms,
+        "processed replicated route batch"
+    );
+    state.tasks.record(
+        "routes_replicate",
+        state.embedder.model_name(),
+        state.embedder.precision_kind(),
+        200,
+        latency_ms,
+        format!(
+            "received={}, applied={}, active_gen={}",
+            outcomes.len(),
+            applied_count,
+            active_generation.0
+        ),
+    );
+
+    Ok(Json(ReplicateRoutesResponse {
+        outcomes,
+        active_generation,
+    }))
+}
+
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
     let data = state
         .registry
@@ -1083,6 +1253,7 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     let vision_loaded = state.vision_registry.details().len();
     let tasks_recorded = state.tasks.list().len();
     let rate_limit_enabled = usize::from(state.runtime.rate_limiter.is_some());
+    let replication_lag = state.runtime.replication_lag_generations();
     let body = format!(
         "# TYPE embedroute_router_requests_total counter\n\
          embedroute_router_requests_total {}\n\
@@ -1113,7 +1284,9 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          # TYPE embedroute_tasks_recorded gauge\n\
          embedroute_tasks_recorded {}\n\
          # TYPE embedroute_rate_limit_enabled gauge\n\
-         embedroute_rate_limit_enabled {}\n",
+         embedroute_rate_limit_enabled {}\n\
+         # TYPE embedroute_replication_lag_generations gauge\n\
+         embedroute_replication_lag_generations {}\n",
         r.total_requests,
         r.l1_hits,
         r.l1_5_hits,
@@ -1129,6 +1302,7 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         vision_loaded,
         tasks_recorded,
         rate_limit_enabled,
+        replication_lag,
     );
     (
         [(
