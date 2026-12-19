@@ -16,7 +16,7 @@ impl CompiledKernel {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache: ctx.pipeline_cache.as_ref(),
             });
         let layout = pipeline.get_bind_group_layout(0);
         Self { pipeline, layout }

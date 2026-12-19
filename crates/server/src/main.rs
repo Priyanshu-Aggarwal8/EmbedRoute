@@ -503,10 +503,28 @@ async fn main() {
         }
     }
 
+    let init_start = Instant::now();
     let (router, embedder) = load_server_components_auto(&cfg).unwrap_or_else(|e| {
         tracing::error!(error = %e, "failed to load model or routes");
         std::process::exit(1);
     });
+    let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
+    if let Some(gpu_ctx) = embedder.gpu_context() {
+        if let Err(err) = gpu_ctx.flush_pipeline_cache() {
+            tracing::warn!(
+                error = %err,
+                pipeline_cache_status = gpu_ctx.pipeline_cache_status,
+                init_ms,
+                "failed to persist wgpu pipeline cache"
+            );
+        } else {
+            tracing::info!(
+                pipeline_cache_status = gpu_ctx.pipeline_cache_status,
+                init_ms,
+                "initialized model with pipeline cache status"
+            );
+        }
+    }
 
     let http_addr: SocketAddr = cfg.http_addr.parse().expect("valid HTTP address");
     let grpc_addr: SocketAddr = cfg.grpc_addr.parse().expect("valid gRPC address");
