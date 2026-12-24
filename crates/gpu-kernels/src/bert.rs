@@ -86,7 +86,7 @@ pub(crate) struct PoolParams {
     pub skip_l2_norm: u32,
 }
 
-const MAX_CHUNK_TOKENS: usize = 8192;
+const MAX_CHUNK_TOKENS: usize = 2048;
 pub(crate) const MAX_WG_1D: u32 = 65_535;
 
 pub(crate) struct VarlenBatch {

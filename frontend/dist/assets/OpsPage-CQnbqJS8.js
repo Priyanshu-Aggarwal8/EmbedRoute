@@ -1,4 +1,4 @@
-import{n as e}from"./rolldown-runtime-Dl_DZoUm.js";import{B as t,H as n}from"./vendor-mui-X67nnQ9Z.js";import{F as r,L as i,et as a,f as o,g as s,l as c,mt as l,n as u,p as d,s as f,t as p,ut as m,v as h}from"./index-BLhPQHRq.js";import{t as g}from"./CodeBlock-DcBl3w3o.js";import{t as _}from"./EmptyState-DFSJcyLC.js";var v=e(n(),1),y=t(),b=`{
+import{n as e}from"./rolldown-runtime-Dl_DZoUm.js";import{B as t,H as n}from"./vendor-mui-X67nnQ9Z.js";import{F as r,L as i,et as a,f as o,g as s,l as c,mt as l,n as u,p as d,s as f,t as p,ut as m,v as h}from"./index-Csduf0DA.js";import{t as g}from"./CodeBlock-XiY4-ETi.js";import{t as _}from"./EmptyState-DFSJcyLC.js";var v=e(n(),1),y=t(),b=`{
   "upstreams": {
     "vllm-primary": {
       "base_url": "http://127.0.0.1:8000",

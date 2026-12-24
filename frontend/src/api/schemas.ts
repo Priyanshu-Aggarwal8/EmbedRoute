@@ -237,7 +237,12 @@ export const BenchmarkReportSchema = z.object({
 });
 export type BenchmarkReport = z.infer<typeof BenchmarkReportSchema>;
 
-export const RetrievalRerankStrategySchema = z.enum(['none', 'cross_encoder', 'maxsim']);
+export const RetrievalRerankStrategySchema = z.enum([
+  'none',
+  'cross_encoder',
+  'maxsim',
+  'max_sim',
+]);
 export type RetrievalRerankStrategy = z.infer<typeof RetrievalRerankStrategySchema>;
 
 export const RetrievalQualityMetricsSchema = z.object({

@@ -104,7 +104,7 @@ function deltaTone(value: number): 'ok' | 'err' | 'neutral' {
 
 function rerankLabel(strategy: RetrievalRerankStrategy | undefined): string {
   if (strategy === 'cross_encoder') return 'Cross-Encoder';
-  if (strategy === 'maxsim') return 'ColBERT MaxSim';
+  if (strategy === 'maxsim' || strategy === 'max_sim') return 'ColBERT MaxSim';
   return 'None';
 }
 

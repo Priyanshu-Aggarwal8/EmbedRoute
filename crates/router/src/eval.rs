@@ -63,6 +63,7 @@ pub enum RetrievalRerankStrategy {
     #[default]
     None,
     CrossEncoder,
+    #[serde(alias = "maxsim")]
     MaxSim,
 }
 
