@@ -10,7 +10,7 @@ use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, U32PairParams, WeightPrecision, concat_qkv_weights,
     select_matmul_shader, select_varlen_attention_shader, upload_linear_and_bias,
 };
-use crate::kernels::argmax::ArgmaxParams;
+use crate::kernels::argmax::{ArgmaxParams, RowSampleConfig};
 use crate::kernels::attention::AttentionParams;
 use crate::kernels::paged_attention::{PagedAttentionParams, ReshapeAndCacheParams};
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
@@ -31,8 +31,11 @@ struct DecoderKernels {
     attention_varlen: CompiledKernel,
     reshape_and_cache: CompiledKernel,
     attention_paged: CompiledKernel,
+    attention_paged_splitk: Option<CompiledKernel>,
+    attention_paged_splitk_reduce: Option<CompiledKernel>,
     swiglu: CompiledKernel,
     argmax_vocab: CompiledKernel,
+    sample_gumbel: CompiledKernel,
 }
 
 impl DecoderKernels {
@@ -80,6 +83,20 @@ impl DecoderKernels {
             ),
             reshape_and_cache: CompiledKernel::new(ctx, "dec-reshape-and-cache", reshape_shader),
             attention_paged: CompiledKernel::new(ctx, "dec-attn-paged", paged_shader),
+            attention_paged_splitk: (kv_precision == KvCachePrecision::F32).then(|| {
+                CompiledKernel::new(
+                    ctx,
+                    "dec-attn-paged-splitk",
+                    wgpu::include_wgsl!("shaders/attention_paged_splitk.wgsl"),
+                )
+            }),
+            attention_paged_splitk_reduce: (kv_precision == KvCachePrecision::F32).then(|| {
+                CompiledKernel::new(
+                    ctx,
+                    "dec-attn-paged-splitk-reduce",
+                    wgpu::include_wgsl!("shaders/attention_paged_splitk_reduce.wgsl"),
+                )
+            }),
             swiglu: CompiledKernel::new(
                 ctx,
                 "dec-swiglu",
@@ -89,6 +106,11 @@ impl DecoderKernels {
                 ctx,
                 "dec-argmax-vocab",
                 wgpu::include_wgsl!("shaders/argmax_vocab.wgsl"),
+            ),
+            sample_gumbel: CompiledKernel::new(
+                ctx,
+                "dec-sample-gumbel",
+                wgpu::include_wgsl!("shaders/sample_gumbel.wgsl"),
             ),
         }
     }
@@ -105,6 +127,8 @@ struct DecoderLayerBindGroups {
     reshape_and_cache: wgpu::BindGroup,
     attn_varlen: wgpu::BindGroup,
     attn_paged: wgpu::BindGroup,
+    attn_splitk: Option<wgpu::BindGroup>,
+    attn_splitk_reduce: Option<wgpu::BindGroup>,
     attn_o: wgpu::BindGroup,
     attn_res_ffn_norm: wgpu::BindGroup,
     ffn_gate: wgpu::BindGroup,
@@ -114,16 +138,54 @@ struct DecoderLayerBindGroups {
     ffn_res_next_norm: wgpu::BindGroup,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RowSampleMode {
+    Argmax,
+    GumbelTemp { inv_temp: f32, seed: u32, step: u32 },
+    HostLogits,
+}
+
+impl RowSampleMode {
+    fn from_bool(use_argmax: bool) -> Self {
+        if use_argmax {
+            Self::Argmax
+        } else {
+            Self::HostLogits
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RowOutput {
     Argmax(u32),
     Logits(Vec<f32>),
 }
 
+#[derive(Debug, Clone)]
+pub enum BatchSlotFailure {
+    OutOfPages(String),
+    Fatal(String),
+}
+
+impl BatchSlotFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::OutOfPages(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KvPoolStats {
+    pub used_pages: usize,
+    pub total_pages: usize,
+    pub cached_prefixes: usize,
+}
+
 #[derive(Debug)]
 pub struct BatchStepOutcome {
     pub outputs: Vec<(usize, RowOutput)>,
-    pub failed: Vec<(usize, String)>,
+    pub failed: Vec<(usize, BatchSlotFailure)>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +213,8 @@ pub(crate) struct DecoderSessionState {
     max_seq_len: usize,
     max_blocks: usize,
     max_decode_batch: usize,
+    splitk_min_ctx: usize,
+    splitk_splits: u32,
     ids_buf: wgpu::Buffer,
     pos_buf: wgpu::Buffer,
     seq_idx_buf: wgpu::Buffer,
@@ -175,13 +239,16 @@ pub(crate) struct DecoderSessionState {
     reshape_params: wgpu::Buffer,
     attn_varlen_params: wgpu::Buffer,
     attn_paged_params: wgpu::Buffer,
+    attn_splitk_params: wgpu::Buffer,
     swiglu_params: wgpu::Buffer,
     argmax_params: wgpu::Buffer,
+    sample_row_configs_buf: wgpu::Buffer,
     embed_bg: wgpu::BindGroup,
     init_norm_bg: wgpu::BindGroup,
     layer_bgs: Vec<DecoderLayerBindGroups>,
     lm_head_bg: wgpu::BindGroup,
     argmax_bg: wgpu::BindGroup,
+    sample_gumbel_bg: wgpu::BindGroup,
 }
 
 impl DecoderSessionState {
@@ -193,20 +260,58 @@ impl DecoderSessionState {
         let cfg = &decoder.config;
         let max_seq_len = cfg.max_seq_len.min(max_context_limit).max(1);
         let max_blocks = max_seq_len.div_ceil(KV_PAGE_SIZE).max(1);
-        let num_pages = (max_blocks * 4).max(16);
         let hidden = cfg.hidden_size;
         let kv_heads = cfg.effective_kv_heads();
         let head_dim = hidden / cfg.num_attention_heads;
         let kv_hidden = kv_heads * head_dim;
         let inter = cfg.intermediate_size;
         let vocab = cfg.vocab_size;
-        let max_decode_batch = ((32 * 1024 * 1024) / (vocab * 4).max(1)).clamp(1, 16);
-
-        let alloc = PagedBlockAllocator::new(num_pages)?;
         let cache_words_per_head_tok = match decoder.kv_precision {
             KvCachePrecision::F32 => head_dim,
             KvCachePrecision::F16 => head_dim / 2,
         };
+        let bytes_per_page_all_layers = (2
+            * decoder.layers.len().max(1)
+            * kv_heads
+            * KV_PAGE_SIZE
+            * cache_words_per_head_tok
+            * 4) as u64;
+        let default_pages = (max_blocks * 4).max(16);
+        let num_pages = if let Some(explicit) = std::env::var("EMBEDROUTE_KV_MAX_PAGES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            explicit.max(max_blocks)
+        } else if let Some(vram_mb) = std::env::var("EMBEDROUTE_KV_VRAM_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+        {
+            let budget_bytes = vram_mb.saturating_mul(1024 * 1024);
+            ((budget_bytes / bytes_per_page_all_layers.max(1)) as usize).max(max_blocks)
+        } else {
+            default_pages
+        };
+        let budget_batch = ((32 * 1024 * 1024) / (vocab * 4).max(1)).clamp(1, 16);
+        let max_decode_batch = std::env::var("EMBEDROUTE_MAX_DECODE_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(budget_batch, |n| n.min(budget_batch).max(1));
+        let splitk_min_ctx = std::env::var("EMBEDROUTE_SPLITK_MIN_CTX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(256);
+        let splitk_splits = std::env::var("EMBEDROUTE_SPLITK_SPLITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(4)
+            .clamp(1, 8);
+
+        let alloc = PagedBlockAllocator::new(num_pages)?;
         let cache_bytes =
             (num_pages * kv_heads * KV_PAGE_SIZE * cache_words_per_head_tok * 4) as u64;
         let kv_caches: Vec<LayerKvBuffers> = (0..decoder.layers.len())
@@ -254,6 +359,25 @@ impl DecoderSessionState {
         let logits_staging = buffer::staging_read_buffer(ctx, "dec-logits-stage", logits_bytes);
         let argmax_ids_buf = buffer::storage_rw_buffer(ctx, "dec-argmax", argmax_bytes);
         let argmax_staging = buffer::staging_read_buffer(ctx, "dec-argmax-stage", argmax_bytes);
+        let sample_row_configs_buf = buffer::storage_dst_buffer(
+            ctx,
+            "dec-sample-cfg",
+            (max_decode_batch * std::mem::size_of::<RowSampleConfig>()) as u64,
+        );
+        let splitk_slots = max_decode_batch * cfg.num_attention_heads * splitk_splits as usize;
+        let splitk_partial_out = (decoder.kv_precision == KvCachePrecision::F32).then(|| {
+            buffer::storage_rw_buffer(
+                ctx,
+                "dec-splitk-partial",
+                (splitk_slots * head_dim * 4).max(4) as u64,
+            )
+        });
+        let splitk_m = (decoder.kv_precision == KvCachePrecision::F32).then(|| {
+            buffer::storage_rw_buffer(ctx, "dec-splitk-m", (splitk_slots * 4).max(4) as u64)
+        });
+        let splitk_l = (decoder.kv_precision == KvCachePrecision::F32).then(|| {
+            buffer::storage_rw_buffer(ctx, "dec-splitk-l", (splitk_slots * 4).max(4) as u64)
+        });
 
         let zero_pair = U32PairParams {
             a: 0,
@@ -331,6 +455,20 @@ impl DecoderSessionState {
                 page_size: KV_PAGE_SIZE as u32,
                 num_kv_heads: 0,
                 _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        );
+        let attn_splitk_params = buffer::uniform_buffer(
+            ctx,
+            "dec-attn-skp",
+            &PagedAttentionParams {
+                num_heads: 0,
+                head_dim: 0,
+                max_blocks_per_seq: max_blocks as u32,
+                page_size: KV_PAGE_SIZE as u32,
+                num_kv_heads: 0,
+                _pad0: splitk_splits,
                 _pad1: 0,
                 _pad2: 0,
             },
@@ -434,6 +572,42 @@ impl DecoderSessionState {
                             &attn_buf,
                         ],
                     ),
+                    attn_splitk: match (
+                        decoder.kernels.attention_paged_splitk.as_ref(),
+                        splitk_partial_out.as_ref(),
+                        splitk_m.as_ref(),
+                        splitk_l.as_ref(),
+                    ) {
+                        (Some(k), Some(po), Some(sm), Some(sl)) => Some(k.bind(
+                            ctx,
+                            "dec-attn-splitk",
+                            &[
+                                &attn_splitk_params,
+                                &q_rot,
+                                &kv.k_cache,
+                                &kv.v_cache,
+                                &block_table_buf,
+                                &context_len_buf,
+                                po,
+                                sm,
+                                sl,
+                            ],
+                        )),
+                        _ => None,
+                    },
+                    attn_splitk_reduce: match (
+                        decoder.kernels.attention_paged_splitk_reduce.as_ref(),
+                        splitk_partial_out.as_ref(),
+                        splitk_m.as_ref(),
+                        splitk_l.as_ref(),
+                    ) {
+                        (Some(k), Some(po), Some(sm), Some(sl)) => Some(k.bind(
+                            ctx,
+                            "dec-attn-splitk-reduce",
+                            &[&attn_splitk_params, po, sm, sl, &attn_buf],
+                        )),
+                        _ => None,
+                    },
                     attn_o: decoder.kernels.matmul_bias.bind(
                         ctx,
                         "dec-attn-o",
@@ -515,6 +689,16 @@ impl DecoderSessionState {
             "dec-argmax",
             &[&argmax_params, &logits_buf, &argmax_ids_buf],
         );
+        let sample_gumbel_bg = decoder.kernels.sample_gumbel.bind(
+            ctx,
+            "dec-sample-gumbel",
+            &[
+                &argmax_params,
+                &logits_buf,
+                &sample_row_configs_buf,
+                &argmax_ids_buf,
+            ],
+        );
 
         let kv_cache_bytes: u64 = kv_caches
             .iter()
@@ -556,12 +740,19 @@ impl DecoderSessionState {
             &reshape_params,
             &attn_varlen_params,
             &attn_paged_params,
+            &attn_splitk_params,
             &swiglu_params,
             &argmax_params,
+            &sample_row_configs_buf,
         ]
         .into_iter()
         .map(wgpu::Buffer::size)
-        .fold(0_u64, u64::saturating_add);
+        .fold(0_u64, u64::saturating_add)
+        .saturating_add(
+            splitk_partial_out.as_ref().map_or(0, wgpu::Buffer::size)
+                + splitk_m.as_ref().map_or(0, wgpu::Buffer::size)
+                + splitk_l.as_ref().map_or(0, wgpu::Buffer::size),
+        );
 
         Ok(Self {
             alloc,
@@ -573,6 +764,8 @@ impl DecoderSessionState {
             max_seq_len,
             max_blocks,
             max_decode_batch,
+            splitk_min_ctx,
+            splitk_splits,
             ids_buf,
             pos_buf,
             seq_idx_buf,
@@ -597,13 +790,16 @@ impl DecoderSessionState {
             reshape_params,
             attn_varlen_params,
             attn_paged_params,
+            attn_splitk_params,
             swiglu_params,
             argmax_params,
+            sample_row_configs_buf,
             embed_bg,
             init_norm_bg,
             layer_bgs,
             lm_head_bg,
             argmax_bg,
+            sample_gumbel_bg,
         })
     }
 
@@ -618,6 +814,8 @@ impl DecoderSessionState {
             max_seq_len: 1,
             max_blocks: 1,
             max_decode_batch: 1,
+            splitk_min_ctx: 256,
+            splitk_splits: 1,
             ids_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
             pos_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
             seq_idx_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
@@ -642,13 +840,16 @@ impl DecoderSessionState {
             reshape_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
             attn_varlen_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
             attn_paged_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
+            attn_splitk_params: buffer::storage_dst_buffer(ctx, "dec-init", 32),
             swiglu_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
             argmax_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            sample_row_configs_buf: buffer::storage_dst_buffer(ctx, "dec-init", 16),
             embed_bg: buffer_dummy_bg(ctx),
             init_norm_bg: buffer_dummy_bg(ctx),
             layer_bgs: Vec::new(),
             lm_head_bg: buffer_dummy_bg(ctx),
             argmax_bg: buffer_dummy_bg(ctx),
+            sample_gumbel_bg: buffer_dummy_bg(ctx),
         })
     }
 }
@@ -836,6 +1037,17 @@ impl GpuCausalDecoder {
         Ok(session.prefix_cache.len())
     }
 
+    pub fn kv_pool_stats(&self) -> Result<KvPoolStats, GpuError> {
+        let session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
+        let total = session.alloc.total_pages();
+        let free = session.alloc.free_pages();
+        Ok(KvPoolStats {
+            used_pages: total.saturating_sub(free),
+            total_pages: total,
+            cached_prefixes: session.prefix_cache.len(),
+        })
+    }
+
     pub fn max_context_len(&self) -> Result<usize, GpuError> {
         let session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         Ok(session.max_seq_len)
@@ -906,7 +1118,15 @@ impl GpuCausalDecoder {
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, prompt_ids.len())?.to_vec();
-        let res = self.run_prefill_step(ctx, s, prompt_ids, &table, 1, true, &[false]);
+        let res = self.run_prefill_step(
+            ctx,
+            s,
+            prompt_ids,
+            &table,
+            1,
+            true,
+            &[RowSampleMode::HostLogits],
+        );
         s.alloc.free_seq(seq_id);
         match res?.and_then(|mut rows| rows.pop()) {
             Some(RowOutput::Logits(v)) => Ok(v),
@@ -942,7 +1162,7 @@ impl GpuCausalDecoder {
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, tokens.len())?.to_vec();
-        let argmax_flags = vec![true; trailing_count];
+        let argmax_flags = vec![RowSampleMode::Argmax; trailing_count];
         let res =
             self.run_prefill_step(ctx, s, tokens, &table, trailing_count, true, &argmax_flags);
         s.alloc.free_seq(seq_id);
@@ -1044,10 +1264,10 @@ impl GpuCausalDecoder {
                     ctx,
                     s,
                     std::slice::from_mut(&mut slot),
-                    &[use_gpu_argmax],
+                    &[RowSampleMode::from_bool(use_gpu_argmax)],
                 )?;
-                if let Some((_, msg)) = outcome.failed.into_iter().next() {
-                    return Err(CoreError::InvalidConfig(msg).into());
+                if let Some((_, fail)) = outcome.failed.into_iter().next() {
+                    return Err(CoreError::InvalidConfig(fail.message().to_string()).into());
                 }
                 cur_row_out = outcome
                     .outputs
@@ -1159,17 +1379,17 @@ impl GpuCausalDecoder {
                 .iter()
                 .map(|&idx| active[idx].take().unwrap())
                 .collect();
-            let argmax_flags = vec![use_gpu_argmax; batch_slots.len()];
+            let argmax_flags = vec![RowSampleMode::from_bool(use_gpu_argmax); batch_slots.len()];
             match self.step_slots_decode_isolated(ctx, s, &mut batch_slots, &argmax_flags) {
                 Ok(outcome) => {
-                    if let Some((_, msg)) = outcome.failed.into_iter().next() {
+                    if let Some((_, fail)) = outcome.failed.into_iter().next() {
                         for slot in batch_slots {
                             self.finish_slot(s, slot, false);
                         }
                         for slot in active.into_iter().flatten() {
                             self.finish_slot(s, slot, false);
                         }
-                        return Err(CoreError::InvalidConfig(msg).into());
+                        return Err(CoreError::InvalidConfig(fail.message().to_string()).into());
                     }
                     let mut out_map: Vec<Option<RowOutput>> =
                         (0..batch_slots.len()).map(|_| None).collect();
@@ -1215,22 +1435,22 @@ impl GpuCausalDecoder {
         ctx: &GpuContext,
         state: &mut PrefillChunkState,
         chunk_tokens: usize,
-        use_gpu_argmax: bool,
+        sample_mode: RowSampleMode,
     ) -> Result<Option<RowOutput>, GpuError> {
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let s = &mut *session;
-        self.step_prefill_chunk_inner(ctx, s, state, chunk_tokens, use_gpu_argmax)
+        self.step_prefill_chunk_inner(ctx, s, state, chunk_tokens, sample_mode)
     }
 
     pub fn step_batch_isolated_for_scheduler(
         &self,
         ctx: &GpuContext,
         slots: &mut [DecodeActiveSlot],
-        use_argmax: &[bool],
+        sample_modes: &[RowSampleMode],
     ) -> Result<BatchStepOutcome, GpuError> {
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let s = &mut *session;
-        self.step_slots_decode_isolated(ctx, s, slots, use_argmax)
+        self.step_slots_decode_isolated(ctx, s, slots, sample_modes)
     }
 
     pub fn finish_slot_for_scheduler(
@@ -1317,7 +1537,7 @@ impl GpuCausalDecoder {
         s: &mut DecoderSessionState,
         state: &mut PrefillChunkState,
         chunk_tokens: usize,
-        use_gpu_argmax: bool,
+        sample_mode: RowSampleMode,
     ) -> Result<Option<RowOutput>, GpuError> {
         let total_len = state.slot.prompt_ids.len();
         if state.cursor >= total_len {
@@ -1334,7 +1554,7 @@ impl GpuCausalDecoder {
                 &state.slot.block_table,
                 1,
                 is_final,
-                &[use_gpu_argmax],
+                &[sample_mode],
             )?;
             state.cursor = end;
             state.slot.cur_len = end;
@@ -1350,7 +1570,7 @@ impl GpuCausalDecoder {
                 state.cursor,
                 &state.slot.block_table,
                 is_final,
-                use_gpu_argmax,
+                sample_mode,
             )?;
             state.cursor = end;
             state.slot.cur_len = end;
@@ -1368,8 +1588,9 @@ impl GpuCausalDecoder {
     ) -> Result<(DecodeActiveSlot, RowOutput), GpuError> {
         let mut state = self.begin_prefill_chunk_inner(s, prompt_ids)?;
         let chunk_budget = prompt_ids.len().max(1);
+        let mode = RowSampleMode::from_bool(use_gpu_argmax);
         loop {
-            match self.step_prefill_chunk_inner(ctx, s, &mut state, chunk_budget, use_gpu_argmax) {
+            match self.step_prefill_chunk_inner(ctx, s, &mut state, chunk_budget, mode) {
                 Ok(Some(out)) => return Ok((state.slot, out)),
                 Ok(None) => continue,
                 Err(err) => {
@@ -1408,53 +1629,74 @@ impl GpuCausalDecoder {
         ctx: &GpuContext,
         s: &mut DecoderSessionState,
         slots: &mut [DecodeActiveSlot],
-        use_argmax: &[bool],
+        sample_modes: &[RowSampleMode],
     ) -> Result<BatchStepOutcome, GpuError> {
-        if slots.len() != use_argmax.len() {
+        if slots.len() != sample_modes.len() {
             return Err(CoreError::InvalidConfig(format!(
-                "slot count {} != argmax flag count {}",
+                "slot count {} != sample mode count {}",
                 slots.len(),
-                use_argmax.len()
+                sample_modes.len()
             ))
             .into());
         }
         let mut healthy_indices = Vec::with_capacity(slots.len());
         let mut healthy_slots = Vec::with_capacity(slots.len());
-        let mut healthy_argmax = Vec::with_capacity(slots.len());
+        let mut healthy_modes = Vec::with_capacity(slots.len());
         let mut failed = Vec::new();
 
         for (idx, slot) in slots.iter_mut().enumerate() {
             if slot.next_token_pending.is_none() {
                 s.alloc.free_seq(slot.seq_id);
-                failed.push((idx, "missing pending token for decode slot".to_string()));
+                failed.push((
+                    idx,
+                    BatchSlotFailure::Fatal("missing pending token for decode slot".to_string()),
+                ));
                 continue;
             }
             let next_len = slot.cur_len + 1;
             if slot.cur_len >= s.max_seq_len {
                 s.alloc.free_seq(slot.seq_id);
-                failed.push((idx, format!("slot exceeded max_seq_len {}", s.max_seq_len)));
+                failed.push((
+                    idx,
+                    BatchSlotFailure::Fatal(format!("slot exceeded max_seq_len {}", s.max_seq_len)),
+                ));
                 continue;
             }
             let needed_blocks = next_len.div_ceil(KV_PAGE_SIZE);
             if needed_blocks > slot.block_table.len() {
-                s.prefix_cache.evict_lru_for_pages(&mut s.alloc, 1);
+                let delta = needed_blocks - slot.block_table.len();
+                s.prefix_cache.evict_lru_for_pages(&mut s.alloc, delta);
+                if s.alloc.free_pages() < delta {
+                    s.alloc.free_seq(slot.seq_id);
+                    failed.push((
+                        idx,
+                        BatchSlotFailure::OutOfPages(format!(
+                            "KV pool exhausted: need {delta} pages, {} free",
+                            s.alloc.free_pages()
+                        )),
+                    ));
+                    continue;
+                }
                 match s.alloc.allocate_for_seq(slot.seq_id, next_len) {
                     Ok(t) => slot.block_table = t.to_vec(),
                     Err(err) => {
                         s.alloc.free_seq(slot.seq_id);
-                        failed.push((idx, err.to_string()));
+                        failed.push((idx, BatchSlotFailure::OutOfPages(err.to_string())));
                         continue;
                     }
                 }
             }
             if slot.cur_len / KV_PAGE_SIZE >= slot.block_table.len() {
                 s.alloc.free_seq(slot.seq_id);
-                failed.push((idx, "slot block table out of bounds".to_string()));
+                failed.push((
+                    idx,
+                    BatchSlotFailure::Fatal("slot block table out of bounds".to_string()),
+                ));
                 continue;
             }
             healthy_indices.push(idx);
             healthy_slots.push(slot.clone());
-            healthy_argmax.push(use_argmax[idx]);
+            healthy_modes.push(sample_modes[idx]);
         }
 
         if healthy_slots.is_empty() {
@@ -1464,7 +1706,7 @@ impl GpuCausalDecoder {
             });
         }
 
-        let rows = self.dispatch_batched_decode_raw(ctx, s, &mut healthy_slots, &healthy_argmax)?;
+        let rows = self.dispatch_batched_decode_raw(ctx, s, &mut healthy_slots, &healthy_modes)?;
         let mut outputs = Vec::with_capacity(rows.len());
         for (idx, row_out) in healthy_indices.into_iter().zip(rows) {
             slots[idx].cur_len += 1;
@@ -1483,7 +1725,7 @@ impl GpuCausalDecoder {
         block_table: &[usize],
         trailing_rows: usize,
         emit_lm_head: bool,
-        use_argmax: &[bool],
+        sample_modes: &[RowSampleMode],
     ) -> Result<Option<Vec<RowOutput>>, GpuError> {
         let num_tokens_usize = tokens.len();
         let trailing = trailing_rows.clamp(1, num_tokens_usize.min(session.max_decode_batch));
@@ -1534,7 +1776,7 @@ impl GpuCausalDecoder {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dec-prefill"),
             });
-        self.encode_transformer_stack(&mut encoder, session, num_tokens_usize, 1, true);
+        self.encode_transformer_stack(&mut encoder, session, num_tokens_usize, 1, true, false);
 
         if !emit_lm_head {
             ctx.queue.submit(Some(encoder.finish()));
@@ -1550,7 +1792,7 @@ impl GpuCausalDecoder {
             0,
             row_bytes * trailing as u64,
         );
-        self.encode_lm_head_and_readback_selective(ctx, session, encoder, trailing, use_argmax)
+        self.encode_lm_head_and_readback_selective(ctx, session, encoder, trailing, sample_modes)
             .map(Some)
     }
 
@@ -1563,7 +1805,7 @@ impl GpuCausalDecoder {
         start_pos: usize,
         block_table: &[usize],
         emit_lm_head: bool,
-        use_gpu_argmax: bool,
+        sample_mode: RowSampleMode,
     ) -> Result<Option<RowOutput>, GpuError> {
         let sub_len = tokens.len();
         if sub_len == 0 || sub_len > session.max_decode_batch {
@@ -1632,7 +1874,7 @@ impl GpuCausalDecoder {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dec-prefill-chunk"),
             });
-        self.encode_transformer_stack(&mut encoder, session, sub_len, sub_len, false);
+        self.encode_transformer_stack(&mut encoder, session, sub_len, sub_len, false, false);
 
         if !emit_lm_head {
             ctx.queue.submit(Some(encoder.finish()));
@@ -1648,13 +1890,8 @@ impl GpuCausalDecoder {
             0,
             row_bytes,
         );
-        let mut rows = self.encode_lm_head_and_readback_selective(
-            ctx,
-            session,
-            encoder,
-            1,
-            &[use_gpu_argmax],
-        )?;
+        let mut rows =
+            self.encode_lm_head_and_readback_selective(ctx, session, encoder, 1, &[sample_mode])?;
         Ok(rows.pop())
     }
 
@@ -1663,7 +1900,7 @@ impl GpuCausalDecoder {
         ctx: &GpuContext,
         session: &mut DecoderSessionState,
         slots_data: &mut [DecodeActiveSlot],
-        use_argmax: &[bool],
+        sample_modes: &[RowSampleMode],
     ) -> Result<Vec<RowOutput>, GpuError> {
         let batch_size = slots_data.len();
         let mut tokens = Vec::with_capacity(batch_size);
@@ -1727,12 +1964,40 @@ impl GpuCausalDecoder {
             }),
         );
 
+        let max_ctx_in_batch = context_lens.iter().copied().max().unwrap_or(0) as usize;
+        let use_splitk = self.kv_precision == KvCachePrecision::F32
+            && session.splitk_splits > 1
+            && max_ctx_in_batch >= session.splitk_min_ctx;
+        if use_splitk {
+            ctx.queue.write_buffer(
+                &session.attn_splitk_params,
+                0,
+                bytemuck::bytes_of(&PagedAttentionParams {
+                    num_heads: heads,
+                    head_dim,
+                    max_blocks_per_seq: session.max_blocks as u32,
+                    page_size: KV_PAGE_SIZE as u32,
+                    num_kv_heads: kv_heads,
+                    _pad0: session.splitk_splits,
+                    _pad1: 0,
+                    _pad2: 0,
+                }),
+            );
+        }
+
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dec-batch-step"),
             });
-        self.encode_transformer_stack(&mut encoder, session, batch_size, batch_size, false);
+        self.encode_transformer_stack(
+            &mut encoder,
+            session,
+            batch_size,
+            batch_size,
+            false,
+            use_splitk,
+        );
 
         let batch_hidden_bytes = (batch_size * self.config.hidden_size * 4) as u64;
         encoder.copy_buffer_to_buffer(
@@ -1742,7 +2007,7 @@ impl GpuCausalDecoder {
             0,
             batch_hidden_bytes,
         );
-        self.encode_lm_head_and_readback_selective(ctx, session, encoder, batch_size, use_argmax)
+        self.encode_lm_head_and_readback_selective(ctx, session, encoder, batch_size, sample_modes)
     }
 
     fn write_common_uniforms(
@@ -1887,6 +2152,7 @@ impl GpuCausalDecoder {
         num_tokens_usize: usize,
         batch_size_usize: usize,
         is_prefill: bool,
+        use_splitk: bool,
     ) {
         let num_tokens = num_tokens_usize as u32;
         let batch_size = batch_size_usize as u32;
@@ -1956,6 +2222,26 @@ impl GpuCausalDecoder {
                     &bgs.attn_varlen,
                     [num_tokens, heads, 1],
                 );
+            } else if use_splitk
+                && let (Some(sk_k), Some(sk_r), Some(sk_bg), Some(skr_bg)) = (
+                    self.kernels.attention_paged_splitk.as_ref(),
+                    self.kernels.attention_paged_splitk_reduce.as_ref(),
+                    bgs.attn_splitk.as_ref(),
+                    bgs.attn_splitk_reduce.as_ref(),
+                )
+            {
+                sk_k.encode_bound(
+                    encoder,
+                    "dec-attn-splitk",
+                    sk_bg,
+                    [batch_size, heads, session.splitk_splits],
+                );
+                sk_r.encode_bound(
+                    encoder,
+                    "dec-attn-splitk-reduce",
+                    skr_bg,
+                    [batch_size, heads, 1],
+                );
             } else {
                 self.kernels.attention_paged.encode_bound(
                     encoder,
@@ -2000,12 +2286,12 @@ impl GpuCausalDecoder {
         session: &DecoderSessionState,
         mut encoder: wgpu::CommandEncoder,
         lm_rows: usize,
-        use_argmax: &[bool],
+        sample_modes: &[RowSampleMode],
     ) -> Result<Vec<RowOutput>, GpuError> {
-        if use_argmax.len() != lm_rows {
+        if sample_modes.len() != lm_rows {
             return Err(CoreError::InvalidConfig(format!(
-                "argmax flag len {} != lm_rows {lm_rows}",
-                use_argmax.len()
+                "sample mode len {} != lm_rows {lm_rows}",
+                sample_modes.len()
             ))
             .into());
         }
@@ -2021,7 +2307,14 @@ impl GpuCausalDecoder {
             &session.lm_head_bg,
             wg_mm_hv,
         );
-        let any_argmax = use_argmax.iter().any(|&a| a);
+        let any_argmax = sample_modes
+            .iter()
+            .any(|m| matches!(m, RowSampleMode::Argmax));
+        let any_gumbel = sample_modes
+            .iter()
+            .any(|m| matches!(m, RowSampleMode::GumbelTemp { .. }));
+        let any_device_id = any_argmax || any_gumbel;
+
         if any_argmax {
             self.kernels.argmax_vocab.encode_bound(
                 &mut encoder,
@@ -2029,6 +2322,42 @@ impl GpuCausalDecoder {
                 &session.argmax_bg,
                 [lm_rows as u32, 1, 1],
             );
+        }
+        if any_gumbel {
+            let cfgs: Vec<RowSampleConfig> = sample_modes
+                .iter()
+                .map(|m| match *m {
+                    RowSampleMode::GumbelTemp {
+                        inv_temp,
+                        seed,
+                        step,
+                    } => RowSampleConfig {
+                        seed,
+                        step,
+                        inv_temp,
+                        enabled: 1,
+                    },
+                    RowSampleMode::Argmax | RowSampleMode::HostLogits => RowSampleConfig {
+                        seed: 0,
+                        step: 0,
+                        inv_temp: 1.0,
+                        enabled: 0,
+                    },
+                })
+                .collect();
+            ctx.queue.write_buffer(
+                &session.sample_row_configs_buf,
+                0,
+                bytemuck::cast_slice(&cfgs),
+            );
+            self.kernels.sample_gumbel.encode_bound(
+                &mut encoder,
+                "dec-sample-gumbel",
+                &session.sample_gumbel_bg,
+                [lm_rows as u32, 1, 1],
+            );
+        }
+        if any_device_id {
             let bytes = (lm_rows * 4) as u64;
             encoder.copy_buffer_to_buffer(
                 &session.argmax_ids_buf,
@@ -2040,13 +2369,13 @@ impl GpuCausalDecoder {
         }
 
         let row_bytes = (self.config.vocab_size * 4) as u64;
-        let non_greedy_rows: Vec<usize> = use_argmax
+        let host_rows: Vec<usize> = sample_modes
             .iter()
             .enumerate()
-            .filter_map(|(idx, &is_argmax)| (!is_argmax).then_some(idx))
+            .filter_map(|(idx, m)| matches!(m, RowSampleMode::HostLogits).then_some(idx))
             .collect();
 
-        if non_greedy_rows.len() == lm_rows {
+        if host_rows.len() == lm_rows {
             encoder.copy_buffer_to_buffer(
                 &session.logits_buf,
                 0,
@@ -2055,7 +2384,7 @@ impl GpuCausalDecoder {
                 lm_rows as u64 * row_bytes,
             );
         } else {
-            for (packed_idx, &row) in non_greedy_rows.iter().enumerate() {
+            for (packed_idx, &row) in host_rows.iter().enumerate() {
                 encoder.copy_buffer_to_buffer(
                     &session.logits_buf,
                     row as u64 * row_bytes,
@@ -2068,31 +2397,34 @@ impl GpuCausalDecoder {
 
         ctx.queue.submit(Some(encoder.finish()));
 
-        let argmax_ids = if any_argmax {
+        let device_ids = if any_device_id {
             buffer::map_readback_u32_range(ctx, &session.argmax_staging, (lm_rows * 4) as u64)?
         } else {
             Vec::new()
         };
-        let packed_logits = if non_greedy_rows.is_empty() {
+        let packed_logits = if host_rows.is_empty() {
             Vec::new()
         } else {
             buffer::map_readback_f32_range(
                 ctx,
                 &session.logits_staging,
-                non_greedy_rows.len() as u64 * row_bytes,
+                host_rows.len() as u64 * row_bytes,
             )?
         };
 
         let mut packed_cursor = 0usize;
         let mut out = Vec::with_capacity(lm_rows);
-        for (row, &is_argmax) in use_argmax.iter().enumerate() {
-            if is_argmax {
-                out.push(RowOutput::Argmax(argmax_ids[row]));
-            } else {
-                let start = packed_cursor * self.config.vocab_size;
-                let end = start + self.config.vocab_size;
-                out.push(RowOutput::Logits(packed_logits[start..end].to_vec()));
-                packed_cursor += 1;
+        for (row, mode) in sample_modes.iter().enumerate() {
+            match mode {
+                RowSampleMode::Argmax | RowSampleMode::GumbelTemp { .. } => {
+                    out.push(RowOutput::Argmax(device_ids[row]));
+                }
+                RowSampleMode::HostLogits => {
+                    let start = packed_cursor * self.config.vocab_size;
+                    let end = start + self.config.vocab_size;
+                    out.push(RowOutput::Logits(packed_logits[start..end].to_vec()));
+                    packed_cursor += 1;
+                }
             }
         }
         Ok(out)
@@ -2220,7 +2552,7 @@ mod tests {
         let mut got = None;
         while got.is_none() {
             got = decoder
-                .step_prefill_chunk_for_scheduler(&ctx, &mut state, 4, false)
+                .step_prefill_chunk_for_scheduler(&ctx, &mut state, 4, RowSampleMode::HostLogits)
                 .unwrap();
         }
         let Some(RowOutput::Logits(actual)) = got else {
@@ -2254,15 +2586,15 @@ mod tests {
             .begin_prefill_chunk_for_scheduler(&[7, 8, 9])
             .unwrap();
         let _ = decoder
-            .step_prefill_chunk_for_scheduler(&ctx, &mut s0, 16, true)
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s0, 16, RowSampleMode::Argmax)
             .unwrap()
             .unwrap();
         let _ = decoder
-            .step_prefill_chunk_for_scheduler(&ctx, &mut s1, 16, false)
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s1, 16, RowSampleMode::HostLogits)
             .unwrap()
             .unwrap();
         let _ = decoder
-            .step_prefill_chunk_for_scheduler(&ctx, &mut s2, 16, true)
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s2, 16, RowSampleMode::Argmax)
             .unwrap()
             .unwrap();
 
@@ -2272,7 +2604,15 @@ mod tests {
 
         let mut slots = vec![s0.slot, s1.slot, s2.slot];
         let outcome = decoder
-            .step_batch_isolated_for_scheduler(&ctx, &mut slots, &[true, false, true])
+            .step_batch_isolated_for_scheduler(
+                &ctx,
+                &mut slots,
+                &[
+                    RowSampleMode::Argmax,
+                    RowSampleMode::HostLogits,
+                    RowSampleMode::Argmax,
+                ],
+            )
             .unwrap();
 
         assert_eq!(outcome.failed.len(), 1);
@@ -2288,6 +2628,79 @@ mod tests {
             .unwrap();
         decoder
             .finish_slot_for_scheduler(slots[1].clone(), false)
+            .unwrap();
+    }
+
+    #[test]
+    fn splitk_paged_decode_and_gumbel_sampling_match_expected() {
+        let weights = sample_causal_weights(32);
+        let ctx = GpuContext::new().expect("GPU context required");
+        let decoder = GpuCausalDecoder::from_weights(&ctx, &weights).expect("decoder init");
+
+        let prompt: Vec<u32> = (0..18).map(|i| (i % 30) as u32).collect();
+        let mut s_std = decoder.begin_prefill_chunk_for_scheduler(&prompt).unwrap();
+        let _ = decoder
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s_std, 32, RowSampleMode::HostLogits)
+            .unwrap()
+            .unwrap();
+        s_std.slot.next_token_pending = Some(5);
+
+        let mut s_sk = decoder.begin_prefill_chunk_for_scheduler(&prompt).unwrap();
+        let _ = decoder
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s_sk, 32, RowSampleMode::HostLogits)
+            .unwrap()
+            .unwrap();
+        s_sk.slot.next_token_pending = Some(5);
+
+        let mut std_slots = vec![s_std.slot];
+        let std_out = decoder
+            .step_batch_isolated_for_scheduler(&ctx, &mut std_slots, &[RowSampleMode::HostLogits])
+            .unwrap();
+        let RowOutput::Logits(std_logits) = &std_out.outputs[0].1 else {
+            panic!("expected logits");
+        };
+
+        {
+            let mut session = decoder.session.lock().unwrap();
+            session.splitk_min_ctx = 1;
+            session.splitk_splits = 4;
+        }
+        let mut sk_slots = vec![s_sk.slot];
+        let sk_out = decoder
+            .step_batch_isolated_for_scheduler(&ctx, &mut sk_slots, &[RowSampleMode::HostLogits])
+            .unwrap();
+        let RowOutput::Logits(sk_logits) = &sk_out.outputs[0].1 else {
+            panic!("expected splitk logits");
+        };
+        let max_diff = std_logits
+            .iter()
+            .zip(sk_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff <= 1e-4, "splitk vs paged max_diff={max_diff}");
+
+        let gumbel_mode = RowSampleMode::GumbelTemp {
+            inv_temp: 1.0 / 0.8,
+            seed: 42,
+            step: 3,
+        };
+        sk_slots[0].next_token_pending = Some(7);
+        let gumbel_out = decoder
+            .step_batch_isolated_for_scheduler(&ctx, &mut sk_slots, &[gumbel_mode])
+            .unwrap();
+        match &gumbel_out.outputs[0].1 {
+            RowOutput::Argmax(tok) => assert!((*tok as usize) < weights.config.vocab_size),
+            other => panic!("expected u32 token from GPU gumbel sampling, got {other:?}"),
+        }
+
+        let stats = decoder.kv_pool_stats().unwrap();
+        assert!(stats.total_pages >= 16);
+        assert!(stats.used_pages >= 2);
+        decoder
+            .finish_slot_for_scheduler(std_slots.pop().unwrap(), false)
+            .unwrap();
+        decoder
+            .finish_slot_for_scheduler(sk_slots.pop().unwrap(), false)
             .unwrap();
     }
 

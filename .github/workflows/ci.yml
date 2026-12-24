@@ -30,6 +30,7 @@ jobs:
         run: cargo doc --no-deps --workspace
       - name: Verify Python example checks
         run: |
+          python3 -m py_compile examples/bench_vs_backends.py examples/soak_test.py
           python3 examples/convert_beir_corpus.py --self-test
           python3 examples/rag_showcase/rag_demo.py --dry-run
       - name: Install naga-cli
@@ -42,6 +43,17 @@ jobs:
             echo "Validating $shader"
             naga "$shader" "target/naga-out/${name}.spv" "target/naga-out/${name}.metal" "target/naga-out/${name}.hlsl"
           done
+
+  helm-check:
+    name: Helm chart lint & template check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - name: Lint and render Helm chart
+        run: |
+          helm lint deploy/helm/embedroute
+          helm template embedroute deploy/helm/embedroute > /dev/null
 
   frontend-check:
     name: Frontend TypeScript & Vite build

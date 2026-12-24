@@ -417,7 +417,7 @@ pub struct ServerRuntime {
     pub replication_lag_generations: Arc<AtomicU64>,
     pub gateway: Option<Arc<gateway::UpstreamGateway>>,
     pub tenants: Option<Arc<tenant::TenantRegistry>>,
-    pub ha_lease: Option<Arc<ha::FileLeaseElector>>,
+    pub ha_lease: Option<Arc<ha::LeaseElector>>,
     pub metrics: Arc<metrics::GatewayMetrics>,
     pub redact_pii: bool,
 }
@@ -462,7 +462,7 @@ impl ServerRuntime {
                 }
             }
         });
-        let ha_lease = ha::FileLeaseElector::from_env().map(Arc::new);
+        let ha_lease = ha::LeaseElector::from_env().map(Arc::new);
         let redact_pii = std::env::var("EMBEDROUTE_REDACT_PII")
             .ok()
             .is_some_and(|v| {
@@ -2189,7 +2189,7 @@ pub async fn serve_dual_with_config(
             let mut ticker = tokio::time::interval(renew_every);
             loop {
                 ticker.tick().await;
-                if let Err(err) = lease.refresh() {
+                if let Err(err) = lease.refresh_async().await {
                     tracing::warn!(error = %err, "HA lease refresh failed");
                 }
             }

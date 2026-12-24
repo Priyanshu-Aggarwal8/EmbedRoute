@@ -38,10 +38,9 @@
   - `UpstreamGateway` (`EMBEDROUTE_UPSTREAMS_CONFIG`) with per-upstream `CircuitBreaker`, fallback chains, tenant-scoped exact + semantic response cache, JSON/SSE passthrough to vLLM/OpenAI, and admin-scoped `GET /v1/gateway/upstreams`.
   - Per-tenant L1/L1.5 cache isolation (`route_with_tenant_top_k`), pure-Rust SHA-256 `TenantRegistry` (`EMBEDROUTE_TENANTS_CONFIG`) with admin scopes and per-tenant rate limits, optional `EMBEDROUTE_REDACT_PII=true` redaction, structured audit tracing, and Prometheus latency histograms + gateway counters.
   - Added Helm chart (`deploy/helm/embedroute/`), Grafana dashboard (`deploy/grafana/embedroute-dashboard.json`), vLLM gateway Compose demo (`examples/vllm_gateway/`), competitive backend benchmark harness (`examples/bench_vs_backends.py`), and soak test (`examples/soak_test.py`).
-- **`v7.0.0` (Automatic HA Lease Election, Pluggable State Backend & Enterprise Security):**
-  - `ControlPlaneLease` + `FileLeaseElector` (`EMBEDROUTE_HA_LEASE_PATH`, `EMBEDROUTE_NODE_ID`, `EMBEDROUTE_LEASE_TTL_MS`) with atomic CAS lease writes, monotonic `leader_epoch` failover, background renewal loop, standby `409 Conflict` write guards, and `GET /v1/ha/status`.
-  - `StateSnapshotBackend` trait + `LocalFsSnapshotBackend` default implementation in `embedroute-router`.
-  - Added `docs/architecture/enterprise-security.md` (TLS/mTLS Ingress profiles) and `docs/architecture/ha-v7.md`.
+- **`v7.0.0` (Enterprise Scheduler, GPU Sampling, Split-K, K8s HA & Reproducible Builds):**
+  - Chunked prefill (`EMBEDROUTE_PREFILL_CHUNK_TOKENS`), per-row `RowSampleMode` (`Argmax`, GPU `sample_gumbel.wgsl` pure-temp sampling, selective packed logit readback), per-slot fault isolation + bounded KV preemption, Split-K FlashDecoding (`EMBEDROUTE_SPLITK_MIN_CTX`, `EMBEDROUTE_SPLITK_SPLITS`), dynamic KV VRAM budget (`EMBEDROUTE_KV_VRAM_MB`, `EMBEDROUTE_KV_MAX_PAGES`), and Prometheus `embedroute_kv_*` gauges (`34` `naga`-validated WGSL shaders).
+  - `LeaseElector` supporting both `FileLeaseElector` and Kubernetes Coordination `v1` `K8sLeaseElector` (`EMBEDROUTE_K8S_LEASE_URL`) with async renewal, `StateSnapshotBackend` + `LocalFsSnapshotBackend`, committed `Cargo.lock`, CI `helm-check` job, `http/` submodule decomposition, and `docs/architecture/{enterprise-security,ha-v7}.md`.
 
 ## Deferred & Future Enhancements (`v7.x` & Ecosystem)
 - **Automated `crates.io` Trusted Publishing (OIDC):** Enable Trusted Publishing on `crates.io` settings to switch from `.env.local` tokens to `.github/workflows/publish-crates.yml`.

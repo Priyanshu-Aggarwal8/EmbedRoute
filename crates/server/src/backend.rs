@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,10 +10,10 @@ use embedroute_core::{
     sample_next_token_with_history,
 };
 use embedroute_gpu::{
-    DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext,
-    GpuCosineScorer, GpuMemoryBreakdown, GpuModernBertModel, GpuNomicModel, GpuVitModel,
-    PipelineCausalDecoder, PrefillChunkState, RowOutput, SpeculativeDecoder, WeightPrecision,
-    maxsim_gpu,
+    BatchSlotFailure, DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot, GpuBertModel,
+    GpuCausalDecoder, GpuContext, GpuCosineScorer, GpuMemoryBreakdown, GpuModernBertModel,
+    GpuNomicModel, GpuVitModel, KvPoolStats, PipelineCausalDecoder, PrefillChunkState, RowOutput,
+    RowSampleMode, SpeculativeDecoder, WeightPrecision, maxsim_gpu,
 };
 use embedroute_router::eval::{RetrievalRerankStrategy, RetrievalReranker};
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
@@ -147,6 +148,30 @@ impl ComputeEngine {
     }
 }
 
+const MAX_SLOT_PREEMPTIONS: u8 = 2;
+
+fn sample_mode_for(sampling: SamplingParams, has_json_mask: bool, step: usize) -> RowSampleMode {
+    if has_json_mask {
+        return RowSampleMode::HostLogits;
+    }
+    if sampling.is_greedy_fast_path() {
+        return RowSampleMode::Argmax;
+    }
+    let pure_temp = sampling.temperature > 0.0
+        && sampling.top_k == 0
+        && (sampling.top_p <= 0.0 || sampling.top_p >= 1.0)
+        && sampling.repetition_penalty <= 1.0;
+    if pure_temp {
+        RowSampleMode::GumbelTemp {
+            inv_temp: 1.0 / sampling.temperature.max(1e-5),
+            seed: sampling.seed as u32,
+            step: step as u32,
+        }
+    } else {
+        RowSampleMode::HostLogits
+    }
+}
+
 struct ScheduledChatJob {
     prompt_ids: Vec<u32>,
     sampling: SamplingParams,
@@ -154,6 +179,8 @@ struct ScheduledChatJob {
     vocab_pieces: Option<Arc<Vec<String>>>,
     json_mask: Option<JsonMaskState>,
     token_tx: mpsc::Sender<Result<Option<u32>, String>>,
+    prior_emitted: usize,
+    preemptions: u8,
 }
 
 struct RunningChatSlot {
@@ -165,12 +192,13 @@ struct RunningChatSlot {
     token_tx: mpsc::Sender<Result<Option<u32>, String>>,
     seen_tokens: Vec<u32>,
     emitted: usize,
+    preemptions: u8,
 }
 
 struct PendingPrefill {
     state: PrefillChunkState,
     job: ScheduledChatJob,
-    use_argmax: bool,
+    sample_mode: RowSampleMode,
 }
 
 impl RunningChatSlot {
@@ -211,6 +239,7 @@ struct CausalScheduler {
     ctx: Arc<GpuContext>,
     decoder: Arc<GpuCausalDecoder>,
     tx: mpsc::Sender<ScheduledChatJob>,
+    preemptions_total: Arc<AtomicU64>,
 }
 
 impl CausalScheduler {
@@ -222,6 +251,8 @@ impl CausalScheduler {
         let (tx, rx) = mpsc::channel::<ScheduledChatJob>();
         let worker_ctx = ctx.clone();
         let worker_dec = decoder.clone();
+        let preemptions_total = Arc::new(AtomicU64::new(0));
+        let worker_preemptions = preemptions_total.clone();
         let max_ctx = decoder.max_context_len().unwrap_or(1);
         let max_batch = decoder.max_decode_batch().unwrap_or(1);
         let prefill_chunk_tokens = std::env::var("EMBEDROUTE_PREFILL_CHUNK_TOKENS")
@@ -267,14 +298,17 @@ impl CausalScheduler {
                         let Some(job) = waiting.pop_front() else {
                             break;
                         };
-                        let use_argmax =
-                            job.sampling.is_greedy_fast_path() && job.json_mask.is_none();
+                        let sample_mode = sample_mode_for(
+                            job.sampling,
+                            job.json_mask.is_some(),
+                            job.prior_emitted,
+                        );
                         match worker_dec.begin_prefill_chunk_for_scheduler(&job.prompt_ids) {
                             Ok(state) => {
                                 prefill_queue.push_back(PendingPrefill {
                                     state,
                                     job,
-                                    use_argmax,
+                                    sample_mode,
                                 });
                             }
                             Err(err) => {
@@ -288,7 +322,7 @@ impl CausalScheduler {
                             &worker_ctx,
                             &mut pending.state,
                             prefill_chunk_tokens,
-                            pending.use_argmax,
+                            pending.sample_mode,
                         ) {
                             Ok(None) => {
                                 prefill_queue.push_back(pending);
@@ -303,7 +337,8 @@ impl CausalScheduler {
                                     json_mask: pending.job.json_mask,
                                     token_tx: pending.job.token_tx,
                                     seen_tokens: initial_seen,
-                                    emitted: 0,
+                                    emitted: pending.job.prior_emitted,
+                                    preemptions: pending.job.preemptions,
                                 };
                                 let tok = r.select_from_output(&row_out);
                                 let hit_eos = Some(tok) == r.eos_token_id;
@@ -339,23 +374,44 @@ impl CausalScheduler {
                         continue;
                     }
 
-                    let use_argmax: Vec<bool> = running
+                    let sample_modes: Vec<RowSampleMode> = running
                         .iter()
-                        .map(|r| r.sampling.is_greedy_fast_path() && r.json_mask.is_none())
+                        .map(|r| sample_mode_for(r.sampling, r.json_mask.is_some(), r.emitted))
                         .collect();
                     let mut slots: Vec<DecodeActiveSlot> =
                         running.iter().map(|r| r.slot.clone()).collect();
                     match worker_dec.step_batch_isolated_for_scheduler(
                         &worker_ctx,
                         &mut slots,
-                        &use_argmax,
+                        &sample_modes,
                     ) {
                         Ok(outcome) => {
                             let mut active: Vec<Option<RunningChatSlot>> =
                                 running.drain(..).map(Some).collect();
-                            for (failed_idx, msg) in outcome.failed {
-                                if let Some(bad) = active[failed_idx].take() {
-                                    let _ = bad.token_tx.send(Err(msg));
+                            for (failed_idx, failure) in outcome.failed {
+                                let Some(bad) = active[failed_idx].take() else {
+                                    continue;
+                                };
+                                match failure {
+                                    BatchSlotFailure::OutOfPages(_)
+                                        if bad.preemptions < MAX_SLOT_PREEMPTIONS =>
+                                    {
+                                        worker_preemptions.fetch_add(1, Ordering::Relaxed);
+                                        waiting.push_back(ScheduledChatJob {
+                                            prompt_ids: bad.seen_tokens,
+                                            sampling: bad.sampling,
+                                            eos_token_id: bad.eos_token_id,
+                                            vocab_pieces: bad.vocab_pieces,
+                                            json_mask: bad.json_mask,
+                                            token_tx: bad.token_tx,
+                                            prior_emitted: bad.emitted,
+                                            preemptions: bad.preemptions + 1,
+                                        });
+                                    }
+                                    BatchSlotFailure::OutOfPages(msg)
+                                    | BatchSlotFailure::Fatal(msg) => {
+                                        let _ = bad.token_tx.send(Err(msg));
+                                    }
                                 }
                             }
                             let mut next_running = Vec::with_capacity(outcome.outputs.len());
@@ -405,7 +461,12 @@ impl CausalScheduler {
                 }
             });
 
-        Self { ctx, decoder, tx }
+        Self {
+            ctx,
+            decoder,
+            tx,
+            preemptions_total,
+        }
     }
 }
 
@@ -714,10 +775,6 @@ impl BertEmbedder {
                 })
             }
         }
-    }
-
-    pub fn with_micro_batching(self, max_batch_items: usize, window_ms: u64) -> Self {
-        self.with_continuous_batching(max_batch_items, 4096, window_ms)
     }
 
     pub fn with_continuous_batching(
@@ -1104,6 +1161,24 @@ impl BertEmbedder {
         self.decoder.is_some()
     }
 
+    pub fn kv_pool_stats(&self) -> Option<(KvPoolStats, u64)> {
+        let dec = self.decoder.as_ref()?;
+        match &**dec {
+            CausalEngine::Gpu(sched) => sched
+                .decoder
+                .kv_pool_stats()
+                .ok()
+                .map(|s| (s, sched.preemptions_total.load(Ordering::Relaxed))),
+            CausalEngine::Speculative(inner) => inner
+                .1
+                .decoder
+                .kv_pool_stats()
+                .ok()
+                .map(|s| (s, inner.1.preemptions_total.load(Ordering::Relaxed))),
+            CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => None,
+        }
+    }
+
     fn cached_vocab_pieces(&self, vocab_size: usize) -> Arc<Vec<String>> {
         self.vocab_pieces_cache
             .get_or_init(|| Arc::new(self.tokenizer.vocab_pieces(vocab_size)))
@@ -1272,6 +1347,8 @@ impl BertEmbedder {
                     vocab_pieces,
                     json_mask,
                     token_tx,
+                    prior_emitted: 0,
+                    preemptions: 0,
                 })
                 .map_err(|_| RouterError::EmbedFailed("causal scheduler stopped".to_string()))?;
             while let Ok(msg) = token_rx.recv() {

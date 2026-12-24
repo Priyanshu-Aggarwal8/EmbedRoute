@@ -588,7 +588,7 @@ async fn http_endpoints_support_nomic_and_f16_packed_backends() {
             false,
         )
         .unwrap()
-        .with_micro_batching(16, 1),
+        .with_continuous_batching(16, 4096, 1),
     );
     let routes = vec![
         RouteDefinition {
@@ -1169,7 +1169,7 @@ async fn multi_model_registry_and_ivf_routing_work_end_to_end() {
     let alt_embedder = Arc::new(
         BertEmbedder::from_weights(weights32, tok, 16, "alt-bert-32", true)
             .unwrap()
-            .with_micro_batching(8, 2),
+            .with_continuous_batching(8, 4096, 2),
     );
 
     let registry = ModelRegistry::new(default_embedder.clone());
@@ -3220,10 +3220,12 @@ async fn multi_tenant_registry_and_ha_lease_guard_work() {
         10_000,
     );
     assert_eq!(leader.refresh().unwrap().role, "leader");
-    let standby = Arc::new(embedroute_server::ha::FileLeaseElector::new(
-        lease_path,
-        "node-standby".to_string(),
-        10_000,
+    let standby = Arc::new(embedroute_server::ha::LeaseElector::File(
+        embedroute_server::ha::FileLeaseElector::new(
+            lease_path,
+            "node-standby".to_string(),
+            10_000,
+        ),
     ));
 
     let tenants = Arc::new(

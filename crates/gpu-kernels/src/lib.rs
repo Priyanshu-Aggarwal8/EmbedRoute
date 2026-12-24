@@ -14,11 +14,11 @@ pub mod vit;
 pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::{AdapterInfoSummary, GpuContext};
 pub use decoder::{
-    BatchStepOutcome, DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot, GpuCausalDecoder,
-    PrefillChunkState, RowOutput,
+    BatchSlotFailure, BatchStepOutcome, DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot,
+    GpuCausalDecoder, KvPoolStats, PrefillChunkState, RowOutput, RowSampleMode,
 };
 pub use error::GpuError;
-pub use kernels::argmax::argmax_vocab_gpu;
+pub use kernels::argmax::{RowSampleConfig, argmax_vocab_gpu, sample_gumbel_gpu};
 pub use kernels::attention::{
     attention_gpu, attention_gqa_with_causal_gpu, attention_with_causal_gpu,
 };
