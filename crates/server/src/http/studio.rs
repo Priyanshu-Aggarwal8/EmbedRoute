@@ -516,6 +516,8 @@ pub(super) async fn studio_verify(
             tokio::task::spawn_blocking(move || {
                 let min_cos = if precision_str.eq_ignore_ascii_case("i4")
                     || precision_str.eq_ignore_ascii_case("i4_packed")
+                    || precision_str.eq_ignore_ascii_case("q4_k")
+                    || precision_str.eq_ignore_ascii_case("q4k")
                 {
                     0.95_f32
                 } else if precision_str.eq_ignore_ascii_case("i8")

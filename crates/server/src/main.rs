@@ -183,6 +183,8 @@ fn run_verify(cfg: &ServerConfig) -> Result<(), String> {
     let diff = max_abs_diff(&expected, &actual).map_err(|e| e.to_string())?;
     let min_cos = if cfg.precision.eq_ignore_ascii_case("i4")
         || cfg.precision.eq_ignore_ascii_case("i4_packed")
+        || cfg.precision.eq_ignore_ascii_case("q4_k")
+        || cfg.precision.eq_ignore_ascii_case("q4k")
     {
         0.95_f32
     } else if cfg.precision.eq_ignore_ascii_case("i8")
@@ -436,7 +438,7 @@ fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(
 fn print_usage() {
     println!(
         "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--skip-cpu] | --help]\n\
-         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_API_KEY, EMBEDROUTE_ADMIN_KEY, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4)"
+         Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_API_KEY, EMBEDROUTE_ADMIN_KEY, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4|q4_k)"
     );
 }
 

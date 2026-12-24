@@ -37,7 +37,7 @@ impl WeightPrecision {
 
     pub fn matmul_n_pairs(self, n: u32, k: u32) -> u32 {
         match self {
-            WeightPrecision::Q4K => k / 256,
+            WeightPrecision::Q4K => k.div_ceil(256),
             _ => n.div_ceil(self.cols_per_word()),
         }
     }

@@ -464,15 +464,16 @@ fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
 
 pub fn pack_q4_k_matrix_row_major(weight: &Tensor) -> Result<Vec<u32>, CoreError> {
     let (k, n) = weight.dims_2d()?;
-    if k == 0 || !k.is_multiple_of(256) {
-        return Err(CoreError::InvalidConfig(format!(
-            "Q4_K packing requires inner dimension k multiple of 256, got {k}"
-        )));
+    if k == 0 {
+        return Err(CoreError::InvalidConfig(
+            "Q4_K packing requires non-zero inner dimension k".to_string(),
+        ));
     }
-    let blocks_per_row = k / 256;
+    let blocks_per_row = k.div_ceil(256);
     let w = weight.as_slice();
     let mut raw_bytes = vec![0_u8; n * blocks_per_row * 144];
     for col in 0..n {
+        let read_w = |row: usize| if row < k { w[row * n + col] } else { 0.0_f32 };
         for blk in 0..blocks_per_row {
             let mut sub_scales = [0.0_f32; 8];
             let mut sub_mins = [0.0_f32; 8];
@@ -483,7 +484,7 @@ pub fn pack_q4_k_matrix_row_major(weight: &Tensor) -> Result<Vec<u32>, CoreError
                 let mut vmax = f32::NEG_INFINITY;
                 let k_base = blk * 256 + sub * 32;
                 for i in 0..32 {
-                    let val = w[(k_base + i) * n + col];
+                    let val = read_w(k_base + i);
                     vmin = vmin.min(val);
                     vmax = vmax.max(val);
                 }
@@ -540,8 +541,8 @@ pub fn pack_q4_k_matrix_row_major(weight: &Tensor) -> Result<Vec<u32>, CoreError
                 let m_hi = dmin_eff * f32::from(mn_q[chunk * 2 + 1]);
                 let k_chunk = blk * 256 + chunk * 64;
                 for l in 0..32 {
-                    let v_lo = w[(k_chunk + l) * n + col];
-                    let v_hi = w[(k_chunk + 32 + l) * n + col];
+                    let v_lo = read_w(k_chunk + l);
+                    let v_hi = read_w(k_chunk + 32 + l);
                     let q_lo = if s_lo > 0.0 {
                         (((v_lo + m_lo) / s_lo).round() as i32).clamp(0, 15) as u8
                     } else {
@@ -969,5 +970,16 @@ mod tests {
                 "q6_k mismatch at {idx}: exp={exp} got={got}"
             );
         }
+    }
+
+    #[test]
+    fn pack_q4_k_matrix_row_major_pads_non_256_inner_dim() {
+        let (k, n): (usize, usize) = (384, 4);
+        let data: Vec<f32> = (0..(k * n))
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let tensor = Tensor::from_slice(&data, vec![k, n]).unwrap();
+        let packed = pack_q4_k_matrix_row_major(&tensor).unwrap();
+        assert_eq!(packed.len(), n * k.div_ceil(256) * 36);
     }
 }

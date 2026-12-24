@@ -66,7 +66,13 @@ fn main(
                     let w_lo = sm1.x * f32(byte & 0x0fu) - sm1.y;
                     let w_hi = sm2.x * f32(byte >> 4u) - sm2.y;
                     let idx_lo = k_sub + lane;
-                    acc = acc + a[a_row_base + idx_lo] * w_lo + a[a_row_base + idx_lo + 32u] * w_hi;
+                    if (idx_lo < params.k) {
+                        acc = acc + a[a_row_base + idx_lo] * w_lo;
+                    }
+                    let idx_hi = idx_lo + 32u;
+                    if (idx_hi < params.k) {
+                        acc = acc + a[a_row_base + idx_hi] * w_hi;
+                    }
                 }
             }
         }

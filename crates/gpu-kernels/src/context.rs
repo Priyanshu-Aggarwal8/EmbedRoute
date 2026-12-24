@@ -102,6 +102,47 @@ fn validate_pipeline_cache_bytes(
     Ok(())
 }
 
+fn default_pipeline_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("embedroute").join("pipelines"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(local_app_data)
+                .join("EmbedRoute")
+                .join("pipelines"),
+        );
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("embedroute")
+                .join("pipelines")
+        })
+}
+
+fn resolve_pipeline_cache_dir() -> Option<PathBuf> {
+    match std::env::var_os("EMBEDROUTE_PIPELINE_CACHE_DIR") {
+        Some(raw) => {
+            let text = raw.to_string_lossy();
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("disabled")
+                || trimmed == "0"
+            {
+                None
+            } else {
+                Some(PathBuf::from(raw))
+            }
+        }
+        None => default_pipeline_cache_dir(),
+    }
+}
+
 fn load_pipeline_cache_file(
     cache_dir: Option<&Path>,
     adapter_info: &wgpu::AdapterInfo,
@@ -359,10 +400,9 @@ impl GpuContext {
             })
             .await?;
 
-        // EMBEDROUTE_PIPELINE_CACHE_DIR should point to a private, owner-only directory.
-        let cache_dir = std::env::var_os("EMBEDROUTE_PIPELINE_CACHE_DIR")
-            .filter(|v| v.to_str().map(|s| !s.trim().is_empty()).unwrap_or(true))
-            .map(PathBuf::from);
+        // EMBEDROUTE_PIPELINE_CACHE_DIR defaults to a per-user cache directory when unset.
+        // Set it to empty, "off", "none", "disabled", or "0" to disable caching explicitly.
+        let cache_dir = resolve_pipeline_cache_dir();
         let (pipeline_cache, pipeline_cache_path, pipeline_cache_status) =
             match load_pipeline_cache_file(
                 cache_dir.as_deref(),

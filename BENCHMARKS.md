@@ -496,6 +496,32 @@ embedroute-server bench-retrieval scifact_100x25.json 1 --rerank maxsim --rerank
 
 Note on stage1 vs stage2 latency: `dense` runs first in each precision sweep and pays the one-time `CachedMaxSimReranker` encoding for candidate documents (`~82–100 ms` p50); `ivf` and `hybrid` reuse cached token vectors (`~33–43 ms` p50). `peak_vram_estimate_bytes` for `f32` was `321,644,948` bytes (`132,605,952` weights + `189,038,996` scratch).
 
+### 3.7 BEIR SciFact `500×50` Quantization Parity (`MX450`, `Dx12`)
+
+Captured via `examples/convert_beir_corpus.py --format beir` on `scifact_500x50.json` (`500` docs, `50` test queries, `iters=1`, `--skip-cpu`) on `NVIDIA GeForce MX450 (Dx12)` (`supports_shader_f16=false`, so `f16_hw` cleanly resolves to `f16_packed`).
+
+```powershell
+$env:WGPU_BACKEND = "dx12"
+embedroute-server bench-retrieval scifact_500x50.json 1 --skip-cpu
+```
+
+| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gpu | f32 | dense | none | 0.800 | 0.860 | 0.870 | 0.843 | 0.839 | 16.64 | 31.37 | 48.6 | 126.46 | 750.0 |
+| gpu | f32 | ivf(c=4,p=2) | none | 0.800 | 0.860 | 0.890 | 0.849 | 0.840 | 29.29 | 32.66 | 39.5 | 126.46 | 759.9 |
+| gpu | f32 | hybrid(a=0.35) | none | 0.740 | 0.910 | 0.950 | 0.852 | 0.823 | 30.62 | 32.44 | 35.3 | 126.46 | 750.0 |
+| gpu | f16_packed | dense | none | 0.800 | 0.860 | 0.870 | 0.843 | 0.839 | 16.61 | 30.96 | 47.9 | 85.96 | 750.0 |
+| gpu | f16_packed | ivf(c=4,p=2) | none | 0.800 | 0.860 | 0.890 | 0.849 | 0.840 | 17.04 | 31.66 | 45.3 | 85.96 | 759.9 |
+| gpu | f16_packed | hybrid(a=0.35) | none | 0.740 | 0.910 | 0.950 | 0.852 | 0.823 | 17.86 | 31.79 | 43.2 | 85.96 | 750.0 |
+| gpu | i8_packed | dense | none | 0.800 | 0.860 | 0.890 | 0.850 | 0.841 | 28.47 | 32.53 | 41.2 | 65.71 | 750.0 |
+| gpu | i8_packed | ivf(c=4,p=2) | none | 0.780 | 0.840 | 0.870 | 0.831 | 0.823 | 28.37 | 32.87 | 42.6 | 65.71 | 759.9 |
+| gpu | i8_packed | hybrid(a=0.35) | none | 0.740 | 0.910 | 0.950 | 0.852 | 0.823 | 30.07 | 33.26 | 36.5 | 65.71 | 750.0 |
+| gpu | i4_packed | dense | none | 0.760 | 0.880 | 0.890 | 0.841 | 0.827 | 30.16 | 33.23 | 36.6 | 55.59 | 750.0 |
+| gpu | i4_packed | ivf(c=4,p=2) | none | 0.760 | 0.880 | 0.890 | 0.843 | 0.831 | 16.46 | 32.09 | 46.5 | 55.59 | 759.9 |
+| gpu | i4_packed | hybrid(a=0.35) | none | 0.740 | 0.910 | 0.950 | 0.859 | 0.834 | 30.84 | 33.49 | 33.7 | 55.59 | 750.0 |
+
+Note on full `5,183`-doc SciFact: on the 2 GB MX450 (`Vulkan`), `f32`, `f16`, and `f16_hw` completed in `~6m41s`–`7m17s` each before hitting a Windows `Device is lost` TDR on `i8` because `run_retrieval_benchmark` currently re-embeds documents per mode (`dense`/`ivf`/`hybrid`). Full `5,183`-doc capture remains open for a higher-memory GPU or after caching doc embeddings across modes.
+
 ## 4. Head-to-Head External Backend Comparison (Google Colab Tesla T4)
 
 Captured via [`examples/benchmarks/colab_t4_vs_backends.ipynb`](examples/benchmarks/colab_t4_vs_backends.ipynb) on a single free Google Colab T4 GPU running the exact same checkpoint (`BAAI/bge-small-en-v1.5`) and HTTP workload (`examples/bench_vs_backends.py --batch-size 8 --requests 120 --concurrency 8`) sequentially with VRAM freed between backends.
@@ -520,7 +546,7 @@ Key takeaways and caveats:
 
 - **`embedroute-f16_hw` vs. `vllm-embed`:** `+39.2%` throughput (`1,199.2` vs `861.6 vec/s`), `34.9%` lower p50 (`46.66` vs `71.63 ms`), `17.3%` lower p99 (`87.19` vs `105.45 ms`), and `85x` faster cold start (`1.05s` vs `89.62s`).
 - **`embedroute-f16_hw` vs. `infinity`:** `2.60x` throughput (`1,199.2` vs `461.9 vec/s`), `2.75x` lower p50 (`46.66` vs `128.14 ms`), `2.22x` lower p99 (`87.19` vs `193.55 ms`), and `14.5x`–`32x` faster cold start (`1.05s` vs `15.22s` cached / `34.05s` first-launch).
-- **`q4_k` caveat on `384`-dim models:** `embedroute-q4_k` was also tested and returned `120 OK / 0 Err` at `1.1 req/s` (`9.0 vec/s`, `p50 7,167.42 ms`) because it silently fell back to `"adapter":"cpu-golden","backend":"cpu","precision":"f32"` (no warning logged in `crates/server/src/backend.rs:702-710`). `Q4K` requires `k % 256 == 0` in `crates/gpu-kernels/src/bert.rs:40`, whereas `bge-small-en-v1.5` has `hidden_size=384`.
+- **`q4_k` caveat on `384`-dim models (fixed after `3193d75`):** In the `3193d75` T4 run above, `embedroute-q4_k` returned `120 OK / 0 Err` at `1.1 req/s` (`9.0 vec/s`, `p50 7,167.42 ms`) because it silently fell back to `"adapter":"cpu-golden","backend":"cpu","precision":"f32"` when `Q4K` rejected `384 % 256 != 0`. On `main` (post-`22452cc`), GPU fallback emits `tracing::warn!`, `pack_q4_k_matrix_row_major` + `matmul_bias_q4_k.wgsl` zero-pad non-`256` inner dimensions (verified live on `MX450 Vulkan` `bge-small-en-v1.5`: `cosine_similarity=0.9855`, `max_abs_diff=0.0264`, vs. `i4_packed` `0.9826` / `0.0310`), and `PipelineCache` defaults to a per-user cache directory (`miss` -> `hit`, `97,599` bytes persisted).
 - **Colab host notes:** Colab's built-in `node` process binds port `8080` (so EmbedRoute uses `18080`/`18051` in the updated notebook), and `infinity_emb v2` requires `--url-prefix /v1` to serve `/v1/embeddings` instead of returning `404`.
 - **Hugging Face TEI:** `pending capture` (requires a Docker GPU host; Colab has no Docker daemon).
 
@@ -553,6 +579,8 @@ These slots are intentionally empty until bare-metal captures are run on externa
 | **Model / Corpus** | `pending capture` |
 
 ### 5.3 Apple M1–M4 (macOS, Metal) — `pending capture`
+
+*Functional verification note:* GitHub Actions `test-macos-metal` (`macos-latest`, `aarch64-apple-darwin`, `WGPU_BACKEND=metal`, run `51616668887`) passes the full workspace test suite (`cargo test --workspace`). Bare-metal M1–M4 throughput/latency numbers remain pending external hardware capture in [Issue #2](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/issues/2).
 
 | Metadata | Value |
 | --- | --- |

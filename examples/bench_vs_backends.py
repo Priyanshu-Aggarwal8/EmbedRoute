@@ -14,8 +14,16 @@ PROMPTS = [
 ]
 
 
-def send_one(url: str, model: str | None, batch_size: int, timeout_s: float) -> tuple[bool, float]:
-    payload = {"input": [PROMPTS[i % len(PROMPTS)] for i in range(batch_size)]}
+def build_prompts(repeat: int) -> list[str]:
+    if repeat <= 1:
+        return PROMPTS
+    return [" ".join([p] * repeat) for p in PROMPTS]
+
+
+def send_one(
+    url: str, model: str | None, batch_size: int, prompts: list[str], timeout_s: float
+) -> tuple[bool, float]:
+    payload = {"input": [prompts[i % len(prompts)] for i in range(batch_size)]}
     if model:
         payload["model"] = model
     data = json.dumps(payload).encode("utf-8")
@@ -36,17 +44,25 @@ def send_one(url: str, model: str | None, batch_size: int, timeout_s: float) -> 
 
 
 def bench_target(
-    label: str, url: str, model: str | None, batch_size: int, requests: int, concurrency: int, timeout_s: float
+    label: str,
+    url: str,
+    model: str | None,
+    batch_size: int,
+    requests: int,
+    concurrency: int,
+    timeout_s: float,
+    prompt_repeat: int = 1,
 ) -> dict:
+    prompts = build_prompts(prompt_repeat)
     for _ in range(min(3, requests)):
-        send_one(url, model, batch_size, timeout_s)
+        send_one(url, model, batch_size, prompts, timeout_s)
 
     latencies = []
     errors = 0
     wall0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = [
-            pool.submit(send_one, url, model, batch_size, timeout_s)
+            pool.submit(send_one, url, model, batch_size, prompts, timeout_s)
             for _ in range(requests)
         ]
         for fut in concurrent.futures.as_completed(futs):
@@ -91,6 +107,12 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--requests", type=int, default=60)
     parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument(
+        "--prompt-repeat",
+        type=int,
+        default=1,
+        help="Repeat each base prompt N times to approximate longer sequences (e.g. ~20 for ~256 tokens, ~40 for ~512 tokens)",
+    )
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
@@ -106,6 +128,7 @@ def main() -> int:
                 args.requests,
                 args.concurrency,
                 args.timeout,
+                max(1, args.prompt_repeat),
             )
         )
 
