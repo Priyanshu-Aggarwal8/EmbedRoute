@@ -28,7 +28,7 @@ EmbedRoute (`v5.0.0`) replaces multi-container Python/CUDA microservices with on
   - OpenAI-compatible HTTP (`axum`): Studio UI (`GET /`), `/v1/studio/{catalog,tasks,routes,verify,bench}`, `POST /v1/embeddings` (`dimensions` + `float` | `base64`), `POST /v1/rerank` (`strategy: "auto" | "maxsim"`), `POST /v1/chat/completions` (`CausalScheduler`, `temperature`/`top_k`/`top_p`/`repetition_penalty`/`stop`, `response_format: json_object | json_schema`, `stream: true` SSE & JSON), `POST /v1/route`, `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`
   - gRPC (`tonic` HTTP/2): Binary Protobuf & JSON `HybridCodec` on `Embed`, `EmbedStream` (server-streaming), `Route`, `RouteBatch`, `Rerank`, and `/grpc.health.v1.Health/Check`
   - Security & observability: `x-request-id` headers, constant-time `EMBEDROUTE_API_KEY` Bearer auth, `EMBEDROUTE_MAX_INFLIGHT` (`429`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504`), async OTLP/HTTP span export (`OTEL_EXPORTER_OTLP_ENDPOINT`), Unix `SIGTERM` + `Ctrl+C` graceful drain
-  - Prebuilt release archives + multi-arch (`amd64`/`arm64`) GHCR Docker images, plus `examples/bench_compare.py` & `examples/fetch_model.py` (`bge-small`, `minilm`, `nomic`, `bge-reranker`, `modernbert`, `qwen2.5`, `smollm2`)
+  - Prebuilt release archives + multi-arch (`amd64`/`arm64`) GHCR Docker images, plus `examples/bench_vs_backends.py` & `examples/fetch_model.py` (`bge-small`, `minilm`, `nomic`, `bge-reranker`, `modernbert`, `qwen2.5`, `smollm2`)
 
 ## Key Files
 

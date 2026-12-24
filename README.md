@@ -94,7 +94,7 @@ cargo run -p embedroute-server --release -- serve
 Benchmark HTTP batch throughput across batch sizes `1`, `8`, and `32` against any running server:
 
 ```bash
-python examples/bench_compare.py --url http://127.0.0.1:8080 --iters 30
+python examples/bench_vs_backends.py --target embedroute=http://127.0.0.1:8080 --batch-size 8 --requests 60 --concurrency 8
 ```
 
 ### 2. Docker

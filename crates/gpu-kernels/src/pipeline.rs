@@ -14,7 +14,6 @@ use crate::kernels::attention::AttentionParams;
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
 use crate::{GpuContext, GpuError, buffer, dispatch::CompiledKernel};
 
-const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 
 struct ShardKernels {
@@ -320,7 +319,6 @@ impl PipelineCausalDecoder {
         let head_dim = hidden / heads;
         let kv_hidden = kv_heads * head_dim;
         let qkv_hidden = hidden + 2 * kv_hidden;
-        let cols_per_word = self.precision.cols_per_word();
 
         let hidden_bytes = (seq_len_usize * self.config.hidden_size * 4) as u64;
         let kv_bytes = (seq_len_usize * kv_hidden as usize * 4) as u64;
@@ -378,7 +376,7 @@ impl PipelineCausalDecoder {
                 m: seq_len,
                 n: qkv_hidden,
                 k: hidden,
-                n_pairs: qkv_hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(qkv_hidden, hidden),
             },
         );
         let mm_hh_p = buffer::uniform_buffer(
@@ -388,7 +386,7 @@ impl PipelineCausalDecoder {
                 m: seq_len,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, hidden),
             },
         );
         let mm_hi_p = buffer::uniform_buffer(
@@ -398,7 +396,7 @@ impl PipelineCausalDecoder {
                 m: seq_len,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(inter, hidden),
             },
         );
         let mm_ih_p = buffer::uniform_buffer(
@@ -408,7 +406,7 @@ impl PipelineCausalDecoder {
                 m: seq_len,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, inter),
             },
         );
         let rope_p = buffer::uniform_buffer(
@@ -486,14 +484,10 @@ impl PipelineCausalDecoder {
         );
 
         let wg_split = [(hidden / 2).div_ceil(WG_64), seq_len, 1];
-        let wg_mm_qkv = [
-            qkv_hidden.div_ceil(TILE_SIZE),
-            seq_len.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hh = [hidden.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
-        let wg_mm_hi = [inter.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
-        let wg_mm_ih = [hidden.div_ceil(TILE_SIZE), seq_len.div_ceil(TILE_SIZE), 1];
+        let wg_mm_qkv = self.precision.matmul_workgroups(qkv_hidden, seq_len);
+        let wg_mm_hh = self.precision.matmul_workgroups(hidden, seq_len);
+        let wg_mm_hi = self.precision.matmul_workgroups(inter, seq_len);
+        let wg_mm_ih = self.precision.matmul_workgroups(hidden, seq_len);
         let wg_i = [(seq_len * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
 
         for (i, layer) in shard.layers.iter().enumerate() {
@@ -603,7 +597,7 @@ impl PipelineCausalDecoder {
                     m: 1,
                     n: vocab,
                     k: hidden,
-                    n_pairs: vocab.div_ceil(cols_per_word),
+                    n_pairs: self.precision.matmul_n_pairs(vocab, hidden),
                 },
             );
             let logits_buf = buffer::storage_rw_buffer(ctx, "pipe-logits", (vocab * 4) as u64);
@@ -612,7 +606,7 @@ impl PipelineCausalDecoder {
                 &mut encoder,
                 "pipe-lm-head",
                 &[&mm_hv_p, &last_norm, lm_w, lm_b, &logits_buf],
-                [vocab.div_ceil(TILE_SIZE), 1, 1],
+                self.precision.matmul_workgroups(vocab, 1),
             );
             ctx.queue.submit(Some(encoder.finish()));
             buffer::readback_f32(ctx, &logits_buf, self.config.vocab_size)

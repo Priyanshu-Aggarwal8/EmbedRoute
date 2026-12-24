@@ -18,7 +18,9 @@ pub use decoder::{
     GpuCausalDecoder, KvPoolStats, PrefillChunkState, RowOutput, RowSampleMode,
 };
 pub use error::GpuError;
-pub use kernels::argmax::{RowSampleConfig, argmax_vocab_gpu, sample_gumbel_gpu};
+pub use kernels::argmax::{
+    RowSampleConfig, SampleMaskedParams, argmax_vocab_gpu, sample_gumbel_gpu, sample_masked_gpu,
+};
 pub use kernels::attention::{
     attention_gpu, attention_gqa_with_causal_gpu, attention_with_causal_gpu,
 };

@@ -2328,3 +2328,51 @@ fn matmul_bias_q4_k_matches_cpu_golden() {
     let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
     assert!(diff <= TOLERANCE, "matmul_bias_q4_k diff={diff}");
 }
+
+#[test]
+fn pack_q4_k_roundtrip_and_sample_masked_gpu_work() {
+    use embedroute_core::{JsonMaskState, TensorShape, pack_q4_k_matrix_row_major};
+    use embedroute_gpu::sample_masked_gpu;
+
+    let ctx = GpuContext::new().expect("GPU context required");
+
+    let k = 256_usize;
+    let n = 8_usize;
+    let w_data: Vec<f32> = (0..(k * n))
+        .map(|i| ((i as f32) * 0.071).sin() * 0.5)
+        .collect();
+    let w_tensor = Tensor::new(w_data, TensorShape::new(vec![k, n]).unwrap()).unwrap();
+    let packed_words = pack_q4_k_matrix_row_major(&w_tensor).unwrap();
+    let packed_bytes: Vec<u8> = packed_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(packed_bytes.len(), n * 144);
+    let a = Tensor::new(
+        (0..k).map(|i| ((i as f32) * 0.13).cos()).collect(),
+        TensorShape::new(vec![1, k]).unwrap(),
+    )
+    .unwrap();
+    let bias = Tensor::new(vec![0.1; n], TensorShape::new(vec![n]).unwrap()).unwrap();
+    let expected = matmul_bias_q4_k_cpu(&a, &packed_bytes, &bias, n).unwrap();
+    let actual = matmul_bias_q4_k_gpu(&ctx, &a, &packed_bytes, n, &bias).unwrap();
+    let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+    assert!(diff <= TOLERANCE, "packed q4_k gpu diff={diff}");
+
+    let pieces = vec![
+        "{".to_string(),
+        "bad".to_string(),
+        "\"k\"".to_string(),
+        ":1}".to_string(),
+        "</s>".to_string(),
+    ];
+    let state = JsonMaskState::new();
+    let allow = state.allow_bitset(&pieces, Some(4));
+    let logits = [1.0_f32, 10.0, 0.2, 0.1, 9.0];
+    let picked =
+        sample_masked_gpu(&ctx, &logits, 1, 5, Some(&allow), None, None, 1.0, 1, 0).unwrap();
+    assert_eq!(picked, vec![0]);
+
+    let seen = [1_u32 << 1];
+    let pen_logits = [2.0_f32, 3.0, 1.0, 0.0, 0.0];
+    let picked_pen =
+        sample_masked_gpu(&ctx, &pen_logits, 1, 5, None, Some(&seen), None, 2.0, 1, 0).unwrap();
+    assert_eq!(picked_pen, vec![0]);
+}

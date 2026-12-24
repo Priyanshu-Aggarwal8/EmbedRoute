@@ -281,6 +281,26 @@ impl JsonMaskState {
         probe.feed_str(piece)
     }
 
+    pub fn allow_bitset(&self, vocab_pieces: &[String], eos_token_id: Option<u32>) -> Vec<u32> {
+        let mut bits = vec![0_u32; vocab_pieces.len().div_ceil(32)];
+        let mut any_valid = false;
+        for (idx, piece) in vocab_pieces.iter().enumerate() {
+            let allowed = if Some(idx as u32) == eos_token_id {
+                self.is_complete()
+            } else {
+                self.allows_piece(piece)
+            };
+            if allowed {
+                bits[idx / 32] |= 1_u32 << (idx % 32);
+                any_valid = true;
+            }
+        }
+        if !any_valid {
+            bits.fill(u32::MAX);
+        }
+        bits
+    }
+
     pub fn select_next_token(
         &self,
         logits: &[f32],

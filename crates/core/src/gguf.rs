@@ -462,6 +462,110 @@ fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
     }
 }
 
+pub fn pack_q4_k_matrix_row_major(weight: &Tensor) -> Result<Vec<u32>, CoreError> {
+    let (k, n) = weight.dims_2d()?;
+    if k == 0 || !k.is_multiple_of(256) {
+        return Err(CoreError::InvalidConfig(format!(
+            "Q4_K packing requires inner dimension k multiple of 256, got {k}"
+        )));
+    }
+    let blocks_per_row = k / 256;
+    let w = weight.as_slice();
+    let mut raw_bytes = vec![0_u8; n * blocks_per_row * 144];
+    for col in 0..n {
+        for blk in 0..blocks_per_row {
+            let mut sub_scales = [0.0_f32; 8];
+            let mut sub_mins = [0.0_f32; 8];
+            let mut sub_max_scale = 0.0_f32;
+            let mut sub_max_min = 0.0_f32;
+            for sub in 0..8 {
+                let mut vmin = f32::INFINITY;
+                let mut vmax = f32::NEG_INFINITY;
+                let k_base = blk * 256 + sub * 32;
+                for i in 0..32 {
+                    let val = w[(k_base + i) * n + col];
+                    vmin = vmin.min(val);
+                    vmax = vmax.max(val);
+                }
+                let m = (-vmin).max(0.0);
+                let hi = vmax.max(0.0);
+                let sc = (hi + m) / 15.0;
+                sub_scales[sub] = sc;
+                sub_mins[sub] = m;
+                sub_max_scale = sub_max_scale.max(sc);
+                sub_max_min = sub_max_min.max(m);
+            }
+            let d = sub_max_scale / 63.0;
+            let dmin = sub_max_min / 63.0;
+            let d_f16 = crate::ops::f32_to_f16_bits(d);
+            let dmin_f16 = crate::ops::f32_to_f16_bits(dmin);
+            let d_eff = f16_bits_to_f32(d_f16);
+            let dmin_eff = f16_bits_to_f32(dmin_f16);
+
+            let mut sc_q = [0_u8; 8];
+            let mut mn_q = [0_u8; 8];
+            for sub in 0..8 {
+                sc_q[sub] = if d_eff > 0.0 {
+                    ((sub_scales[sub] / d_eff).round() as i32).clamp(0, 63) as u8
+                } else {
+                    0
+                };
+                mn_q[sub] = if dmin_eff > 0.0 {
+                    ((sub_mins[sub] / dmin_eff).round() as i32).clamp(0, 63) as u8
+                } else {
+                    0
+                };
+            }
+
+            let mut scales_12 = [0_u8; 12];
+            for j in 0..4 {
+                scales_12[j] = sc_q[j] & 63;
+                scales_12[j + 4] = mn_q[j] & 63;
+            }
+            for j in 4..8 {
+                scales_12[j + 4] = (sc_q[j] & 0x0f) | ((mn_q[j] & 0x0f) << 4);
+                scales_12[j - 4] |= (sc_q[j] >> 4) << 6;
+                scales_12[j] |= (mn_q[j] >> 4) << 6;
+            }
+
+            let dst = &mut raw_bytes[(col * blocks_per_row + blk) * 144..][..144];
+            dst[0..2].copy_from_slice(&d_f16.to_le_bytes());
+            dst[2..4].copy_from_slice(&dmin_f16.to_le_bytes());
+            dst[4..16].copy_from_slice(&scales_12);
+
+            for chunk in 0..4 {
+                let s_lo = d_eff * f32::from(sc_q[chunk * 2]);
+                let m_lo = dmin_eff * f32::from(mn_q[chunk * 2]);
+                let s_hi = d_eff * f32::from(sc_q[chunk * 2 + 1]);
+                let m_hi = dmin_eff * f32::from(mn_q[chunk * 2 + 1]);
+                let k_chunk = blk * 256 + chunk * 64;
+                for l in 0..32 {
+                    let v_lo = w[(k_chunk + l) * n + col];
+                    let v_hi = w[(k_chunk + 32 + l) * n + col];
+                    let q_lo = if s_lo > 0.0 {
+                        (((v_lo + m_lo) / s_lo).round() as i32).clamp(0, 15) as u8
+                    } else {
+                        0
+                    };
+                    let q_hi = if s_hi > 0.0 {
+                        (((v_hi + m_hi) / s_hi).round() as i32).clamp(0, 15) as u8
+                    } else {
+                        0
+                    };
+                    dst[16 + chunk * 32 + l] = q_lo | (q_hi << 4);
+                }
+            }
+        }
+    }
+    let words = raw_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    Ok(words)
+}
+
 pub fn decode_q4_k(raw: &[u8], num_elems: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(num_elems);
     for block in raw.as_chunks::<144>().0 {

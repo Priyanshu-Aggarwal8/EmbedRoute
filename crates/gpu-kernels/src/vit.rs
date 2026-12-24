@@ -12,7 +12,6 @@ use crate::bert::{
 use crate::kernels::attention::AttentionParams;
 use crate::{GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel};
 
-const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 
 struct VitLayerGpu {
@@ -111,8 +110,6 @@ impl GpuVitModel {
             } else {
                 precision
             };
-        let cols_per_word = effective_precision.cols_per_word();
-
         let matmul_shader = select_matmul_shader(ctx, effective_precision);
         let kernels = VitKernels {
             matmul_bias: CompiledKernel::new(ctx, "vit-matmul-bias", matmul_shader),
@@ -321,7 +318,7 @@ impl GpuVitModel {
                 m: num_patches as u32,
                 n: h as u32,
                 k: cfg.patch_dim() as u32,
-                n_pairs: (h as u32).div_ceil(cols_per_word),
+                n_pairs: effective_precision.matmul_n_pairs(h as u32, cfg.patch_dim() as u32),
             },
         );
         let seq_vec_len = buffer::uniform_buffer(
@@ -351,7 +348,7 @@ impl GpuVitModel {
                 m: seq as u32,
                 n: h as u32,
                 k: h as u32,
-                n_pairs: (h as u32).div_ceil(cols_per_word),
+                n_pairs: effective_precision.matmul_n_pairs(h as u32, h as u32),
             },
         );
         let mm_hi_params = buffer::uniform_buffer(
@@ -361,7 +358,7 @@ impl GpuVitModel {
                 m: seq as u32,
                 n: inter as u32,
                 k: h as u32,
-                n_pairs: (inter as u32).div_ceil(cols_per_word),
+                n_pairs: effective_precision.matmul_n_pairs(inter as u32, h as u32),
             },
         );
         let mm_ih_params = buffer::uniform_buffer(
@@ -371,7 +368,7 @@ impl GpuVitModel {
                 m: seq as u32,
                 n: h as u32,
                 k: inter as u32,
-                n_pairs: (h as u32).div_ceil(cols_per_word),
+                n_pairs: effective_precision.matmul_n_pairs(h as u32, inter as u32),
             },
         );
         let attn_params = buffer::uniform_buffer(
@@ -419,7 +416,7 @@ impl GpuVitModel {
                 m: 1,
                 n: out_dim as u32,
                 k: h as u32,
-                n_pairs: (out_dim as u32).div_ceil(cols_per_word),
+                n_pairs: effective_precision.matmul_n_pairs(out_dim as u32, h as u32),
             },
         );
 
@@ -635,7 +632,7 @@ impl GpuVitModel {
             &mut encoder,
             "vit-patch",
             &s.patch_bg,
-            [h.div_ceil(TILE_SIZE), num_patches.div_ceil(TILE_SIZE), 1],
+            self.precision.matmul_workgroups(h, num_patches),
         );
 
         let patch_bytes = (num_patches * h * 4) as u64;
@@ -661,9 +658,9 @@ impl GpuVitModel {
                 .encode_bound(&mut encoder, "vit-pre-ln", pre_ln, [seq, 1, 1]);
         }
 
-        let wg_hh = [h.div_ceil(TILE_SIZE), seq.div_ceil(TILE_SIZE), 1];
-        let wg_hi = [inter.div_ceil(TILE_SIZE), seq.div_ceil(TILE_SIZE), 1];
-        let wg_ih = [h.div_ceil(TILE_SIZE), seq.div_ceil(TILE_SIZE), 1];
+        let wg_hh = self.precision.matmul_workgroups(h, seq);
+        let wg_hi = self.precision.matmul_workgroups(inter, seq);
+        let wg_ih = self.precision.matmul_workgroups(h, seq);
         let wg_gelu = [(seq * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
 
         for bgs in &s.layer_bgs {
@@ -724,7 +721,7 @@ impl GpuVitModel {
                 &mut encoder,
                 "vit-head",
                 head_bg,
-                [(self.out_dim as u32).div_ceil(TILE_SIZE), 1, 1],
+                self.precision.matmul_workgroups(self.out_dim as u32, 1),
             );
             encoder.copy_buffer_to_buffer(&s.final_buf, 0, &s.staging_buf, 0, out_bytes);
         } else {

@@ -248,6 +248,15 @@ Default corpus (`16` documents, `8` queries, `iters=3`):
 | **`768`-dim `6L` (`seq64`, `I8Packed` `4x` compressed)** | `494.26 ms` | **`7.87 ms`** | **`62.8x`** |
 | Shared-KV FlashAttention (`seq512`, `768`-dim) | `126.15 ms` | **`12.15 ms`** | **`10.38x`** |
 | Utterance matrix cosine (`4096` x `384`) | `776.71 µs` | **`186.35 µs`** | **`4.17x`** |
+
+### 1.6 Live HTTP Soak & Concurrent Load (`bge-small-en-v1.5`, `f16_packed`, Vulkan release binary)
+
+Measured against `target/release/embedroute-server.exe serve` on `127.0.0.1:18080`:
+
+| Harness | Config | OK | Errors | Throughput | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `examples/soak_test.py` | `duration=10s`, `workers=4`, `--mutate` | `8,668` (`18` mutations) | `0` (`0` mut) | `~867 req/s` | `2.65` | — | `28.14` |
+| `examples/bench_vs_backends.py` | `batch_size=8`, `requests=40`, `concurrency=4` | `40` | `0` | `44.6 req/s` (`356.6 vec/s`) | `87.82` | `116.35` | `117.32` |
 | Router L1 exact cache hit | `341.14 ns` | n/a | n/a |
 | Router L2 cosine lookup (`64` routes) | `12.79 µs` | n/a | n/a |
 | Router coarse-to-fine `IVF` (`4,096` utterances, `k=64`, `nprobe=4`) | `112.38 µs` (vs `765.46 µs` flat) | n/a | `6.81x` |

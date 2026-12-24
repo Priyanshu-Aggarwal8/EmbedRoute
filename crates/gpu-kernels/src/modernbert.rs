@@ -13,7 +13,6 @@ use crate::{
     kernels::attention::AttentionParams,
 };
 
-const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 
 #[repr(C)]
@@ -702,7 +701,6 @@ impl GpuModernBertModel {
                 _pad: 0,
             }),
         );
-        let cols_per_word = self.precision.cols_per_word();
         ctx.queue.write_buffer(
             &cache.mm_qkv_params,
             0,
@@ -710,7 +708,7 @@ impl GpuModernBertModel {
                 m: total_tokens,
                 n: qkv_hidden,
                 k: hidden,
-                n_pairs: qkv_hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(qkv_hidden, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -720,7 +718,7 @@ impl GpuModernBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -730,7 +728,7 @@ impl GpuModernBertModel {
                 m: total_tokens,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(inter, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -740,7 +738,7 @@ impl GpuModernBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, inter),
             }),
         );
         ctx.queue.write_buffer(
@@ -799,26 +797,10 @@ impl GpuModernBertModel {
         let wg_emb = [hidden.div_ceil(WG_64), total_tokens, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
         let wg_split_rope = [(hidden / 2).div_ceil(WG_64), total_tokens, 1];
-        let wg_mm_qkv = [
-            qkv_hidden.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hh = [
-            hidden.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hi = [
-            inter.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_ih = [
-            hidden.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
+        let wg_mm_qkv = self.precision.matmul_workgroups(qkv_hidden, total_tokens);
+        let wg_mm_hh = self.precision.matmul_workgroups(hidden, total_tokens);
+        let wg_mm_hi = self.precision.matmul_workgroups(inter, total_tokens);
+        let wg_mm_ih = self.precision.matmul_workgroups(hidden, total_tokens);
 
         let mut encoder = ctx
             .device

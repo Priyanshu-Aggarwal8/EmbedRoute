@@ -609,6 +609,7 @@ impl BertEmbedder {
             WeightPrecision::F16Auto => "f16_packed",
             WeightPrecision::I8Packed => "i8_packed",
             WeightPrecision::I4Packed => "i4_packed",
+            WeightPrecision::Q4K => "q4_k",
         };
 
         match weights {
@@ -1562,6 +1563,7 @@ impl VisionEmbedder {
             WeightPrecision::F16Auto => "f16_hw",
             WeightPrecision::I8Packed => "i8_packed",
             WeightPrecision::I4Packed => "i4_packed",
+            WeightPrecision::Q4K => "q4_k",
         };
         let adapter_name = format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
         Ok(Self {

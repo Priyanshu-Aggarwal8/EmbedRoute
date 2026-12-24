@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use embedroute_core::{
     BertConfig, BertWeights, CoreError, I4_GROUP_SIZE, PoolingStrategy, Tensor, TensorShape,
     pack_f16_matrix_row_major, pack_i4_matrix_row_major, pack_i8_matrix_row_major,
+    pack_q4_k_matrix_row_major,
 };
 
 use crate::{
@@ -21,6 +22,7 @@ pub enum WeightPrecision {
     F16Auto,
     I8Packed,
     I4Packed,
+    Q4K,
 }
 
 impl WeightPrecision {
@@ -29,7 +31,21 @@ impl WeightPrecision {
             WeightPrecision::F32 => 1,
             WeightPrecision::F16Packed | WeightPrecision::F16Auto => 2,
             WeightPrecision::I8Packed => 4,
-            WeightPrecision::I4Packed => 8,
+            WeightPrecision::I4Packed | WeightPrecision::Q4K => 8,
+        }
+    }
+
+    pub fn matmul_n_pairs(self, n: u32, k: u32) -> u32 {
+        match self {
+            WeightPrecision::Q4K => k / 256,
+            _ => n.div_ceil(self.cols_per_word()),
+        }
+    }
+
+    pub fn matmul_workgroups(self, n: u32, m: u32) -> [u32; 3] {
+        match self {
+            WeightPrecision::Q4K => [n.div_ceil(64), m, 1],
+            _ => [n.div_ceil(TILE_SIZE), m.div_ceil(TILE_SIZE), 1],
         }
     }
 }
@@ -237,6 +253,15 @@ pub(crate) fn upload_linear_and_bias(
                 bytes,
             ))
         }
+        WeightPrecision::Q4K => {
+            let packed = pack_q4_k_matrix_row_major(weight)?;
+            let bytes = std::mem::size_of_val(packed.as_slice());
+            Ok((
+                buffer::storage_read_u32(ctx, w_label, &packed),
+                buffer::storage_read_f32(ctx, b_label, bias.as_slice()),
+                bytes,
+            ))
+        }
     }
 }
 
@@ -253,6 +278,7 @@ pub(crate) fn select_matmul_shader(
         WeightPrecision::F16Auto => wgpu::include_wgsl!("shaders/matmul_bias_f16.wgsl"),
         WeightPrecision::I8Packed => wgpu::include_wgsl!("shaders/matmul_bias_i8.wgsl"),
         WeightPrecision::I4Packed => wgpu::include_wgsl!("shaders/matmul_bias_i4.wgsl"),
+        WeightPrecision::Q4K => wgpu::include_wgsl!("shaders/matmul_bias_q4_k.wgsl"),
     }
 }
 
@@ -943,7 +969,6 @@ impl GpuBertModel {
                 _pad: 0,
             }),
         );
-        let cols_per_word = self.precision.cols_per_word();
         ctx.queue.write_buffer(
             &cache.mm_hh_params,
             0,
@@ -951,7 +976,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -961,7 +986,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(inter, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -971,7 +996,7 @@ impl GpuBertModel {
                 m: total_tokens,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, inter),
             }),
         );
         ctx.queue.write_buffer(
@@ -1015,21 +1040,9 @@ impl GpuBertModel {
 
         let wg_emb = [hidden.div_ceil(WG_64), total_tokens, 1];
         let wg_i = [(total_tokens * inter).div_ceil(WG_64).min(MAX_WG_1D), 1, 1];
-        let wg_mm_hh = [
-            hidden.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hi = [
-            inter.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_ih = [
-            hidden.div_ceil(TILE_SIZE),
-            total_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
+        let wg_mm_hh = self.precision.matmul_workgroups(hidden, total_tokens);
+        let wg_mm_hi = self.precision.matmul_workgroups(inter, total_tokens);
+        let wg_mm_ih = self.precision.matmul_workgroups(hidden, total_tokens);
 
         let mut encoder = ctx
             .device

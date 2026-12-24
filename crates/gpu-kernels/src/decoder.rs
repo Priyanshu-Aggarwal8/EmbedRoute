@@ -16,7 +16,6 @@ use crate::kernels::paged_attention::{PagedAttentionParams, ReshapeAndCacheParam
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
 use crate::{GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel};
 
-const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 pub const DEFAULT_DECODER_MAX_CONTEXT: usize = 2048;
 pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 512;
@@ -2027,8 +2026,6 @@ impl GpuCausalDecoder {
         let head_dim = hidden / heads;
         let kv_hidden = kv_heads * head_dim;
         let qkv_hidden = hidden + 2 * kv_hidden;
-        let cols_per_word = self.precision.cols_per_word();
-
         ctx.queue.write_buffer(
             &session.emb_params,
             0,
@@ -2056,7 +2053,7 @@ impl GpuCausalDecoder {
                 m: num_tokens,
                 n: qkv_hidden,
                 k: hidden,
-                n_pairs: qkv_hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(qkv_hidden, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -2066,7 +2063,7 @@ impl GpuCausalDecoder {
                 m: num_tokens,
                 n: hidden,
                 k: hidden,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -2076,7 +2073,7 @@ impl GpuCausalDecoder {
                 m: num_tokens,
                 n: inter,
                 k: hidden,
-                n_pairs: inter.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(inter, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -2086,7 +2083,7 @@ impl GpuCausalDecoder {
                 m: num_tokens,
                 n: hidden,
                 k: inter,
-                n_pairs: hidden.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(hidden, inter),
             }),
         );
         ctx.queue.write_buffer(
@@ -2096,7 +2093,7 @@ impl GpuCausalDecoder {
                 m: lm_rows,
                 n: vocab,
                 k: hidden,
-                n_pairs: vocab.div_ceil(cols_per_word),
+                n_pairs: self.precision.matmul_n_pairs(vocab, hidden),
             }),
         );
         ctx.queue.write_buffer(
@@ -2172,22 +2169,10 @@ impl GpuCausalDecoder {
             KvCachePrecision::F16 => num_tokens * kv_heads * (head_dim / 2),
         };
         let wg_reshape = [reshape_items.div_ceil(WG_64), 1, 1];
-        let wg_mm_qkv = [
-            qkv_hidden.div_ceil(TILE_SIZE),
-            num_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hh = [
-            hidden.div_ceil(TILE_SIZE),
-            num_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
-        let wg_mm_hi = [inter.div_ceil(TILE_SIZE), num_tokens.div_ceil(TILE_SIZE), 1];
-        let wg_mm_ih = [
-            hidden.div_ceil(TILE_SIZE),
-            num_tokens.div_ceil(TILE_SIZE),
-            1,
-        ];
+        let wg_mm_qkv = self.precision.matmul_workgroups(qkv_hidden, num_tokens);
+        let wg_mm_hh = self.precision.matmul_workgroups(hidden, num_tokens);
+        let wg_mm_hi = self.precision.matmul_workgroups(inter, num_tokens);
+        let wg_mm_ih = self.precision.matmul_workgroups(hidden, num_tokens);
 
         self.kernels
             .embed_lookup
@@ -2296,11 +2281,7 @@ impl GpuCausalDecoder {
             .into());
         }
         let vocab = self.config.vocab_size as u32;
-        let wg_mm_hv = [
-            vocab.div_ceil(TILE_SIZE),
-            (lm_rows as u32).div_ceil(TILE_SIZE),
-            1,
-        ];
+        let wg_mm_hv = self.precision.matmul_workgroups(vocab, lm_rows as u32);
         self.kernels.matmul_bias.encode_bound(
             &mut encoder,
             "dec-lm-head",

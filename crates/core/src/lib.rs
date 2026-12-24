@@ -16,7 +16,7 @@ pub use config::{ModelConfig, ModelWeights};
 pub use error::CoreError;
 pub use gguf::{
     GgmlType, GgufFile, is_gguf_bytes, load_modernbert_from_gguf_bytes,
-    load_modernbert_from_gguf_file,
+    load_modernbert_from_gguf_file, pack_q4_k_matrix_row_major,
 };
 pub use json_mask::JsonMaskState;
 pub use modernbert::{
