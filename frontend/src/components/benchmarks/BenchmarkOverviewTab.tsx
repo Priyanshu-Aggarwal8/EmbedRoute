@@ -1,0 +1,350 @@
+import {
+  HorizontalSpeedupChart,
+  WeightFootprintBars,
+} from '@/components/benchmarks/BenchmarkCharts';
+import { CountUp, MagicBentoCard } from '@/components/motion/ReactBits';
+import { ArrowForwardIcon, PlayIcon } from '@/components/ui/Icons';
+import { Badge, Button } from '@/components/ui/Primitives';
+import {
+  HEAD_TO_HEAD_T4,
+  HEAD_TO_HEAD_T4_META,
+  SCIFACT_500X50_PARITY,
+  WEIGHT_FOOTPRINT_POINTS,
+} from '@/data/verifiedBenchmarks';
+
+export function BenchmarkOverviewTab({
+  onJumpToRunner,
+  onJumpToExplorer,
+}: {
+  readonly onJumpToRunner: () => void;
+  readonly onJumpToExplorer: () => void;
+}) {
+  const maxT4Vec = Math.max(...HEAD_TO_HEAD_T4.map((r) => r.vecPerSec), 1);
+
+  return (
+    <div className="space-y-6">
+      {/* 4 Crisp KPI Highlights */}
+      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <MagicBentoCard className="min-w-0 p-5">
+          <div
+            className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            <span>Tesla T4 (Vulkan)</span>
+            <Badge tone="ok">+39% vs vLLM</Badge>
+          </div>
+          <div
+            className="mt-2 font-mono text-2xl font-black tabular-nums"
+            style={{ color: 'var(--md-sys-color-primary)' }}
+          >
+            <CountUp to={1199.2} decimals={1} suffix=" vec/s" />
+          </div>
+          <p
+            className="mt-1 font-mono text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            f16_hw · 1.05s cold · 46.66 ms p50
+          </p>
+        </MagicBentoCard>
+
+        <MagicBentoCard className="min-w-0 p-5">
+          <div
+            className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            <span>RTX 4050 (DX12)</span>
+            <Badge tone="info">162.7x CPU</Badge>
+          </div>
+          <div className="mt-2 font-mono text-2xl font-black tabular-nums">
+            <CountUp to={2066.3} decimals={1} suffix=" vec/s" />
+          </div>
+          <p
+            className="mt-1 font-mono text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            batch=32 f16_packed · 15.98 ms p50
+          </p>
+        </MagicBentoCard>
+
+        <MagicBentoCard className="min-w-0 p-5">
+          <div
+            className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            <span>Intel iGPU (DX12)</span>
+            <Badge tone="ok">7.7x CPU</Badge>
+          </div>
+          <div
+            className="mt-2 font-mono text-2xl font-black tabular-nums"
+            style={{ color: 'var(--md-ext-success)' }}
+          >
+            <CountUp to={170.8} decimals={1} suffix=" vec/s" />
+          </div>
+          <p
+            className="mt-1 font-mono text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            batch=32 f16_packed · shared RAM
+          </p>
+        </MagicBentoCard>
+
+        <MagicBentoCard className="min-w-0 p-5">
+          <div
+            className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            <span>SciFact 500×50</span>
+            <Badge tone="neutral">2.27x pack</Badge>
+          </div>
+          <div className="mt-2 font-mono text-2xl font-black tabular-nums">0.841</div>
+          <p
+            className="mt-1 font-mono text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            i4_packed NDCG@10 vs 0.843 f32
+          </p>
+        </MagicBentoCard>
+      </section>
+
+      {/* Primary Feature: Tesla T4 Head-to-Head */}
+      <MagicBentoCard className="min-w-0 space-y-5 p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div
+              className="font-mono text-[10px] font-bold tracking-widest uppercase"
+              style={{ color: 'var(--md-sys-color-primary)' }}
+            >
+              HEAD-TO-HEAD // {HEAD_TO_HEAD_T4_META.gpu} ({HEAD_TO_HEAD_T4_META.commit})
+            </div>
+            <h2 className="mt-0.5 text-lg font-black tracking-tight">
+              EmbedRoute (Vulkan, Zero CUDA) vs. vLLM &amp; Infinity
+            </h2>
+            <p
+              className="mt-1 font-mono text-[11px]"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              {HEAD_TO_HEAD_T4_META.workload} · Driver {HEAD_TO_HEAD_T4_META.driver}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="primary" onClick={onJumpToRunner}>
+              <PlayIcon className="h-3.5 w-3.5" />
+              Run Live
+            </Button>
+            <Button size="sm" variant="outlined" onClick={onJumpToExplorer}>
+              <span>All Baselines</span>
+              <ArrowForwardIcon className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+
+        {/* Visual Throughput Bars */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <div className="space-y-2.5 lg:col-span-5">
+            <div
+              className="font-mono text-[10px] font-bold tracking-wider uppercase"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              Throughput (vec/s, higher is better)
+            </div>
+            <div className="space-y-2.5">
+              {[HEAD_TO_HEAD_T4[0]!, HEAD_TO_HEAD_T4[1]!, HEAD_TO_HEAD_T4[4]!, HEAD_TO_HEAD_T4[5]!].map(
+                (row) => {
+                  const pct = Math.max(4, (row.vecPerSec / maxT4Vec) * 100);
+                  return (
+                    <div key={row.id} className="space-y-1">
+                      <div className="flex items-center justify-between font-mono text-xs">
+                        <span className="font-semibold">
+                          {row.backend}
+                          <span className="ml-1.5 text-[10px] font-normal opacity-65">
+                            {row.id === 'er-f16_hw'
+                              ? 'f16_hw'
+                              : row.id === 'er-i8'
+                                ? 'i8'
+                                : row.id === 'vllm'
+                                  ? 'CUDA fp16'
+                                  : 'CUDA'}
+                          </span>
+                        </span>
+                        <span className="font-bold tabular-nums">{row.vecPerSec.toFixed(1)}</span>
+                      </div>
+                      <div
+                        className="h-2 w-full overflow-hidden rounded-full"
+                        style={{ backgroundColor: 'var(--md-sys-color-surface-container-highest)' }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: row.isEmbedRoute
+                              ? row.id === 'er-f16_hw'
+                                ? 'var(--md-sys-color-primary)'
+                                : 'var(--md-ext-success)'
+                              : 'var(--md-sys-color-outline)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                },
+              )}
+            </div>
+            <div className="pt-2">
+              <div
+                className="mb-2 font-mono text-[10px] font-bold tracking-wider uppercase"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                Cold-Start Advantage vs. vLLM
+              </div>
+              <HorizontalSpeedupChart
+                items={[
+                  {
+                    id: 'cold-er',
+                    label: 'EmbedRoute vs. vLLM cold start',
+                    value: 89.62 / 1.05,
+                    detail: '1.05s vs 89.62s',
+                    color: 'var(--md-sys-color-primary)',
+                  },
+                  {
+                    id: 'cold-inf',
+                    label: 'EmbedRoute vs. Infinity (uncached)',
+                    value: 34.05 / 1.05,
+                    detail: '1.05s vs 34.05s',
+                    color: 'var(--md-ext-success)',
+                  },
+                ]}
+              />
+            </div>
+          </div>
+
+          <div
+            className="overflow-x-auto rounded-2xl border lg:col-span-7"
+            style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)' }}
+          >
+            <table className="w-full border-collapse text-left font-mono text-xs">
+              <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+                <tr>
+                  <th className="px-4 py-3">Backend</th>
+                  <th className="px-4 py-3">Precision / Stack</th>
+                  <th className="px-4 py-3 text-right">Cold (s)</th>
+                  <th className="px-4 py-3 text-right">vec/s</th>
+                  <th className="px-4 py-3 text-right">p50 (ms)</th>
+                  <th className="px-4 py-3 text-right">p99 (ms)</th>
+                </tr>
+              </thead>
+              <tbody
+                className="divide-y"
+                style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
+              >
+                {HEAD_TO_HEAD_T4.map((row) => (
+                  <tr
+                    key={row.id}
+                    style={{
+                      backgroundColor:
+                        row.id === 'er-f16_hw'
+                          ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 28%, transparent)'
+                          : undefined,
+                    }}
+                  >
+                    <td className="px-4 py-3 font-bold whitespace-nowrap">{row.backend}</td>
+                    <td className="px-4 py-3 opacity-85">{row.runtime}</td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap tabular-nums">
+                      {row.coldStartS.toFixed(2)}
+                      {row.coldStartNote && (
+                        <span className="block text-[10px] opacity-60">{row.coldStartNote}</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-bold tabular-nums">
+                      {row.vecPerSec.toFixed(1)}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums">{row.p50Ms.toFixed(2)}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">{row.p99Ms.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </MagicBentoCard>
+
+      {/* Bottom Balanced 2-Col Strip */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <MagicBentoCard className="min-w-0 space-y-4 p-6">
+          <div>
+            <div
+              className="font-mono text-[10px] font-bold tracking-widest uppercase"
+              style={{ color: 'var(--md-sys-color-primary)' }}
+            >
+              VRAM FOOTPRINT // bge-small-en-v1.5
+            </div>
+            <h3 className="mt-0.5 text-base font-black tracking-tight">
+              GPU Weight Compression
+            </h3>
+          </div>
+          <WeightFootprintBars items={WEIGHT_FOOTPRINT_POINTS} />
+        </MagicBentoCard>
+
+        <MagicBentoCard className="min-w-0 space-y-4 p-6">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div
+                className="font-mono text-[10px] font-bold tracking-widest uppercase"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+              >
+                BEIR SCIFACT 500×50 // MX450 DX12
+              </div>
+              <h3 className="mt-0.5 text-base font-black tracking-tight">
+                Quantization Retrieval Parity
+              </h3>
+            </div>
+            <Badge tone="ok">f16 exact parity</Badge>
+          </div>
+          <div
+            className="overflow-x-auto rounded-2xl border"
+            style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)' }}
+          >
+            <table className="w-full border-collapse text-left font-mono text-xs">
+              <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+                <tr>
+                  <th className="px-3.5 py-2.5">Precision</th>
+                  <th className="px-3.5 py-2.5 text-right">Weights</th>
+                  <th className="px-3.5 py-2.5 text-right">Dense R@10</th>
+                  <th className="px-3.5 py-2.5 text-right">NDCG@10</th>
+                  <th className="px-3.5 py-2.5 text-right">Hybrid</th>
+                </tr>
+              </thead>
+              <tbody
+                className="divide-y"
+                style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
+              >
+                {SCIFACT_500X50_PARITY.map((row) => (
+                  <tr key={row.precision}>
+                    <td className="px-3.5 py-2.5 font-bold">{row.precision}</td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums">
+                      {row.weightsMb.toFixed(1)} MB
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums">
+                      {row.denseR10.toFixed(3)}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right font-bold tabular-nums">
+                      {row.denseNdcg10.toFixed(3)}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums">
+                      {row.hybridNdcg10.toFixed(3)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p
+            className="font-mono text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            i8_packed cuts resident weights by 48% while matching or beating f32 NDCG@10 (0.850 vs 0.843).
+          </p>
+        </MagicBentoCard>
+      </div>
+    </div>
+  );
+}
