@@ -71,7 +71,9 @@ Full tables live in [BENCHMARKS.md](BENCHMARKS.md). Highlighted measured results
 | RTX 4050 Laptop (6 GB) | Vulkan `i8_packed` (`4x`) | `32` | `1,779.4 vec/s` (`147.8x` vs CPU) | `18.07 ms` p50 |
 | GeForce MX450 (Vulkan) | `soak_test.py` (`f16_packed`, 4 workers, `--mutate`) | `1` | `~867 req/s` (`8,668` OK, `0` err) | `2.65 ms` p50 / `28.14 ms` p99 |
 | GeForce MX450 (Vulkan) | `/v1/route` L1 cache hit | `1` | — | `0.0063 ms` (`6.3 µs`) |
-| Google Colab T4 | EmbedRoute vs Infinity vs vLLM | `8` | *pending capture* — [run notebook](examples/benchmarks/colab_t4_vs_backends.ipynb) | [Issue #4](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/issues/4) |
+| Google Colab T4 (Vulkan, zero CUDA) | `embedroute-f16_hw` (`1.05s` cold) | `8` | **`1,199.2 vec/s`** (`149.9 req/s`) | **`46.66 ms` p50 / `87.19 ms` p99** |
+| Google Colab T4 (CUDA, baseline) | `vllm-embed` (`89.62s` cold) | `8` | `861.6 vec/s` (`107.7 req/s`) | `71.63 ms` p50 / `105.45 ms` p99 |
+| Google Colab T4 (CUDA, baseline) | `infinity` (`15.22s` cached / `34.05s` cold) | `8` | `461.9 vec/s` (`57.7 req/s`) | `128.14 ms` p50 / `193.55 ms` p99 |
 | AMD RDNA / Apple M1–M4 | RADV / DX12 / Metal | — | *pending capture* | [Issue #1](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/issues/1) · [Issue #2](https://github.com/Priyanshu-Aggarwal8/EmbedRoute/issues/2) |
 
 *Note: Portable WGSL trades peak vendor-kernel FLOPs (cuBLAS/CUDA, MLX) for single-binary portability across Vulkan, Metal, and DX12.*

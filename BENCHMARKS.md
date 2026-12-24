@@ -496,11 +496,39 @@ embedroute-server bench-retrieval scifact_100x25.json 1 --rerank maxsim --rerank
 
 Note on stage1 vs stage2 latency: `dense` runs first in each precision sweep and pays the one-time `CachedMaxSimReranker` encoding for candidate documents (`~82–100 ms` p50); `ivf` and `hybrid` reuse cached token vectors (`~33–43 ms` p50). `peak_vram_estimate_bytes` for `f32` was `321,644,948` bytes (`132,605,952` weights + `189,038,996` scratch).
 
-## 4. Pending Bare-Metal Vendor Captures
+## 4. Head-to-Head External Backend Comparison (Google Colab Tesla T4)
+
+Captured via [`examples/benchmarks/colab_t4_vs_backends.ipynb`](examples/benchmarks/colab_t4_vs_backends.ipynb) on a single free Google Colab T4 GPU running the exact same checkpoint (`BAAI/bge-small-en-v1.5`) and HTTP workload (`examples/bench_vs_backends.py --batch-size 8 --requests 120 --concurrency 8`) sequentially with VRAM freed between backends.
+
+| Metadata | Value |
+| --- | --- |
+| **GPU Adapter** | `NVIDIA Tesla T4` (`15,360 MiB`, `DiscreteGpu`, `supports_shader_f16=true`, `supports_pipeline_cache=true`) |
+| **Driver / Vulkan** | NVIDIA driver `580.82.07`, CUDA `13.0`, Vulkan API `1.4.312` (`libnvidia-gl-580` + `/usr/share/vulkan/icd.d/nvidia_icd.json`) |
+| **Commit SHA** | `3193d75` (`embedroute-server` release binary, `pipeline_cache_status="disabled"`) |
+| **Workload** | `POST /v1/embeddings`, `model=BAAI/bge-small-en-v1.5`, `batch_size=8`, `requests=120`, `concurrency=8` |
+
+| Backend | Runtime / Precision | Cold start (s) | OK | Err | req/s | vec/s | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `embedroute-f16_hw` | Vulkan `f16_hw` (zero CUDA) | **1.05** | 120 | 0 | **149.9** | **1,199.2** | **46.66** | **77.27** | **87.19** |
+| `embedroute-i8` | Vulkan `i8_packed` (zero CUDA) | **1.04** | 120 | 0 | 133.4 | 1,067.0 | 53.73 | 80.07 | 115.59 |
+| `embedroute-f32` | Vulkan `f32` (zero CUDA) | **1.04** | 120 | 0 | 126.9 | 1,015.6 | 55.98 | 91.61 | 105.49 |
+| `embedroute-i4` | Vulkan `i4_packed` (zero CUDA) | **1.04** | 120 | 0 | 126.5 | 1,011.6 | 55.99 | 102.90 | 138.90 |
+| `vllm-embed` | CUDA (`--runner pooling --dtype float16`) | 89.62 | 120 | 0 | 107.7 | 861.6 | 71.63 | 99.01 | 105.45 |
+| `infinity` | CUDA/PyTorch (`v2 --url-prefix /v1`) | 15.22 (34.05 uncached) | 120 | 0 | 57.7 | 461.9 | 128.14 | 176.31 | 193.55 |
+
+Key takeaways and caveats:
+
+- **`embedroute-f16_hw` vs. `vllm-embed`:** `+39.2%` throughput (`1,199.2` vs `861.6 vec/s`), `34.9%` lower p50 (`46.66` vs `71.63 ms`), `17.3%` lower p99 (`87.19` vs `105.45 ms`), and `85x` faster cold start (`1.05s` vs `89.62s`).
+- **`embedroute-f16_hw` vs. `infinity`:** `2.60x` throughput (`1,199.2` vs `461.9 vec/s`), `2.75x` lower p50 (`46.66` vs `128.14 ms`), `2.22x` lower p99 (`87.19` vs `193.55 ms`), and `14.5x`–`32x` faster cold start (`1.05s` vs `15.22s` cached / `34.05s` first-launch).
+- **`q4_k` caveat on `384`-dim models:** `embedroute-q4_k` was also tested and returned `120 OK / 0 Err` at `1.1 req/s` (`9.0 vec/s`, `p50 7,167.42 ms`) because it silently fell back to `"adapter":"cpu-golden","backend":"cpu","precision":"f32"` (no warning logged in `crates/server/src/backend.rs:702-710`). `Q4K` requires `k % 256 == 0` in `crates/gpu-kernels/src/bert.rs:40`, whereas `bge-small-en-v1.5` has `hidden_size=384`.
+- **Colab host notes:** Colab's built-in `node` process binds port `8080` (so EmbedRoute uses `18080`/`18051` in the updated notebook), and `infinity_emb v2` requires `--url-prefix /v1` to serve `/v1/embeddings` instead of returning `404`.
+- **Hugging Face TEI:** `pending capture` (requires a Docker GPU host; Colab has no Docker daemon).
+
+## 5. Pending Bare-Metal Vendor Captures
 
 These slots are intentionally empty until bare-metal captures are run on external hardware. Follow the **Reproducible Capture Protocol** at the top of this file and replace `pending capture` cells with exact tool output.
 
-### 4.1 AMD RDNA (Linux RADV, Vulkan) — `pending capture`
+### 5.1 AMD RDNA (Linux RADV, Vulkan) — `pending capture`
 
 | Metadata | Value |
 | --- | --- |
@@ -512,7 +540,7 @@ These slots are intentionally empty until bare-metal captures are run on externa
 | **Commit SHA / Toolchain** | `pending capture` |
 | **Model / Corpus** | `pending capture` |
 
-### 4.2 AMD RDNA (Windows DirectX 12) — `pending capture`
+### 5.2 AMD RDNA (Windows DirectX 12) — `pending capture`
 
 | Metadata | Value |
 | --- | --- |
@@ -524,7 +552,7 @@ These slots are intentionally empty until bare-metal captures are run on externa
 | **Commit SHA / Toolchain** | `pending capture` |
 | **Model / Corpus** | `pending capture` |
 
-### 4.3 Apple M1–M4 (macOS, Metal) — `pending capture`
+### 5.3 Apple M1–M4 (macOS, Metal) — `pending capture`
 
 | Metadata | Value |
 | --- | --- |
