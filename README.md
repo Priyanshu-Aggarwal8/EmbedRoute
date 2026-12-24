@@ -20,6 +20,18 @@ Run `BERT`, `RoBERTa`, `Nomic`, and `ModernBERT` embeddings, semantic routing, a
 
 > **Project status:** `main` is at `7.0.0` (latest tagged release: `v6.0.0`). After a rapid initial buildout from `v0.1.0` to `v7.0.0`, the API is stabilizing on `v7.x` with focus on the core embedding and semantic routing path, cross-GPU captures, and head-to-head benchmarks against TEI, Infinity, and vLLM.
 
+### Head-to-Head on Google Colab Tesla T4 (`BAAI/bge-small-en-v1.5`)
+
+Same checkpoint, same HTTP workload (`batch_size=8`, `requests=120`, `concurrency=8`, `POST /v1/embeddings`), run sequentially on one T4 (`15,360 MiB`, driver `580.82.07`, commit `3193d75`). [Reproduce in Colab](examples/benchmarks/colab_t4_vs_backends.ipynb)
+
+| Backend | Cold start | Throughput | p50 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| **EmbedRoute (`f16_hw`, Vulkan, zero CUDA)** | **`1.05 s`** | **`1,199.2 vec/s`** (`149.9 req/s`) | **`46.66 ms`** | **`87.19 ms`** |
+| vLLM (`--runner pooling`, CUDA `fp16`) | `89.62 s` | `861.6 vec/s` (`107.7 req/s`) | `71.63 ms` | `105.45 ms` |
+| Infinity (`v2 --url-prefix /v1`, CUDA) | `15.22 s` cached (`34.05 s` cold) | `461.9 vec/s` (`57.7 req/s`) | `128.14 ms` | `193.55 ms` |
+
+*`+39.2%` throughput, `34.9%` lower p50, and `85×` faster cold start than vLLM (CUDA); `2.60×` throughput and `2.75×` lower p50 than Infinity. Full precision sweep, metadata, and caveats (`q4_k` requires `k % 256 == 0`; TEI pending Docker host) in [BENCHMARKS.md §4](BENCHMARKS.md#4-head-to-head-external-backend-comparison-google-colab-tesla-t4).*
+
 ## Why EmbedRoute?
 
 Serving small embedding models and intent routing in production usually pulls in multi-GB CUDA containers, C++ tokenizer FFI, and a separate routing service. EmbedRoute puts tokenization, quantized `wgpu` inference, L1/L1.5 caching, and IVF/BM25 route lookup into **one static Rust binary**.

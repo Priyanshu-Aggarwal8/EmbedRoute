@@ -674,30 +674,60 @@ impl BertEmbedder {
                 } else {
                     "bert"
                 };
-                if !force_cpu
-                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
-                    && let Ok(model) =
-                        GpuBertModel::from_weights_with_precision(&ctx, &bert, precision)
-                {
-                    let adapter_name =
-                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
-                    let precision_str = resolve_precision(&ctx);
-                    return Ok(Self {
-                        tokenizer,
-                        max_seq_len,
-                        dim,
-                        arch,
-                        precision: precision_str,
-                        model_name,
-                        adapter_name,
-                        backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::BertGpu(Box::new((Arc::new(ctx), model)))),
-                        decoder: None,
-                        vocab_pieces_cache: OnceLock::new(),
-                        rerank_head: None,
-                        stats,
-                        batcher: None,
-                    });
+                if !force_cpu {
+                    match GpuContext::from_adapter_selector(effective_selector) {
+                        Ok(ctx) => {
+                            let adapter_name = format!(
+                                "{} ({:?})",
+                                ctx.adapter_info.name, ctx.adapter_info.backend
+                            );
+                            match GpuBertModel::from_weights_with_precision(&ctx, &bert, precision)
+                            {
+                                Ok(model) => {
+                                    let precision_str = resolve_precision(&ctx);
+                                    return Ok(Self {
+                                        tokenizer,
+                                        max_seq_len,
+                                        dim,
+                                        arch,
+                                        precision: precision_str,
+                                        model_name,
+                                        adapter_name,
+                                        backend_kind: "gpu",
+                                        engine: Arc::new(ComputeEngine::BertGpu(Box::new((
+                                            Arc::new(ctx),
+                                            model,
+                                        )))),
+                                        decoder: None,
+                                        vocab_pieces_cache: OnceLock::new(),
+                                        rerank_head: None,
+                                        stats,
+                                        batcher: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        model = %model_name,
+                                        arch = arch,
+                                        adapter = %adapter_name,
+                                        requested_precision = ?precision,
+                                        error = %err,
+                                        "GPU model init failed; falling back to CPU f32"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                model = %model_name,
+                                arch = arch,
+                                selector = ?effective_selector,
+                                requested_precision = ?precision,
+                                error = %err,
+                                "GPU context init failed; falling back to CPU f32"
+                            );
+                        }
+                    }
                 }
                 Ok(Self {
                     tokenizer,
@@ -718,30 +748,61 @@ impl BertEmbedder {
             }
             ModelWeights::Nomic(nomic) => {
                 let dim = nomic.config.hidden_size;
-                if !force_cpu
-                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
-                    && let Ok(model) =
-                        GpuNomicModel::from_weights_with_precision(&ctx, &nomic, precision)
-                {
-                    let adapter_name =
-                        format!("{} ({:?})", ctx.adapter_info.name, ctx.adapter_info.backend);
-                    let precision_str = resolve_precision(&ctx);
-                    return Ok(Self {
-                        tokenizer,
-                        max_seq_len,
-                        dim,
-                        arch: "nomic_bert",
-                        precision: precision_str,
-                        model_name,
-                        adapter_name,
-                        backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::NomicGpu(Box::new((Arc::new(ctx), model)))),
-                        decoder: None,
-                        vocab_pieces_cache: OnceLock::new(),
-                        rerank_head: None,
-                        stats,
-                        batcher: None,
-                    });
+                if !force_cpu {
+                    match GpuContext::from_adapter_selector(effective_selector) {
+                        Ok(ctx) => {
+                            let adapter_name = format!(
+                                "{} ({:?})",
+                                ctx.adapter_info.name, ctx.adapter_info.backend
+                            );
+                            match GpuNomicModel::from_weights_with_precision(
+                                &ctx, &nomic, precision,
+                            ) {
+                                Ok(model) => {
+                                    let precision_str = resolve_precision(&ctx);
+                                    return Ok(Self {
+                                        tokenizer,
+                                        max_seq_len,
+                                        dim,
+                                        arch: "nomic_bert",
+                                        precision: precision_str,
+                                        model_name,
+                                        adapter_name,
+                                        backend_kind: "gpu",
+                                        engine: Arc::new(ComputeEngine::NomicGpu(Box::new((
+                                            Arc::new(ctx),
+                                            model,
+                                        )))),
+                                        decoder: None,
+                                        vocab_pieces_cache: OnceLock::new(),
+                                        rerank_head: None,
+                                        stats,
+                                        batcher: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        model = %model_name,
+                                        arch = "nomic_bert",
+                                        adapter = %adapter_name,
+                                        requested_precision = ?precision,
+                                        error = %err,
+                                        "GPU model init failed; falling back to CPU f32"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                model = %model_name,
+                                arch = "nomic_bert",
+                                selector = ?effective_selector,
+                                requested_precision = ?precision,
+                                error = %err,
+                                "GPU context init failed; falling back to CPU f32"
+                            );
+                        }
+                    }
                 }
                 Ok(Self {
                     tokenizer,
@@ -767,45 +828,83 @@ impl BertEmbedder {
                 } else {
                     "modernbert"
                 };
-                if !force_cpu
-                    && let Ok(ctx) = GpuContext::from_adapter_selector(effective_selector)
-                    && let Ok(model) =
-                        GpuModernBertModel::from_weights_with_precision(&ctx, &mb, precision)
-                {
-                    let ctx_arc = Arc::new(ctx);
-                    let decoder = if mb.config.is_causal {
-                        GpuCausalDecoder::from_weights_with_precision(&ctx_arc, &mb, precision)
-                            .ok()
-                            .map(|dec| {
-                                Arc::new(CausalEngine::Gpu(Box::new(CausalScheduler::new(
-                                    ctx_arc.clone(),
-                                    dec,
-                                ))))
-                            })
-                    } else {
-                        None
-                    };
-                    let adapter_name = format!(
-                        "{} ({:?})",
-                        ctx_arc.adapter_info.name, ctx_arc.adapter_info.backend
-                    );
-                    let precision_str = resolve_precision(&ctx_arc);
-                    return Ok(Self {
-                        tokenizer,
-                        max_seq_len,
-                        dim,
-                        arch,
-                        precision: precision_str,
-                        model_name,
-                        adapter_name,
-                        backend_kind: "gpu",
-                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((ctx_arc, model)))),
-                        decoder,
-                        vocab_pieces_cache: OnceLock::new(),
-                        rerank_head: None,
-                        stats,
-                        batcher: None,
-                    });
+                if !force_cpu {
+                    match GpuContext::from_adapter_selector(effective_selector) {
+                        Ok(ctx) => {
+                            let adapter_name = format!(
+                                "{} ({:?})",
+                                ctx.adapter_info.name, ctx.adapter_info.backend
+                            );
+                            match GpuModernBertModel::from_weights_with_precision(
+                                &ctx, &mb, precision,
+                            ) {
+                                Ok(model) => {
+                                    let ctx_arc = Arc::new(ctx);
+                                    let decoder = if mb.config.is_causal {
+                                        match GpuCausalDecoder::from_weights_with_precision(
+                                            &ctx_arc, &mb, precision,
+                                        ) {
+                                            Ok(dec) => Some(Arc::new(CausalEngine::Gpu(Box::new(
+                                                CausalScheduler::new(ctx_arc.clone(), dec),
+                                            )))),
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    model = %model_name,
+                                                    arch = arch,
+                                                    adapter = %adapter_name,
+                                                    requested_precision = ?precision,
+                                                    error = %err,
+                                                    "GPU causal decoder init failed; decoder unavailable"
+                                                );
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let precision_str = resolve_precision(&ctx_arc);
+                                    return Ok(Self {
+                                        tokenizer,
+                                        max_seq_len,
+                                        dim,
+                                        arch,
+                                        precision: precision_str,
+                                        model_name,
+                                        adapter_name,
+                                        backend_kind: "gpu",
+                                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((
+                                            ctx_arc, model,
+                                        )))),
+                                        decoder,
+                                        vocab_pieces_cache: OnceLock::new(),
+                                        rerank_head: None,
+                                        stats,
+                                        batcher: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        model = %model_name,
+                                        arch = arch,
+                                        adapter = %adapter_name,
+                                        requested_precision = ?precision,
+                                        error = %err,
+                                        "GPU model init failed; falling back to CPU f32"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                model = %model_name,
+                                arch = arch,
+                                selector = ?effective_selector,
+                                requested_precision = ?precision,
+                                error = %err,
+                                "GPU context init failed; falling back to CPU f32"
+                            );
+                        }
+                    }
                 }
                 let decoder = if mb.config.is_causal {
                     Some(Arc::new(CausalEngine::Cpu(mb.clone())))
