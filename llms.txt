@@ -1,43 +1,30 @@
 # EmbedRoute
 
-> Hardware-agnostic, zero-CUDA GPU Transformer inference, semantic routing, cross-encoder reranking, and paged causal generation server written in pure Rust and WGSL (`wgpu` over Vulkan, Metal, and DX12).
-
-## Summary
-
-EmbedRoute (`v5.0.0`) replaces multi-container Python/CUDA microservices with one static binary (`embedroute-server`) running encoder & ViT/SigLIP image embeddings, hybrid dense/BM25 semantic routing, Cross-Encoder + ColBERT MaxSim reranking, continuous-batched PagedAttention/FlashDecoding causal generation, enterprise gateway controls (`EMBEDROUTE_RATE_LIMIT_RPS`, `EMBEDROUTE_CORS_ORIGINS`, audit headers), and an interactive Studio dashboard (`GET /`) on NVIDIA, AMD, Apple Silicon, Intel, DX12, and CPU Mesa Lavapipe Vulkan adapters (`EMBEDROUTE_ADAPTER`, multi-GPU `EMBEDROUTE_ADAPTERS`).
+> Single-binary pure-Rust + WGSL embedding and semantic routing server for any GPU (Vulkan, Metal, DX12, CPU Lavapipe). Zero CUDA, zero Python runtime, zero C++ tokenizer bindings.
 
 ## Core Capabilities
 
-- **Supported Architectures (`embedroute-core`):**
-  - `BERT` (`BAAI/bge-small-en-v1.5`, `sentence-transformers/all-MiniLM-L6-v2`)
-  - `NomicBert` (`nomic-ai/nomic-embed-text-v1.5` with fused `Wqkv`, RoPE, and SwiGLU)
-  - `RoBERTa` and `XLM-RoBERTa` (`pad_token_id + 1` position offsetting and optional `token_type_embeddings`)
-  - `ModernBert` and `GQA` causal decoders (`modernbert`, `qwen2`, `qwen3`, `llama`, `mistral` with `num_key_value_heads` Grouped-Query Attention, pre-norm `RMSNorm`, RoPE, `LastToken` pooling, and optional `lm_head` / tied word embeddings)
-  - `ViT` / `CLIP` / `SigLIP` vision patch encoders (`crates/core/src/vit.rs`, `crates/gpu-kernels/src/vit.rs`, `POST /v1/vision/load`, `POST /v1/embeddings/image`)
-- **Zero-C++ Model & Tokenizer Loaders (`embedroute-core`):**
-  - Pure-Rust `.safetensors` (`F32`, `BF16`, `F16`) + `.gguf` (`GGUF v2/v3` `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) + HuggingFace `config.json` auto-detection
-  - Pure-Rust `WordPiece` (`vocab.txt` & `tokenizer.json`), byte-level `BPE`, and SentencePiece `Unigram` Viterbi with `encode`, `encode_pair`, `decode`, and `O(V)` `vocab_pieces`
-- **Portable WGSL GPU Kernels & Quantization (`embedroute-gpu`):**
-  - `33` active compute shaders validated via `naga` to SPIR-V, MSL, and HLSL (including `GQA` varlen FlashAttention, `PagedBlockAllocator` with multi-prefix LRU `PrefixCache`, Split-K FlashDecoding `attention_paged_splitk.wgsl`, native K-quant `matmul_bias_q4_k.wgsl`, FP16 core-WGSL KV pages `EMBEDROUTE_KV_CACHE=f16`, fused `residual_rms_norm_fused.wgsl`, GPU `argmax_vocab.wgsl`, `maxsim.wgsl`, `SpeculativeDecoder`, and `PipelineCausalDecoder`)
-  - Five precision tiers via `EMBEDROUTE_PRECISION`: `f32`, `f16` (`2x`), `f16_hw` (`SHADER_F16`), `i8` (`4x`), and `i4` (`8x` group-wise INT4, group size `32`)
-- **Multi-Tier, Clustered & Hybrid Semantic Router (`embedroute-router`):**
-  - L1 exact string cache (`~200 ns`), L1.5 semantic vector cache, L2 cosine matrix lookup (`GpuCosineScorer`), two-level spherical K-Means `IVF` (`EMRTIDX2`), and Hybrid Dense+BM25 fusion (`EMBEDROUTE_HYBRID_ALPHA`, `EMRTIDX3`)
-  - Query/document instruction prefixes (`EMBEDROUTE_QUERY_PREFIX`, `EMBEDROUTE_DOC_PREFIX`)
-- **Production Dual HTTP + gRPC Server & Model Ops (`embedroute-server`):**
-  - LRU-bounded `ModelRegistry` (`EMBEDROUTE_MAX_LOADED_MODELS`) with Bearer-protected runtime `POST /v1/models/load` & `DELETE /v1/models/{id}`
-  - OpenAI-compatible HTTP (`axum`): Studio UI (`GET /`), `/v1/studio/{catalog,tasks,routes,verify,bench}`, `POST /v1/embeddings` (`dimensions` + `float` | `base64`), `POST /v1/rerank` (`strategy: "auto" | "maxsim"`), `POST /v1/chat/completions` (`CausalScheduler`, `temperature`/`top_k`/`top_p`/`repetition_penalty`/`stop`, `response_format: json_object | json_schema`, `stream: true` SSE & JSON), `POST /v1/route`, `POST /v1/routes/reload`, `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`
-  - gRPC (`tonic` HTTP/2): Binary Protobuf & JSON `HybridCodec` on `Embed`, `EmbedStream` (server-streaming), `Route`, `RouteBatch`, `Rerank`, and `/grpc.health.v1.Health/Check`
-  - Security & observability: `x-request-id` headers, constant-time `EMBEDROUTE_API_KEY` Bearer auth, `EMBEDROUTE_MAX_INFLIGHT` (`429`), `EMBEDROUTE_REQUEST_TIMEOUT_MS` (`504`), async OTLP/HTTP span export (`OTEL_EXPORTER_OTLP_ENDPOINT`), Unix `SIGTERM` + `Ctrl+C` graceful drain
-  - Prebuilt release archives + multi-arch (`amd64`/`arm64`) GHCR Docker images, plus `examples/bench_vs_backends.py` & `examples/fetch_model.py` (`bge-small`, `minilm`, `nomic`, `bge-reranker`, `modernbert`, `qwen2.5`, `smollm2`)
+- **Hardware-Agnostic Embedding Server (`embedroute-core`, `embedroute-gpu`):**
+  - Supports `BERT` (`bge-small-en-v1.5`, `all-MiniLM-L6-v2`), `NomicBert` (`nomic-embed-text-v1.5`), `RoBERTa` / `XLM-RoBERTa`, `ModernBERT`, and `ViT` / `CLIP` / `SigLIP`
+  - Pure-Rust SafeTensors & GGUF v2/v3 loaders (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) and `WordPiece` / `BPE` / `Unigram` tokenizers
+  - `35` WGSL compute shaders validated via `naga` to SPIR-V, MSL, and HLSL across `F32`, `F16Packed`, `SHADER_F16` (`f16_hw`), `I8Packed` (`4x`), `I4Packed` (`8x`), and `WeightPrecision::Q4K`
+- **Built-In Semantic Router (`embedroute-router`):**
+  - L1 exact cache, L1.5 semantic cache, L2 cosine / spherical K-Means `IVF` (`EMRTIDX2`) / Hybrid BM25+Dense (`EMRTIDX3`)
+  - Generation-fenced `RouteStore` with CRC32 WAL, atomic compaction, tombstone GC, and `StateSnapshotBackend` (`LocalFsSnapshotBackend`, `HttpSnapshotBackend`)
+  - Retrieval evaluation (`bench-retrieval`: `Recall@K`, `NDCG@10`, `MRR`, `p50`/`p95`, RSS, weight/index bytes)
+- **Production Dual HTTP + gRPC Server (`embedroute-server`):**
+  - OpenAI-compatible HTTP (`axum`): `POST /v1/embeddings` (Matryoshka `dimensions`, `float` | `base64`), `POST /v1/route`, `POST /v1/rerank` (Cross-Encoder + ColBERT `MaxSim`), `GET /v1/models`, `GET /metrics`, `GET /healthz`, `GET /readyz`, Studio UI (`GET /`)
+  - gRPC (`tonic` HTTP/2): Binary Protobuf & JSON `HybridCodec` on `Embed`, `EmbedStream`, `Route`, `RouteBatch`, `Rerank`, and Health Check
+  - Additional modules: vLLM upstream gateway with circuit breaker & multi-tenant cache isolation, PII redaction, Kubernetes `K8sLeaseElector` HA, and `PagedAttention` causal decode (`/v1/chat/completions`, chunked prefill, Split-K FlashDecoding, GPU Gumbel & bitset-masked sampling)
+
+## Benchmarks & Colab Harness
+
+- [BENCHMARKS.md](BENCHMARKS.md): Verified RTX 4050, MX450, and Intel iGPU runs plus live soak test (`8,668` OK, `0` errors, `p50 2.65 ms`)
+- [examples/benchmarks/colab_t4_vs_backends.ipynb](examples/benchmarks/colab_t4_vs_backends.ipynb): Free Google Colab T4 head-to-head comparison vs Infinity and vLLM using `examples/bench_vs_backends.py`
 
 ## Key Files
 
-- [README](README.md): Quickstart, OpenAI SDK examples, Docker, and configuration
-- [Benchmarks](BENCHMARKS.md): Verified RTX 4050, Intel(R) Graphics iGPU, and MX450 telemetry
-- [ARCHITECTURE](ARCHITECTURE.md): Crate boundaries, buffer invariants, and data flow
-- [GLOSSARY](GLOSSARY.md): Domain terminology and tensor definitions
-- [ROADMAP](ROADMAP.md): Completed `v0.1.0`–`v4.0.0` milestones
-- [CHANGELOG](CHANGELOG.md): Release history
-- [SECURITY](SECURITY.md): Security reporting and production hardening checklist
-- [gRPC Schema](proto/embedroute.proto): RPC and message definitions
-- [Starter Route Manifest](examples/routes.json): Example semantic routing config
+- [README.md](README.md): Quickstart, OpenAI drop-in, benchmarks, and configuration
+- [ARCHITECTURE.md](ARCHITECTURE.md): Crate boundaries, invariants, and data flow
+- [GLOSSARY.md](GLOSSARY.md): Domain terminology
+- [ROADMAP.md](ROADMAP.md): Completed milestones and open issues
