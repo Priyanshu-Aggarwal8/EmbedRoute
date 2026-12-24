@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const PrecisionSchema = z.enum(['f32', 'f16', 'f16_hw', 'i8', 'i4']);
+export const PrecisionSchema = z.enum(['f32', 'f16', 'f16_hw', 'i8', 'i4', 'q4_k']);
 export type PrecisionChoice = z.infer<typeof PrecisionSchema>;
 
 export const HealthResponseSchema = z.object({
@@ -426,6 +426,34 @@ export const SseChunkSchema = z.object({
   error: z.string().optional(),
 });
 
+export const CircuitStateSchema = z.enum(['closed', 'open', 'half_open']).or(z.string());
+
+export const UpstreamStatusSchema = z.object({
+  name: z.string(),
+  base_url: z.string(),
+  model: z.string().nullable().optional(),
+  state: CircuitStateSchema,
+  consecutive_failures: z.number(),
+  requests: z.number(),
+  errors: z.number(),
+  fallback_upstream: z.string().nullable().optional(),
+});
+export type UpstreamStatus = z.infer<typeof UpstreamStatusSchema>;
+
+export const GatewayUpstreamsResponseSchema = z.object({
+  upstreams: z.array(UpstreamStatusSchema),
+});
+export type GatewayUpstreamsResponse = z.infer<typeof GatewayUpstreamsResponseSchema>;
+
+export const HaStatusSchema = z.object({
+  role: z.string(),
+  node_id: z.string(),
+  lease_holder: z.string().nullable().optional(),
+  leader_epoch: z.number(),
+  expires_at_ms: z.number().nullable().optional(),
+});
+export type HaStatus = z.infer<typeof HaStatusSchema>;
+
 export interface PrometheusMetrics {
   routerRequestsTotal: number;
   cacheHitRatio: number;
@@ -433,6 +461,12 @@ export interface PrometheusMetrics {
   vectorsTotal: number;
   modelsLoaded: number;
   visionModelsLoaded: number;
+  kvPagesUsed: number;
+  kvPagesTotal: number;
+  kvCachedPrefixes: number;
+  kvPreemptionsTotal: number;
+  replicationLagGenerations: number;
+  tenantRateLimitedTotal: number;
   raw: string;
 }
 
@@ -449,6 +483,12 @@ export function parsePrometheusMetrics(text: string): PrometheusMetrics {
     vectorsTotal: readMetric('embedroute_vectors_total'),
     modelsLoaded: readMetric('embedroute_models_loaded'),
     visionModelsLoaded: readMetric('embedroute_vision_models_loaded'),
+    kvPagesUsed: readMetric('embedroute_kv_pages_used'),
+    kvPagesTotal: readMetric('embedroute_kv_pages_total'),
+    kvCachedPrefixes: readMetric('embedroute_kv_cached_prefixes'),
+    kvPreemptionsTotal: readMetric('embedroute_kv_preemptions_total'),
+    replicationLagGenerations: readMetric('embedroute_replication_lag_generations'),
+    tenantRateLimitedTotal: readMetric('embedroute_tenant_rate_limited_total'),
     raw: text,
   };
 }

@@ -69,11 +69,59 @@ export interface VerifiedDeviceProfile {
 
 export const BENCHMARK_META = {
   commit: '71bcbc8',
+  t4Commit: '3193d75',
+  release: 'v7.0.0',
   model: 'BAAI/bge-small-en-v1.5',
   dim: 384,
   cpu: 'Intel(R) Core(TM) 5 210H (8C / 12T)',
   toolchain: 'cargo 1.100.1 (x86_64-pc-windows-gnu)',
 } as const;
+
+export interface HeadToHeadT4Row {
+  readonly id: string;
+  readonly backend: string;
+  readonly runtime: string;
+  readonly isEmbedRoute: boolean;
+  readonly coldStartS: number;
+  readonly coldStartNote?: string;
+  readonly reqPerSec: number;
+  readonly vecPerSec: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly p99Ms: number;
+}
+
+export const HEAD_TO_HEAD_T4_META = {
+  gpu: 'NVIDIA Tesla T4 (15,360 MiB)',
+  driver: '580.82.07 · Vulkan 1.4.312',
+  workload: 'BAAI/bge-small-en-v1.5 · batch_size=8 · requests=120 · concurrency=8',
+  commit: '3193d75',
+} as const;
+
+export const HEAD_TO_HEAD_T4: readonly HeadToHeadT4Row[] = [
+  { id: 'er-f16_hw', backend: 'EmbedRoute', runtime: 'Vulkan f16_hw (zero CUDA)', isEmbedRoute: true, coldStartS: 1.05, reqPerSec: 149.9, vecPerSec: 1199.2, p50Ms: 46.66, p95Ms: 77.27, p99Ms: 87.19 },
+  { id: 'er-i8', backend: 'EmbedRoute', runtime: 'Vulkan i8_packed (zero CUDA)', isEmbedRoute: true, coldStartS: 1.04, reqPerSec: 133.4, vecPerSec: 1067.0, p50Ms: 53.73, p95Ms: 80.07, p99Ms: 115.59 },
+  { id: 'er-f32', backend: 'EmbedRoute', runtime: 'Vulkan f32 (zero CUDA)', isEmbedRoute: true, coldStartS: 1.04, reqPerSec: 126.9, vecPerSec: 1015.6, p50Ms: 55.98, p95Ms: 91.61, p99Ms: 105.49 },
+  { id: 'er-i4', backend: 'EmbedRoute', runtime: 'Vulkan i4_packed (zero CUDA)', isEmbedRoute: true, coldStartS: 1.04, reqPerSec: 126.5, vecPerSec: 1011.6, p50Ms: 55.99, p95Ms: 102.9, p99Ms: 138.9 },
+  { id: 'vllm', backend: 'vLLM', runtime: 'CUDA (--runner pooling fp16)', isEmbedRoute: false, coldStartS: 89.62, reqPerSec: 107.7, vecPerSec: 861.6, p50Ms: 71.63, p95Ms: 99.01, p99Ms: 105.45 },
+  { id: 'infinity', backend: 'Infinity', runtime: 'CUDA/PyTorch (v2 --url-prefix /v1)', isEmbedRoute: false, coldStartS: 15.22, coldStartNote: '34.05s uncached', reqPerSec: 57.7, vecPerSec: 461.9, p50Ms: 128.14, p95Ms: 176.31, p99Ms: 193.55 },
+];
+
+export interface SciFact500Row {
+  readonly precision: string;
+  readonly weightsMb: number;
+  readonly denseR10: number;
+  readonly denseNdcg10: number;
+  readonly hybridR10: number;
+  readonly hybridNdcg10: number;
+}
+
+export const SCIFACT_500X50_PARITY: readonly SciFact500Row[] = [
+  { precision: 'f32', weightsMb: 126.46, denseR10: 0.87, denseNdcg10: 0.843, hybridR10: 0.95, hybridNdcg10: 0.852 },
+  { precision: 'f16_packed', weightsMb: 85.96, denseR10: 0.87, denseNdcg10: 0.843, hybridR10: 0.95, hybridNdcg10: 0.852 },
+  { precision: 'i8_packed', weightsMb: 65.71, denseR10: 0.89, denseNdcg10: 0.85, hybridR10: 0.95, hybridNdcg10: 0.852 },
+  { precision: 'i4_packed', weightsMb: 55.59, denseR10: 0.89, denseNdcg10: 0.841, hybridR10: 0.95, hybridNdcg10: 0.859 },
+];
 
 export const VERIFIED_DEVICES: readonly VerifiedDeviceProfile[] = [
   {

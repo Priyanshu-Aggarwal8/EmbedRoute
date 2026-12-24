@@ -85,6 +85,12 @@ const EMPTY_METRICS: PrometheusMetrics = {
   vectorsTotal: 0,
   modelsLoaded: 0,
   visionModelsLoaded: 0,
+  kvPagesUsed: 0,
+  kvPagesTotal: 0,
+  kvCachedPrefixes: 0,
+  kvPreemptionsTotal: 0,
+  replicationLagGenerations: 0,
+  tenantRateLimitedTotal: 0,
   raw: '',
 };
 
@@ -151,7 +157,7 @@ export function StudioProvider({ children }: { readonly children: ReactNode }) {
     (q: PrecisionChoice) => {
       setQuantState(q);
       setModelAlias((prev) => {
-        const stripped = prev.replace(/-(f32|f16_hw|f16|i8|i4)$/, '');
+        const stripped = prev.replace(/-(f32|f16_hw|f16|i8|i4|q4_k)$/, '');
         return `${stripped || 'model'}-${q}`;
       });
     },

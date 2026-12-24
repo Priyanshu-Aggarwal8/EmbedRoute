@@ -25,6 +25,9 @@ const BenchmarksPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import('@/pages/ActivityPage').then((m) => ({ default: m.ActivityPage })),
 );
+const OpsPage = lazy(() =>
+  import('@/pages/OpsPage').then((m) => ({ default: m.OpsPage })),
+);
 
 function RouteFallback() {
   return (
@@ -49,6 +52,7 @@ function ConsoleRoutes() {
           <Route path="/benchmarks" element={<BenchmarksPage />} />
           <Route path="/benchmark-lab" element={<Navigate to="/benchmarks" replace />} />
           <Route path="/activity" element={<ActivityPage />} />
+          <Route path="/ops" element={<OpsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>

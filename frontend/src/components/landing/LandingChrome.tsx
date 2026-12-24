@@ -17,6 +17,7 @@ const OVERLAY_LINKS: readonly { readonly label: string; readonly to: string; rea
   { label: 'QUANTIZATION', to: '/models', tag: '04' },
   { label: 'VISION LAB', to: '/vision', tag: '05' },
   { label: 'BENCHMARKS', to: '/benchmarks', tag: '06' },
+  { label: 'GATEWAY & HA', to: '/ops', tag: '07' },
 ];
 
 export function LandingTopBar({
@@ -364,6 +365,9 @@ export function LandingNotchedFooter({
                 <li>
                   <Link to="/activity" className="hover:underline">Telemetry &amp; SDK</Link>
                 </li>
+                <li>
+                  <Link to="/ops" className="hover:underline">Gateway &amp; HA</Link>
+                </li>
               </ul>
             </div>
           </div>
@@ -374,7 +378,7 @@ export function LandingNotchedFooter({
         className="mt-4 flex w-full flex-wrap items-center justify-between gap-2 px-2 font-mono text-[11px]"
         style={{ color: 'var(--md-sys-color-on-primary-container)' }}
       >
-        <span>EMBEDROUTE v5.0 // OPEN-SOURCE RUST + WGPU</span>
+        <span>EMBEDROUTE v7.0 // OPEN-SOURCE RUST + WGPU</span>
         <span>SPIR-V · METAL · DX12</span>
       </div>
     </footer>

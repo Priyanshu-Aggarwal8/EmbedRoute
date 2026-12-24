@@ -10,6 +10,7 @@ import {
   BenchmarksIcon,
   BoltIcon,
   CloseIcon,
+  ClusterIcon,
   DashboardIcon,
   HubIcon,
   KeyIcon,
@@ -53,6 +54,7 @@ const NAV_GROUPS: readonly { readonly heading: string; readonly items: readonly 
     heading: 'Observability',
     items: [
       { to: '/benchmarks', label: 'Benchmarks', icon: BenchmarksIcon },
+      { to: '/ops', label: 'Gateway & HA', icon: ClusterIcon },
       { to: '/activity', label: 'Telemetry & API', icon: ActivityIcon },
     ],
   },
@@ -65,6 +67,7 @@ const ROUTE_TITLES: readonly { readonly prefix: string; readonly title: string }
   { prefix: '/pipeline', title: 'Pipeline Studio' },
   { prefix: '/vision', title: 'Vision Lab' },
   { prefix: '/benchmarks', title: 'Hardware Benchmarks' },
+  { prefix: '/ops', title: 'Gateway & HA' },
   { prefix: '/activity', title: 'Telemetry & API' },
   { prefix: '/', title: 'Overview' },
 ];
@@ -169,7 +172,7 @@ function SidebarContent({
                 <span style={{ color: 'var(--md-sys-color-primary)' }}>Route</span>
               </span>
               <Badge tone="ok" className="shrink-0 px-1.5 py-0 text-[9.5px]">
-                v5.0
+                v7.0
               </Badge>
             </Link>
             {canCollapse && (
@@ -704,7 +707,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
             >
               <span className="flex items-center gap-2">
                 <span className="font-bold" style={{ color: 'var(--md-sys-color-primary)' }}>
-                  EMBEDROUTE v5.0
+                  EMBEDROUTE v7.0
                 </span>
                 <span className="opacity-50">//</span>
                 <span>SPIR-V · METAL · DX12 · ZERO CUDA</span>

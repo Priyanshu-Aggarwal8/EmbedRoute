@@ -33,6 +33,7 @@ import {
 } from '@/components/ui/Icons';
 import { Badge, M3CircularProgress, M3LinearProgress } from '@/components/ui/Primitives';
 import { useStudio } from '@/context/StudioContext';
+import { HEAD_TO_HEAD_T4 } from '@/data/verifiedBenchmarks';
 import { formatMs } from '@/lib/utils';
 
 const HERO_PROMPTS: readonly { readonly label: string; readonly query: string }[] = [
@@ -66,7 +67,7 @@ const KERNEL_SPECS: readonly {
     code: '03',
     title: 'Sub-Byte Weight Packing',
     summary: 'Pack SafeTensors & GGUF tensors down to INT4 (8x compression) with real-time CPU cosine verification.',
-    detail: 'Select f32, f16, f16_hw native subgroups, i8, or i4 per loaded model directly from Models & Quant.',
+    detail: 'Select f32, f16, f16_hw native subgroups, i8, i4, or q4_k per loaded model directly from Models & Quant.',
     badge: 'UP TO 8x VRAM',
   },
   {
@@ -208,6 +209,38 @@ export function LandingPage() {
               Run quantized SafeTensors &amp; GGUF encoders, ColBERT MaxSim reranking, and sub-millisecond
               semantic routing across AMD, Apple Silicon, and NVIDIA GPUs from one Rust binary.
             </p>
+
+            {/* Verified Tesla T4 head-to-head strip */}
+            <div
+              className="mx-auto mt-6 grid max-w-3xl grid-cols-1 gap-2 sm:grid-cols-3"
+              aria-label="Verified Tesla T4 head-to-head results"
+            >
+              {[HEAD_TO_HEAD_T4[0]!, HEAD_TO_HEAD_T4[4]!, HEAD_TO_HEAD_T4[5]!].map((row) => (
+                <div
+                  key={row.id}
+                  style={{
+                    backgroundColor: row.isEmbedRoute
+                      ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 55%, transparent)'
+                      : 'color-mix(in srgb, var(--md-sys-color-surface-container-low) 78%, transparent)',
+                    borderColor: row.isEmbedRoute
+                      ? 'var(--md-sys-color-primary)'
+                      : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)',
+                  }}
+                  className="rounded-2xl border px-3.5 py-2.5 text-left backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between gap-2 font-mono text-[10px] font-bold uppercase">
+                    <span>{row.backend}</span>
+                    <span className="opacity-70">{row.coldStartS.toFixed(2)}s cold</span>
+                  </div>
+                  <div className="mt-1 font-mono text-base font-black tabular-nums">
+                    {row.vecPerSec.toFixed(1)} vec/s
+                  </div>
+                  <div className="font-mono text-[10px] opacity-75">
+                    p50 {row.p50Ms.toFixed(2)} ms · p99 {row.p99Ms.toFixed(2)} ms
+                  </div>
+                </div>
+              ))}
+            </div>
 
             {/* Manus-Inspired Interactive Live Routing Input Bar */}
             <form

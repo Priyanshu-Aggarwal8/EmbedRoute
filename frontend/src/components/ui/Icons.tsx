@@ -10,6 +10,7 @@ import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
 import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
 import DarkModeRoundedIcon from '@mui/icons-material/DarkModeRounded';
 import DeleteOutlineRoundedIcon from '@mui/icons-material/DeleteOutlineRounded';
+import DnsRoundedIcon from '@mui/icons-material/DnsRounded';
 import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded';
 import HubRoundedIcon from '@mui/icons-material/HubRounded';
 import ImageSearchRoundedIcon from '@mui/icons-material/ImageSearchRounded';
@@ -30,6 +31,7 @@ import SpaceDashboardRoundedIcon from '@mui/icons-material/SpaceDashboardRounded
 import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
 import TuneRoundedIcon from '@mui/icons-material/TuneRounded';
 import VerifiedRoundedIcon from '@mui/icons-material/VerifiedRounded';
+import VerifiedUserRoundedIcon from '@mui/icons-material/VerifiedUserRounded';
 import type { SvgIconProps } from '@mui/material/SvgIcon';
 import { cn } from '@/lib/utils';
 
@@ -83,6 +85,8 @@ export const ImageUploadIcon = wrapMuiIcon(ImageSearchRoundedIcon);
 export const TerminalIcon = wrapMuiIcon(TerminalRoundedIcon);
 export const CheckIcon = wrapMuiIcon(CheckRoundedIcon);
 export const TuneIcon = wrapMuiIcon(TuneRoundedIcon);
+export const ClusterIcon = wrapMuiIcon(DnsRoundedIcon);
+export const ShieldIcon = wrapMuiIcon(VerifiedUserRoundedIcon);
 
 export function PanelLeftIcon({
   className,

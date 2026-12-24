@@ -309,6 +309,7 @@ const PRECISIONS: readonly { readonly id: PrecisionChoice; readonly sub: string;
   { id: 'f16_hw', sub: 'HW FP16', ratio: 0.5 },
   { id: 'i8', sub: '4x INT8', ratio: 0.25 },
   { id: 'i4', sub: '8x INT4', ratio: 0.125 },
+  { id: 'q4_k', sub: '4-bit K', ratio: 0.141 },
 ];
 
 export function precisionVramRatio(p: PrecisionChoice): number {
@@ -324,7 +325,7 @@ export function PrecisionPicker({
 }) {
   return (
     <div
-      className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-5"
+      className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-6"
       role="radiogroup"
       aria-label="Target weight precision"
     >

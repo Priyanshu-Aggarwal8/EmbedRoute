@@ -43,7 +43,10 @@ import {
 import { useStudio } from '@/context/StudioContext';
 import {
   BENCHMARK_META,
+  HEAD_TO_HEAD_T4,
+  HEAD_TO_HEAD_T4_META,
   PRECISION_ORDER,
+  SCIFACT_500X50_PARITY,
   VERIFIED_DEVICES,
   WEIGHT_FOOTPRINT_POINTS,
   type BackendKey,
@@ -54,7 +57,7 @@ type PrimaryView = 'compute' | 'retrieval';
 type ExplorerTab = 'throughput' | 'kernels' | 'tables';
 type BackendFilter = 'both' | BackendKey;
 
-const RUNNER_PRECISIONS: readonly PrecisionChoice[] = ['f32', 'f16', 'f16_hw', 'i8', 'i4'];
+const RUNNER_PRECISIONS: readonly PrecisionChoice[] = ['f32', 'f16', 'f16_hw', 'i8', 'i4', 'q4_k'];
 const RERANK_OPTIONS: readonly { value: RetrievalRerankStrategy; label: string }[] = [
   { value: 'none', label: 'None' },
   { value: 'cross_encoder', label: 'Cross-Encoder' },
@@ -125,7 +128,7 @@ export function BenchmarksPage() {
   // Live runner state
   const [primaryView, setPrimaryView] = useState<PrimaryView>('compute');
   const [adapterSelector, setAdapterSelector] = useState<string>('');
-  const [precisions, setPrecisions] = useState<PrecisionChoice[]>(['f32', 'f16', 'f16_hw', 'i8', 'i4']);
+  const [precisions, setPrecisions] = useState<PrecisionChoice[]>(['f32', 'f16', 'f16_hw', 'i8', 'i4', 'q4_k']);
   const [batchesInput, setBatchesInput] = useState('1, 8, 32');
   const [iters, setIters] = useState(5);
   const [includeCpu, setIncludeCpu] = useState(true);
@@ -639,6 +642,65 @@ export function BenchmarksPage() {
       </div>
 
       {/* TOP SUMMARY STRIP (COMPUTE MATRIX) */}
+      {primaryView === 'compute' && (
+      <MagicBentoCard className="min-w-0 space-y-3 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+              HEAD-TO-HEAD // {HEAD_TO_HEAD_T4_META.gpu} ({HEAD_TO_HEAD_T4_META.commit})
+            </div>
+            <h3 className="text-base font-black tracking-tight uppercase">
+              EmbedRoute (Vulkan, Zero CUDA) vs. vLLM &amp; Infinity
+            </h3>
+          </div>
+          <Badge tone="ok">+39.2% vs vLLM · 2.60x vs Infinity</Badge>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left font-mono text-xs">
+            <thead>
+              <tr className="border-b opacity-70" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+                <th className="py-2 pr-4">Backend</th>
+                <th className="py-2 pr-4">Runtime / Precision</th>
+                <th className="py-2 pr-4 text-right">Cold (s)</th>
+                <th className="py-2 pr-4 text-right">req/s</th>
+                <th className="py-2 pr-4 text-right">vec/s</th>
+                <th className="py-2 pr-4 text-right">p50 (ms)</th>
+                <th className="py-2 text-right">p99 (ms)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {HEAD_TO_HEAD_T4.map((row) => (
+                <tr
+                  key={row.id}
+                  className="border-b"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)',
+                    backgroundColor: row.id === 'er-f16_hw'
+                      ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 35%, transparent)'
+                      : undefined,
+                  }}
+                >
+                  <td className="py-2 pr-4 font-bold">{row.backend}</td>
+                  <td className="py-2 pr-4 opacity-85">{row.runtime}</td>
+                  <td className="py-2 pr-4 text-right tabular-nums">
+                    {row.coldStartS.toFixed(2)}
+                    {row.coldStartNote ? <span className="block text-[10px] opacity-65">{row.coldStartNote}</span> : null}
+                  </td>
+                  <td className="py-2 pr-4 text-right tabular-nums">{row.reqPerSec.toFixed(1)}</td>
+                  <td className="py-2 pr-4 text-right font-bold tabular-nums">{row.vecPerSec.toFixed(1)}</td>
+                  <td className="py-2 pr-4 text-right tabular-nums">{row.p50Ms.toFixed(2)}</td>
+                  <td className="py-2 text-right tabular-nums">{row.p99Ms.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="font-mono text-[10.5px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+          Workload: {HEAD_TO_HEAD_T4_META.workload} · Driver {HEAD_TO_HEAD_T4_META.driver}. TEI pending Docker GPU host.
+        </p>
+      </MagicBentoCard>
+      )}
+
       {primaryView === 'compute' && (
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MagicBentoCard className="chamfer-corner-sm min-w-0 p-4">
@@ -1612,6 +1674,50 @@ export function BenchmarksPage() {
               />
             </MagicBentoCard>
           </div>
+
+          <MagicBentoCard className="min-w-0 space-y-3 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-mono text-[10px] font-bold tracking-widest uppercase" style={{ color: 'var(--md-sys-color-primary)' }}>
+                  BEIR SCIFACT 500x50 // NVIDIA MX450 (DX12)
+                </div>
+                <h3 className="text-base font-black tracking-tight uppercase">
+                  Quantization Retrieval Parity
+                </h3>
+              </div>
+              <Badge tone="ok">f16 exact parity · i4 2.27x smaller</Badge>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left font-mono text-xs">
+                <thead>
+                  <tr className="border-b opacity-70" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+                    <th className="py-2 pr-4">Precision</th>
+                    <th className="py-2 pr-4 text-right">Weights (MB)</th>
+                    <th className="py-2 pr-4 text-right">Dense R@10</th>
+                    <th className="py-2 pr-4 text-right">Dense NDCG@10</th>
+                    <th className="py-2 pr-4 text-right">Hybrid R@10</th>
+                    <th className="py-2 text-right">Hybrid NDCG@10</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {SCIFACT_500X50_PARITY.map((row) => (
+                    <tr
+                      key={row.precision}
+                      className="border-b"
+                      style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
+                    >
+                      <td className="py-2 pr-4 font-bold">{row.precision}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums">{row.weightsMb.toFixed(2)}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums">{row.denseR10.toFixed(3)}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums">{row.denseNdcg10.toFixed(3)}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums">{row.hybridR10.toFixed(3)}</td>
+                      <td className="py-2 text-right tabular-nums">{row.hybridNdcg10.toFixed(3)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </MagicBentoCard>
 
           <MagicBentoCard className="min-w-0 space-y-3 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">

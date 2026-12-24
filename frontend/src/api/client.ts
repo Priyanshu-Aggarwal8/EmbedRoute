@@ -5,8 +5,12 @@ import {
   ChatCompletionsResponseSchema,
   EmbeddingsResponseSchema,
   type EmbeddingsResponse,
+  GatewayUpstreamsResponseSchema,
+  type GatewayUpstreamsResponse,
   GpuStatusResponseSchema,
   type GpuStatusResponse,
+  HaStatusSchema,
+  type HaStatus,
   HealthResponseSchema,
   type HealthResponse,
   type HfDownloadJob,
@@ -279,6 +283,22 @@ export async function mutateRoute(
 
 export async function fetchGpuStatus(apiKey?: string): Promise<GpuStatusResponse> {
   const { data } = await requestJson('/v1/studio/gpu-status', GpuStatusResponseSchema, { apiKey });
+  return data;
+}
+
+export async function fetchGatewayUpstreams(
+  apiKey?: string,
+): Promise<GatewayUpstreamsResponse> {
+  const { data } = await requestJson(
+    '/v1/gateway/upstreams',
+    GatewayUpstreamsResponseSchema,
+    { apiKey },
+  );
+  return data;
+}
+
+export async function fetchHaStatus(apiKey?: string): Promise<HaStatus> {
+  const { data } = await requestJson('/v1/ha/status', HaStatusSchema, { apiKey });
   return data;
 }
 
