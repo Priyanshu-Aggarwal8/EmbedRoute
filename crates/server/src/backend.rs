@@ -150,25 +150,55 @@ impl ComputeEngine {
 
 const MAX_SLOT_PREEMPTIONS: u8 = 2;
 
-fn sample_mode_for(sampling: SamplingParams, has_json_mask: bool, step: usize) -> RowSampleMode {
-    if has_json_mask {
+fn build_seen_bitset(seen_tokens: &[u32], vocab_size: usize) -> Vec<u32> {
+    let mut bits = vec![0_u32; vocab_size.div_ceil(32)];
+    for &tok in seen_tokens {
+        let idx = tok as usize;
+        if let Some(word) = bits.get_mut(idx / 32) {
+            *word |= 1_u32 << (idx % 32);
+        }
+    }
+    bits
+}
+
+fn sample_mode_for(
+    sampling: SamplingParams,
+    json_mask: Option<&JsonMaskState>,
+    vocab_pieces: Option<&[String]>,
+    eos_token_id: Option<u32>,
+    seen_tokens: &[u32],
+    vocab_size: usize,
+    step: usize,
+) -> RowSampleMode {
+    let has_top_filter = sampling.top_k > 0 || (sampling.top_p > 0.0 && sampling.top_p < 1.0);
+    if has_top_filter {
         return RowSampleMode::HostLogits;
+    }
+    let has_rep = sampling.repetition_penalty > 1.0 && !seen_tokens.is_empty();
+    if json_mask.is_some() || has_rep {
+        let allow_bits = match (json_mask, vocab_pieces) {
+            (Some(mask), Some(pieces)) => Some(mask.allow_bitset(pieces, eos_token_id)),
+            (Some(_), None) => return RowSampleMode::HostLogits,
+            (None, _) => None,
+        };
+        let seen_bits = has_rep.then(|| build_seen_bitset(seen_tokens, vocab_size));
+        let inv_temp = (sampling.temperature > 0.0).then(|| 1.0 / sampling.temperature.max(1e-5));
+        return RowSampleMode::Masked {
+            allow_bits,
+            seen_bits,
+            inv_temp,
+            rep_penalty: sampling.repetition_penalty,
+            seed: sampling.seed as u32,
+            step: step as u32,
+        };
     }
     if sampling.is_greedy_fast_path() {
         return RowSampleMode::Argmax;
     }
-    let pure_temp = sampling.temperature > 0.0
-        && sampling.top_k == 0
-        && (sampling.top_p <= 0.0 || sampling.top_p >= 1.0)
-        && sampling.repetition_penalty <= 1.0;
-    if pure_temp {
-        RowSampleMode::GumbelTemp {
-            inv_temp: 1.0 / sampling.temperature.max(1e-5),
-            seed: sampling.seed as u32,
-            step: step as u32,
-        }
-    } else {
-        RowSampleMode::HostLogits
+    RowSampleMode::GumbelTemp {
+        inv_temp: 1.0 / sampling.temperature.max(1e-5),
+        seed: sampling.seed as u32,
+        step: step as u32,
     }
 }
 
@@ -204,7 +234,16 @@ struct PendingPrefill {
 impl RunningChatSlot {
     fn select_from_output(&mut self, out: &RowOutput) -> u32 {
         match out {
-            RowOutput::Argmax(id) => *id,
+            RowOutput::Argmax(id) => {
+                if let (Some(mask), Some(pieces)) =
+                    (self.json_mask.as_mut(), self.vocab_pieces.as_deref())
+                    && Some(*id) != self.eos_token_id
+                    && let Some(piece) = pieces.get(*id as usize)
+                {
+                    mask.feed_str(piece);
+                }
+                *id
+            }
             RowOutput::Logits(logits) => {
                 if let (Some(mask), Some(pieces)) =
                     (self.json_mask.as_mut(), self.vocab_pieces.as_deref())
@@ -255,6 +294,7 @@ impl CausalScheduler {
         let worker_preemptions = preemptions_total.clone();
         let max_ctx = decoder.max_context_len().unwrap_or(1);
         let max_batch = decoder.max_decode_batch().unwrap_or(1);
+        let vocab_size = decoder.config().vocab_size;
         let prefill_chunk_tokens = std::env::var("EMBEDROUTE_PREFILL_CHUNK_TOKENS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -300,7 +340,11 @@ impl CausalScheduler {
                         };
                         let sample_mode = sample_mode_for(
                             job.sampling,
-                            job.json_mask.is_some(),
+                            job.json_mask.as_ref(),
+                            job.vocab_pieces.as_deref().map(Vec::as_slice),
+                            job.eos_token_id,
+                            &job.prompt_ids,
+                            vocab_size,
                             job.prior_emitted,
                         );
                         match worker_dec.begin_prefill_chunk_for_scheduler(&job.prompt_ids) {
@@ -322,7 +366,7 @@ impl CausalScheduler {
                             &worker_ctx,
                             &mut pending.state,
                             prefill_chunk_tokens,
-                            pending.sample_mode,
+                            pending.sample_mode.clone(),
                         ) {
                             Ok(None) => {
                                 prefill_queue.push_back(pending);
@@ -376,7 +420,17 @@ impl CausalScheduler {
 
                     let sample_modes: Vec<RowSampleMode> = running
                         .iter()
-                        .map(|r| sample_mode_for(r.sampling, r.json_mask.is_some(), r.emitted))
+                        .map(|r| {
+                            sample_mode_for(
+                                r.sampling,
+                                r.json_mask.as_ref(),
+                                r.vocab_pieces.as_deref().map(Vec::as_slice),
+                                r.eos_token_id,
+                                &r.seen_tokens,
+                                vocab_size,
+                                r.emitted,
+                            )
+                        })
                         .collect();
                     let mut slots: Vec<DecodeActiveSlot> =
                         running.iter().map(|r| r.slot.clone()).collect();

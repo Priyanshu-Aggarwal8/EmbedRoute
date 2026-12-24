@@ -10,7 +10,7 @@ use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, U32PairParams, WeightPrecision, concat_qkv_weights,
     select_matmul_shader, select_varlen_attention_shader, upload_linear_and_bias,
 };
-use crate::kernels::argmax::{ArgmaxParams, RowSampleConfig};
+use crate::kernels::argmax::{ArgmaxParams, RowMaskedConfig, RowSampleConfig, SampleMaskedParams};
 use crate::kernels::attention::AttentionParams;
 use crate::kernels::paged_attention::{PagedAttentionParams, ReshapeAndCacheParams};
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
@@ -35,6 +35,7 @@ struct DecoderKernels {
     swiglu: CompiledKernel,
     argmax_vocab: CompiledKernel,
     sample_gumbel: CompiledKernel,
+    sample_masked: CompiledKernel,
 }
 
 impl DecoderKernels {
@@ -111,6 +112,11 @@ impl DecoderKernels {
                 "dec-sample-gumbel",
                 wgpu::include_wgsl!("shaders/sample_gumbel.wgsl"),
             ),
+            sample_masked: CompiledKernel::new(
+                ctx,
+                "dec-sample-masked",
+                wgpu::include_wgsl!("shaders/sample_masked.wgsl"),
+            ),
         }
     }
 }
@@ -137,10 +143,38 @@ struct DecoderLayerBindGroups {
     ffn_res_next_norm: wgpu::BindGroup,
 }
 
-#[derive(Debug, Clone, Copy)]
+struct PrefillStepRequest<'a> {
+    tokens: &'a [u32],
+    block_table: &'a [usize],
+    trailing_rows: usize,
+    emit_lm_head: bool,
+    sample_modes: &'a [RowSampleMode],
+}
+
+struct PagedSubchunkRequest<'a> {
+    tokens: &'a [u32],
+    start_pos: usize,
+    block_table: &'a [usize],
+    emit_lm_head: bool,
+    sample_mode: RowSampleMode,
+}
+
+#[derive(Debug, Clone)]
 pub enum RowSampleMode {
     Argmax,
-    GumbelTemp { inv_temp: f32, seed: u32, step: u32 },
+    GumbelTemp {
+        inv_temp: f32,
+        seed: u32,
+        step: u32,
+    },
+    Masked {
+        allow_bits: Option<Vec<u32>>,
+        seen_bits: Option<Vec<u32>>,
+        inv_temp: Option<f32>,
+        rep_penalty: f32,
+        seed: u32,
+        step: u32,
+    },
     HostLogits,
 }
 
@@ -242,12 +276,18 @@ pub(crate) struct DecoderSessionState {
     swiglu_params: wgpu::Buffer,
     argmax_params: wgpu::Buffer,
     sample_row_configs_buf: wgpu::Buffer,
+    sample_masked_params: wgpu::Buffer,
+    sample_masked_cfg_buf: wgpu::Buffer,
+    sample_allow_buf: wgpu::Buffer,
+    sample_seen_buf: wgpu::Buffer,
+    vocab_bitset_words: usize,
     embed_bg: wgpu::BindGroup,
     init_norm_bg: wgpu::BindGroup,
     layer_bgs: Vec<DecoderLayerBindGroups>,
     lm_head_bg: wgpu::BindGroup,
     argmax_bg: wgpu::BindGroup,
     sample_gumbel_bg: wgpu::BindGroup,
+    sample_masked_bg: wgpu::BindGroup,
 }
 
 impl DecoderSessionState {
@@ -362,6 +402,25 @@ impl DecoderSessionState {
             ctx,
             "dec-sample-cfg",
             (max_decode_batch * std::mem::size_of::<RowSampleConfig>()) as u64,
+        );
+        let vocab_bitset_words = vocab.div_ceil(32).max(1);
+        let bitset_bytes = (max_decode_batch * vocab_bitset_words * 4).max(4) as u64;
+        let sample_masked_cfg_buf = buffer::storage_dst_buffer(
+            ctx,
+            "dec-sample-masked-cfg",
+            (max_decode_batch * std::mem::size_of::<RowMaskedConfig>()).max(4) as u64,
+        );
+        let sample_allow_buf = buffer::storage_dst_buffer(ctx, "dec-sample-allow", bitset_bytes);
+        let sample_seen_buf = buffer::storage_dst_buffer(ctx, "dec-sample-seen", bitset_bytes);
+        let sample_masked_params = buffer::uniform_buffer(
+            ctx,
+            "dec-sample-masked-p",
+            &SampleMaskedParams {
+                rows: 1,
+                cols: vocab as u32,
+                bitset_words: vocab_bitset_words as u32,
+                _pad0: 0,
+            },
         );
         let splitk_slots = max_decode_batch * cfg.num_attention_heads * splitk_splits as usize;
         let splitk_partial_out = (decoder.kv_precision == KvCachePrecision::F32).then(|| {
@@ -698,6 +757,18 @@ impl DecoderSessionState {
                 &argmax_ids_buf,
             ],
         );
+        let sample_masked_bg = decoder.kernels.sample_masked.bind(
+            ctx,
+            "dec-sample-masked",
+            &[
+                &sample_masked_params,
+                &logits_buf,
+                &sample_allow_buf,
+                &sample_seen_buf,
+                &sample_masked_cfg_buf,
+                &argmax_ids_buf,
+            ],
+        );
 
         let kv_cache_bytes: u64 = kv_caches
             .iter()
@@ -743,6 +814,10 @@ impl DecoderSessionState {
             &swiglu_params,
             &argmax_params,
             &sample_row_configs_buf,
+            &sample_masked_params,
+            &sample_masked_cfg_buf,
+            &sample_allow_buf,
+            &sample_seen_buf,
         ]
         .into_iter()
         .map(wgpu::Buffer::size)
@@ -793,12 +868,18 @@ impl DecoderSessionState {
             swiglu_params,
             argmax_params,
             sample_row_configs_buf,
+            sample_masked_params,
+            sample_masked_cfg_buf,
+            sample_allow_buf,
+            sample_seen_buf,
+            vocab_bitset_words,
             embed_bg,
             init_norm_bg,
             layer_bgs,
             lm_head_bg,
             argmax_bg,
             sample_gumbel_bg,
+            sample_masked_bg,
         })
     }
 
@@ -843,12 +924,18 @@ impl DecoderSessionState {
             swiglu_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
             argmax_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
             sample_row_configs_buf: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            sample_masked_params: buffer::storage_dst_buffer(ctx, "dec-init", 16),
+            sample_masked_cfg_buf: buffer::storage_dst_buffer(ctx, "dec-init", 32),
+            sample_allow_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            sample_seen_buf: buffer::storage_dst_buffer(ctx, "dec-init", 4),
+            vocab_bitset_words: 1,
             embed_bg: buffer_dummy_bg(ctx),
             init_norm_bg: buffer_dummy_bg(ctx),
             layer_bgs: Vec::new(),
             lm_head_bg: buffer_dummy_bg(ctx),
             argmax_bg: buffer_dummy_bg(ctx),
             sample_gumbel_bg: buffer_dummy_bg(ctx),
+            sample_masked_bg: buffer_dummy_bg(ctx),
         })
     }
 }
@@ -1120,11 +1207,13 @@ impl GpuCausalDecoder {
         let res = self.run_prefill_step(
             ctx,
             s,
-            prompt_ids,
-            &table,
-            1,
-            true,
-            &[RowSampleMode::HostLogits],
+            PrefillStepRequest {
+                tokens: prompt_ids,
+                block_table: &table,
+                trailing_rows: 1,
+                emit_lm_head: true,
+                sample_modes: &[RowSampleMode::HostLogits],
+            },
         );
         s.alloc.free_seq(seq_id);
         match res?.and_then(|mut rows| rows.pop()) {
@@ -1162,8 +1251,17 @@ impl GpuCausalDecoder {
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, tokens.len())?.to_vec();
         let argmax_flags = vec![RowSampleMode::Argmax; trailing_count];
-        let res =
-            self.run_prefill_step(ctx, s, tokens, &table, trailing_count, true, &argmax_flags);
+        let res = self.run_prefill_step(
+            ctx,
+            s,
+            PrefillStepRequest {
+                tokens,
+                block_table: &table,
+                trailing_rows: trailing_count,
+                emit_lm_head: true,
+                sample_modes: &argmax_flags,
+            },
+        );
         s.alloc.free_seq(seq_id);
         let rows = res?.ok_or_else(|| {
             GpuError::from(CoreError::InvalidConfig(
@@ -1549,11 +1647,13 @@ impl GpuCausalDecoder {
             let res = self.run_prefill_step(
                 ctx,
                 s,
-                &state.slot.prompt_ids[..end],
-                &state.slot.block_table,
-                1,
-                is_final,
-                &[sample_mode],
+                PrefillStepRequest {
+                    tokens: &state.slot.prompt_ids[..end],
+                    block_table: &state.slot.block_table,
+                    trailing_rows: 1,
+                    emit_lm_head: is_final,
+                    sample_modes: &[sample_mode],
+                },
             )?;
             state.cursor = end;
             state.slot.cur_len = end;
@@ -1565,11 +1665,13 @@ impl GpuCausalDecoder {
             let res = self.run_prefill_paged_subchunk(
                 ctx,
                 s,
-                &state.slot.prompt_ids[state.cursor..end],
-                state.cursor,
-                &state.slot.block_table,
-                is_final,
-                sample_mode,
+                PagedSubchunkRequest {
+                    tokens: &state.slot.prompt_ids[state.cursor..end],
+                    start_pos: state.cursor,
+                    block_table: &state.slot.block_table,
+                    emit_lm_head: is_final,
+                    sample_mode,
+                },
             )?;
             state.cursor = end;
             state.slot.cur_len = end;
@@ -1589,7 +1691,7 @@ impl GpuCausalDecoder {
         let chunk_budget = prompt_ids.len().max(1);
         let mode = RowSampleMode::from_bool(use_gpu_argmax);
         loop {
-            match self.step_prefill_chunk_inner(ctx, s, &mut state, chunk_budget, mode) {
+            match self.step_prefill_chunk_inner(ctx, s, &mut state, chunk_budget, mode.clone()) {
                 Ok(Some(out)) => return Ok((state.slot, out)),
                 Ok(None) => continue,
                 Err(err) => {
@@ -1695,7 +1797,7 @@ impl GpuCausalDecoder {
             }
             healthy_indices.push(idx);
             healthy_slots.push(slot.clone());
-            healthy_modes.push(sample_modes[idx]);
+            healthy_modes.push(sample_modes[idx].clone());
         }
 
         if healthy_slots.is_empty() {
@@ -1715,17 +1817,19 @@ impl GpuCausalDecoder {
         Ok(BatchStepOutcome { outputs, failed })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_prefill_step(
         &self,
         ctx: &GpuContext,
         session: &mut DecoderSessionState,
-        tokens: &[u32],
-        block_table: &[usize],
-        trailing_rows: usize,
-        emit_lm_head: bool,
-        sample_modes: &[RowSampleMode],
+        req: PrefillStepRequest<'_>,
     ) -> Result<Option<Vec<RowOutput>>, GpuError> {
+        let PrefillStepRequest {
+            tokens,
+            block_table,
+            trailing_rows,
+            emit_lm_head,
+            sample_modes,
+        } = req;
         let num_tokens_usize = tokens.len();
         let trailing = trailing_rows.clamp(1, num_tokens_usize.min(session.max_decode_batch));
         let positions: Vec<u32> = (0..num_tokens_usize).map(|i| i as u32).collect();
@@ -1795,17 +1899,19 @@ impl GpuCausalDecoder {
             .map(Some)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_prefill_paged_subchunk(
         &self,
         ctx: &GpuContext,
         session: &mut DecoderSessionState,
-        tokens: &[u32],
-        start_pos: usize,
-        block_table: &[usize],
-        emit_lm_head: bool,
-        sample_mode: RowSampleMode,
+        req: PagedSubchunkRequest<'_>,
     ) -> Result<Option<RowOutput>, GpuError> {
+        let PagedSubchunkRequest {
+            tokens,
+            start_pos,
+            block_table,
+            emit_lm_head,
+            sample_mode,
+        } = req;
         let sub_len = tokens.len();
         if sub_len == 0 || sub_len > session.max_decode_batch {
             return Err(CoreError::InvalidConfig(format!(
@@ -2294,7 +2400,10 @@ impl GpuCausalDecoder {
         let any_gumbel = sample_modes
             .iter()
             .any(|m| matches!(m, RowSampleMode::GumbelTemp { .. }));
-        let any_device_id = any_argmax || any_gumbel;
+        let any_masked = sample_modes
+            .iter()
+            .any(|m| matches!(m, RowSampleMode::Masked { .. }));
+        let any_device_id = any_argmax || any_gumbel || any_masked;
 
         if any_argmax {
             self.kernels.argmax_vocab.encode_bound(
@@ -2318,7 +2427,9 @@ impl GpuCausalDecoder {
                         inv_temp,
                         enabled: 1,
                     },
-                    RowSampleMode::Argmax | RowSampleMode::HostLogits => RowSampleConfig {
+                    RowSampleMode::Argmax
+                    | RowSampleMode::Masked { .. }
+                    | RowSampleMode::HostLogits => RowSampleConfig {
                         seed: 0,
                         step: 0,
                         inv_temp: 1.0,
@@ -2335,6 +2446,104 @@ impl GpuCausalDecoder {
                 &mut encoder,
                 "dec-sample-gumbel",
                 &session.sample_gumbel_bg,
+                [lm_rows as u32, 1, 1],
+            );
+        }
+        if any_masked {
+            let bw = session.vocab_bitset_words;
+            ctx.queue.write_buffer(
+                &session.sample_masked_params,
+                0,
+                bytemuck::bytes_of(&SampleMaskedParams {
+                    rows: lm_rows as u32,
+                    cols: vocab,
+                    bitset_words: bw as u32,
+                    _pad0: 0,
+                }),
+            );
+            let mut m_cfgs = Vec::with_capacity(lm_rows);
+            for (row, mode) in sample_modes.iter().enumerate() {
+                if let RowSampleMode::Masked {
+                    allow_bits,
+                    seen_bits,
+                    inv_temp,
+                    rep_penalty,
+                    seed,
+                    step,
+                } = mode
+                {
+                    let mut flags = 8_u32;
+                    if let Some(ab) = allow_bits {
+                        if ab.len() != bw {
+                            return Err(CoreError::InvalidConfig(format!(
+                                "allow_bits len {} != expected {bw}",
+                                ab.len()
+                            ))
+                            .into());
+                        }
+                        ctx.queue.write_buffer(
+                            &session.sample_allow_buf,
+                            (row * bw * 4) as u64,
+                            bytemuck::cast_slice(ab),
+                        );
+                        flags |= 1;
+                    }
+                    if let Some(sb) = seen_bits {
+                        if sb.len() != bw {
+                            return Err(CoreError::InvalidConfig(format!(
+                                "seen_bits len {} != expected {bw}",
+                                sb.len()
+                            ))
+                            .into());
+                        }
+                        if *rep_penalty > 1.0 {
+                            ctx.queue.write_buffer(
+                                &session.sample_seen_buf,
+                                (row * bw * 4) as u64,
+                                bytemuck::cast_slice(sb),
+                            );
+                            flags |= 2;
+                        }
+                    }
+                    let eff_inv_temp = match inv_temp {
+                        Some(t) => {
+                            flags |= 4;
+                            *t
+                        }
+                        None => 1.0,
+                    };
+                    m_cfgs.push(RowMaskedConfig {
+                        seed: *seed,
+                        step: *step,
+                        inv_temp: eff_inv_temp,
+                        rep_penalty: *rep_penalty,
+                        flags,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    });
+                } else {
+                    m_cfgs.push(RowMaskedConfig {
+                        seed: 0,
+                        step: 0,
+                        inv_temp: 1.0,
+                        rep_penalty: 1.0,
+                        flags: 0,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    });
+                }
+            }
+            ctx.queue.write_buffer(
+                &session.sample_masked_cfg_buf,
+                0,
+                bytemuck::cast_slice(&m_cfgs),
+            );
+            self.kernels.sample_masked.encode_bound(
+                &mut encoder,
+                "dec-sample-masked",
+                &session.sample_masked_bg,
                 [lm_rows as u32, 1, 1],
             );
         }
@@ -2397,7 +2606,9 @@ impl GpuCausalDecoder {
         let mut out = Vec::with_capacity(lm_rows);
         for (row, mode) in sample_modes.iter().enumerate() {
             match mode {
-                RowSampleMode::Argmax | RowSampleMode::GumbelTemp { .. } => {
+                RowSampleMode::Argmax
+                | RowSampleMode::GumbelTemp { .. }
+                | RowSampleMode::Masked { .. } => {
                     out.push(RowOutput::Argmax(device_ids[row]));
                 }
                 RowSampleMode::HostLogits => {
@@ -2673,6 +2884,20 @@ mod tests {
             RowOutput::Argmax(tok) => assert!((*tok as usize) < weights.config.vocab_size),
             other => panic!("expected u32 token from GPU gumbel sampling, got {other:?}"),
         }
+
+        let masked_mode = RowSampleMode::Masked {
+            allow_bits: Some(vec![0b0000_0100_u32]),
+            seen_bits: Some(vec![0b0000_0001_u32]),
+            inv_temp: None,
+            rep_penalty: 1.5,
+            seed: 9,
+            step: 0,
+        };
+        sk_slots[0].next_token_pending = Some(7);
+        let masked_out = decoder
+            .step_batch_isolated_for_scheduler(&ctx, &mut sk_slots, &[masked_mode])
+            .unwrap();
+        assert!(matches!(&masked_out.outputs[0].1, RowOutput::Argmax(2)));
 
         let stats = decoder.kv_pool_stats().unwrap();
         assert!(stats.total_pages >= 16);

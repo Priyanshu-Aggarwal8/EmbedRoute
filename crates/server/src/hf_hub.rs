@@ -321,7 +321,7 @@ impl DownloadManager {
         let jobs = self.jobs.clone();
         let hub_base = self.hub_base_url.clone();
         tokio::spawn(async move {
-            run_download_job(
+            run_download_job(DownloadJobParams {
                 jobs,
                 job_id,
                 repo_id,
@@ -330,7 +330,7 @@ impl DownloadManager {
                 needs_tok_hint,
                 cancel,
                 tasks,
-            )
+            })
             .await;
         });
 
@@ -365,8 +365,7 @@ fn config_looks_like_vision(config_path: &Path) -> bool {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_download_job(
+struct DownloadJobParams {
     jobs: Arc<Mutex<Vec<JobEntry>>>,
     job_id: String,
     repo_id: String,
@@ -375,7 +374,30 @@ async fn run_download_job(
     needs_tok_hint: Option<bool>,
     cancel: Arc<AtomicBool>,
     tasks: TaskLog,
-) {
+}
+
+struct FileDownloadCtx<'a> {
+    client: &'a reqwest::Client,
+    hf_token: Option<&'a str>,
+    hub_base: &'a str,
+    repo_id: &'a str,
+    dest_dir: &'a Path,
+    cancel: &'a AtomicBool,
+    jobs: &'a Arc<Mutex<Vec<JobEntry>>>,
+    job_id: &'a str,
+}
+
+async fn run_download_job(params: DownloadJobParams) {
+    let DownloadJobParams {
+        jobs,
+        job_id,
+        repo_id,
+        hub_base,
+        dest_dir,
+        needs_tok_hint,
+        cancel,
+        tasks,
+    } = params;
     let start = Instant::now();
     update_job(&jobs, &job_id, |j| {
         j.status = "downloading".to_string();
@@ -462,21 +484,20 @@ async fn execute_download(
 
     let mut cumulative_bytes: u64 = 0;
 
-    let cfg_bytes = download_single_file(
-        &client,
-        hf_token.as_deref(),
+    let dl = FileDownloadCtx {
+        client: &client,
+        hf_token: hf_token.as_deref(),
         hub_base,
         repo_id,
         dest_dir,
-        "config.json",
-        false,
         cancel,
         jobs,
         job_id,
-        cumulative_bytes,
-    )
-    .await?
-    .ok_or_else(|| "missing config.json".to_string())?;
+    };
+
+    let cfg_bytes = download_single_file(&dl, "config.json", false, cumulative_bytes)
+        .await?
+        .ok_or_else(|| "missing config.json".to_string())?;
     cumulative_bytes += cfg_bytes;
 
     let needs_tokenizer =
@@ -489,21 +510,7 @@ async fn execute_download(
     if needs_tokenizer {
         let mut tok_bytes = None;
         for cand in ["tokenizer.json", "vocab.txt"] {
-            if let Some(n) = download_single_file(
-                &client,
-                hf_token.as_deref(),
-                hub_base,
-                repo_id,
-                dest_dir,
-                cand,
-                true,
-                cancel,
-                jobs,
-                job_id,
-                cumulative_bytes,
-            )
-            .await?
-            {
+            if let Some(n) = download_single_file(&dl, cand, true, cumulative_bytes).await? {
                 tok_bytes = Some(n);
                 break;
             }
@@ -511,20 +518,8 @@ async fn execute_download(
         let n = tok_bytes
             .ok_or_else(|| format!("neither tokenizer.json nor vocab.txt exists in {repo_id}"))?;
         cumulative_bytes += n;
-        if let Ok(Some(pool_bytes)) = download_single_file(
-            &client,
-            hf_token.as_deref(),
-            hub_base,
-            repo_id,
-            dest_dir,
-            "1_Pooling/config.json",
-            true,
-            cancel,
-            jobs,
-            job_id,
-            cumulative_bytes,
-        )
-        .await
+        if let Ok(Some(pool_bytes)) =
+            download_single_file(&dl, "1_Pooling/config.json", true, cumulative_bytes).await
         {
             cumulative_bytes += pool_bytes;
         }
@@ -533,40 +528,30 @@ async fn execute_download(
         });
     }
 
-    let weight_bytes = download_single_file(
-        &client,
-        hf_token.as_deref(),
-        hub_base,
-        repo_id,
-        dest_dir,
-        "model.safetensors",
-        false,
-        cancel,
-        jobs,
-        job_id,
-        cumulative_bytes,
-    )
-    .await?
-    .ok_or_else(|| "missing model.safetensors".to_string())?;
+    let weight_bytes = download_single_file(&dl, "model.safetensors", false, cumulative_bytes)
+        .await?
+        .ok_or_else(|| "missing model.safetensors".to_string())?;
     cumulative_bytes += weight_bytes;
 
     Ok(cumulative_bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_single_file(
-    client: &reqwest::Client,
-    hf_token: Option<&str>,
-    hub_base: &str,
-    repo_id: &str,
-    dest_dir: &Path,
+    dl: &FileDownloadCtx<'_>,
     filename: &str,
     optional: bool,
-    cancel: &AtomicBool,
-    jobs: &Arc<Mutex<Vec<JobEntry>>>,
-    job_id: &str,
     base_bytes: u64,
 ) -> Result<Option<u64>, String> {
+    let FileDownloadCtx {
+        client,
+        hf_token,
+        hub_base,
+        repo_id,
+        dest_dir,
+        cancel,
+        jobs,
+        job_id,
+    } = *dl;
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled by user".to_string());
     }

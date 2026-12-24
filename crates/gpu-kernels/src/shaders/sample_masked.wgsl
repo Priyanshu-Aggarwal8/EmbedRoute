@@ -4,18 +4,26 @@ struct Params {
     rows: u32,
     cols: u32,
     bitset_words: u32,
+    _pad0: u32,
+}
+
+struct RowMaskedConfig {
     seed: u32,
     step: u32,
     inv_temp: f32,
     rep_penalty: f32,
     flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> logits: array<f32>;
 @group(0) @binding(2) var<storage, read> allow_bits: array<u32>;
 @group(0) @binding(3) var<storage, read> seen_bits: array<u32>;
-@group(0) @binding(4) var<storage, read_write> out_ids: array<u32>;
+@group(0) @binding(4) var<storage, read> row_configs: array<RowMaskedConfig>;
+@group(0) @binding(5) var<storage, read_write> out_ids: array<u32>;
 
 var<workgroup> wg_val: array<f32, 256>;
 var<workgroup> wg_idx: array<u32, 256>;
@@ -48,14 +56,31 @@ fn main(
     let tid = lid.x;
     let base = row * params.cols;
     let bit_base = row * params.bitset_words;
-    let use_allow = (params.flags & 1u) != 0u;
-    let use_rep = (params.flags & 2u) != 0u;
-    let use_gumbel = (params.flags & 4u) != 0u;
     let col_iters = (params.cols + WG_SIZE - 1u) / WG_SIZE;
+
+    var is_enabled = false;
+    var use_allow = false;
+    var use_rep = false;
+    var use_gumbel = false;
+    var seed: u32 = 0u;
+    var step: u32 = 0u;
+    var inv_temp: f32 = 1.0;
+    var rep_penalty: f32 = 1.0;
+    if (valid_row) {
+        let cfg = row_configs[row];
+        is_enabled = (cfg.flags & 8u) != 0u;
+        use_allow = (cfg.flags & 1u) != 0u;
+        use_rep = (cfg.flags & 2u) != 0u;
+        use_gumbel = (cfg.flags & 4u) != 0u;
+        seed = cfg.seed;
+        step = cfg.step;
+        inv_temp = cfg.inv_temp;
+        rep_penalty = cfg.rep_penalty;
+    }
 
     var best_val: f32 = -1e38;
     var best_idx: u32 = 0u;
-    if (valid_row) {
+    if (is_enabled) {
         for (var it: u32 = 0u; it < col_iters; it = it + 1u) {
             let c = it * WG_SIZE + tid;
             if (c < params.cols) {
@@ -65,11 +90,11 @@ fn main(
                 if (allowed) {
                     var score = logits[base + c];
                     if (use_rep && bit_set(seen_bits[bit_base + w_idx], b_idx)) {
-                        score = select(score / params.rep_penalty, score * params.rep_penalty, score < 0.0);
+                        score = select(score / rep_penalty, score * rep_penalty, score < 0.0);
                     }
                     if (use_gumbel) {
-                        let u = uniform_open(row, c, params.seed, params.step);
-                        score = score * params.inv_temp - log(-log(u));
+                        let u = uniform_open(row, c, seed, step);
+                        score = score * inv_temp - log(-log(u));
                     }
                     if (score > best_val) {
                         best_val = score;
@@ -97,7 +122,7 @@ fn main(
         workgroupBarrier();
     }
 
-    if (valid_row && tid == 0u) {
+    if (is_enabled && tid == 0u) {
         out_ids[row] = wg_idx[0];
     }
 }
