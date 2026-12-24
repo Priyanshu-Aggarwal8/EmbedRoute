@@ -186,7 +186,7 @@ export function BenchmarkRunnerTab({
         </div>
 
         {/* Spacious Row 1: Adapter + Checkpoint */}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 pt-1 md:grid-cols-2">
           <div className="min-w-0">
             <label
               htmlFor="bench-adapter-select"

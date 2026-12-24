@@ -332,11 +332,11 @@ export function TaskManagerGpuMonitor({
 
       {/* Bottom Task Manager Counters + Hardware Specs */}
       <div
-        className="grid grid-cols-1 gap-5 border-t pt-4 lg:grid-cols-12"
+        className="space-y-4 border-t pt-4"
         style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)' }}
       >
         {/* Big Stacked Readouts */}
-        <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4 lg:col-span-6 lg:grid-cols-2 xl:grid-cols-4">
+        <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
           <div>
             <div className="text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
               Utilization
@@ -381,7 +381,7 @@ export function TaskManagerGpuMonitor({
         </div>
 
         {/* Spec Key/Value Table */}
-        <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 font-mono text-[11px] sm:grid-cols-2 lg:col-span-6">
+        <dl className="grid grid-cols-1 gap-x-8 gap-y-1.5 border-t pt-3 font-mono text-[11px] sm:grid-cols-2 lg:grid-cols-3" style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 30%, transparent)' }}>
           <div className="flex justify-between gap-2">
             <dt style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>Driver version:</dt>
             <dd className="truncate font-semibold">{nv?.driver_version ?? activeAdapterEntry?.driver ?? 'n/a'}</dd>

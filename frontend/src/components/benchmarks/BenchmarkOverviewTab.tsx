@@ -1,7 +1,4 @@
-import {
-  HorizontalSpeedupChart,
-  WeightFootprintBars,
-} from '@/components/benchmarks/BenchmarkCharts';
+import { WeightFootprintBars } from '@/components/benchmarks/BenchmarkCharts';
 import { CountUp, MagicBentoCard } from '@/components/motion/ReactBits';
 import { ArrowForwardIcon, PlayIcon } from '@/components/ui/Icons';
 import { Badge, Button } from '@/components/ui/Primitives';
@@ -40,10 +37,10 @@ export function BenchmarkOverviewTab({
             <CountUp to={1199.2} decimals={1} suffix=" vec/s" />
           </div>
           <p
-            className="mt-1 font-mono text-[11px]"
+            className="mt-1 font-mono text-[11px] whitespace-nowrap"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            f16_hw · 1.05s cold · 46.66 ms p50
+            f16_hw · 1.05s cold · 46.7 ms
           </p>
         </MagicBentoCard>
 
@@ -59,10 +56,10 @@ export function BenchmarkOverviewTab({
             <CountUp to={2066.3} decimals={1} suffix=" vec/s" />
           </div>
           <p
-            className="mt-1 font-mono text-[11px]"
+            className="mt-1 font-mono text-[11px] whitespace-nowrap"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            batch=32 f16_packed · 15.98 ms p50
+            batch=32 · f16 · 15.98 ms
           </p>
         </MagicBentoCard>
 
@@ -81,10 +78,10 @@ export function BenchmarkOverviewTab({
             <CountUp to={170.8} decimals={1} suffix=" vec/s" />
           </div>
           <p
-            className="mt-1 font-mono text-[11px]"
+            className="mt-1 font-mono text-[11px] whitespace-nowrap"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            batch=32 f16_packed · shared RAM
+            batch=32 · f16 · shared RAM
           </p>
         </MagicBentoCard>
 
@@ -138,14 +135,14 @@ export function BenchmarkOverviewTab({
           </div>
         </div>
 
-        {/* Visual Throughput Bars */}
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="space-y-2.5 lg:col-span-5">
+        {/* Visual Comparison Row: Throughput & Cold Start */}
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <div className="space-y-2.5">
             <div
               className="font-mono text-[10px] font-bold tracking-wider uppercase"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Throughput (vec/s, higher is better)
+              Throughput (vec/s · higher is better)
             </div>
             <div className="space-y-2.5">
               {[HEAD_TO_HEAD_T4[0]!, HEAD_TO_HEAD_T4[1]!, HEAD_TO_HEAD_T4[4]!, HEAD_TO_HEAD_T4[5]!].map(
@@ -166,10 +163,10 @@ export function BenchmarkOverviewTab({
                                   : 'CUDA'}
                           </span>
                         </span>
-                        <span className="font-bold tabular-nums">{row.vecPerSec.toFixed(1)}</span>
+                        <span className="font-bold tabular-nums">{row.vecPerSec.toFixed(1)} vec/s</span>
                       </div>
                       <div
-                        className="h-2 w-full overflow-hidden rounded-full"
+                        className="h-2.5 w-full overflow-hidden rounded-full"
                         style={{ backgroundColor: 'var(--md-sys-color-surface-container-highest)' }}
                       >
                         <div
@@ -189,81 +186,101 @@ export function BenchmarkOverviewTab({
                 },
               )}
             </div>
-            <div className="pt-2">
-              <div
-                className="mb-2 font-mono text-[10px] font-bold tracking-wider uppercase"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                Cold-Start Advantage vs. vLLM
-              </div>
-              <HorizontalSpeedupChart
-                items={[
-                  {
-                    id: 'cold-er',
-                    label: 'EmbedRoute vs. vLLM cold start',
-                    value: 89.62 / 1.05,
-                    detail: '1.05s vs 89.62s',
-                    color: 'var(--md-sys-color-primary)',
-                  },
-                  {
-                    id: 'cold-inf',
-                    label: 'EmbedRoute vs. Infinity (uncached)',
-                    value: 34.05 / 1.05,
-                    detail: '1.05s vs 34.05s',
-                    color: 'var(--md-ext-success)',
-                  },
-                ]}
-              />
-            </div>
           </div>
 
-          <div
-            className="overflow-x-auto rounded-2xl border lg:col-span-7"
-            style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)' }}
-          >
-            <table className="w-full border-collapse text-left font-mono text-xs">
-              <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
-                <tr>
-                  <th className="px-4 py-3">Backend</th>
-                  <th className="px-4 py-3">Precision / Stack</th>
-                  <th className="px-4 py-3 text-right">Cold (s)</th>
-                  <th className="px-4 py-3 text-right">vec/s</th>
-                  <th className="px-4 py-3 text-right">p50 (ms)</th>
-                  <th className="px-4 py-3 text-right">p99 (ms)</th>
-                </tr>
-              </thead>
-              <tbody
-                className="divide-y"
-                style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
-              >
-                {HEAD_TO_HEAD_T4.map((row) => (
-                  <tr
-                    key={row.id}
-                    style={{
-                      backgroundColor:
-                        row.id === 'er-f16_hw'
-                          ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 28%, transparent)'
-                          : undefined,
-                    }}
-                  >
-                    <td className="px-4 py-3 font-bold whitespace-nowrap">{row.backend}</td>
-                    <td className="px-4 py-3 opacity-85">{row.runtime}</td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap tabular-nums">
-                      {row.coldStartS.toFixed(2)}
-                      {row.coldStartNote && (
-                        <span className="block text-[10px] opacity-60">{row.coldStartNote}</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right font-bold tabular-nums">
-                      {row.vecPerSec.toFixed(1)}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums">{row.p50Ms.toFixed(2)}</td>
-                    <td className="px-4 py-3 text-right tabular-nums">{row.p99Ms.toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="space-y-2.5">
+            <div
+              className="font-mono text-[10px] font-bold tracking-wider uppercase"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              Cold Start Time (seconds · lower is better)
+            </div>
+            <div className="space-y-2.5">
+              {[
+                { id: 'cs-er', label: 'EmbedRoute (f16_hw)', secs: 1.05, note: '85× faster vs vLLM', color: 'var(--md-sys-color-primary)' },
+                { id: 'cs-inf-c', label: 'Infinity (cached)', secs: 15.22, note: '14.5× slower', color: 'var(--md-sys-color-outline)' },
+                { id: 'cs-inf-u', label: 'Infinity (uncached)', secs: 34.05, note: '32× slower', color: 'var(--md-sys-color-outline)' },
+                { id: 'cs-vllm', label: 'vLLM (CUDA fp16)', secs: 89.62, note: '85× slower', color: 'var(--md-ext-warn)' },
+              ].map((item) => {
+                const pct = Math.max(2, (item.secs / 89.62) * 100);
+                return (
+                  <div key={item.id} className="space-y-1">
+                    <div className="flex items-center justify-between font-mono text-xs">
+                      <span className="font-semibold">
+                        {item.label}
+                        <span className="ml-1.5 text-[10px] font-normal opacity-65">{item.note}</span>
+                      </span>
+                      <span className="font-bold tabular-nums">{item.secs.toFixed(2)}s</span>
+                    </div>
+                    <div
+                      className="h-2.5 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: 'var(--md-sys-color-surface-container-highest)' }}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{ width: `${pct}%`, backgroundColor: item.color }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
+        </div>
+
+        {/* Full-Width Unclipped Table */}
+        <div
+          className="overflow-x-auto rounded-2xl border"
+          style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)' }}
+        >
+          <table className="w-full border-collapse text-left font-mono text-xs">
+            <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+              <tr>
+                <th className="px-4 py-3 whitespace-nowrap">Backend</th>
+                <th className="px-4 py-3 whitespace-nowrap">Precision / Stack</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Cold (s)</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">req/s</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">vec/s</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">p50 (ms)</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">p99 (ms)</th>
+              </tr>
+            </thead>
+            <tbody
+              className="divide-y"
+              style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
+            >
+              {HEAD_TO_HEAD_T4.map((row) => (
+                <tr
+                  key={row.id}
+                  style={{
+                    backgroundColor:
+                      row.id === 'er-f16_hw'
+                        ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 28%, transparent)'
+                        : undefined,
+                  }}
+                >
+                  <td className="px-4 py-2.5 font-bold whitespace-nowrap">{row.backend}</td>
+                  <td className="px-4 py-2.5 whitespace-nowrap opacity-85">{row.runtime}</td>
+                  <td className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums">
+                    {row.coldStartS.toFixed(2)}
+                    {row.coldStartNote ? ` (${row.coldStartNote})` : ''}
+                  </td>
+                  <td className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums">
+                    {row.reqPerSec.toFixed(1)}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-bold whitespace-nowrap tabular-nums">
+                    {row.vecPerSec.toFixed(1)}
+                  </td>
+                  <td className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums">
+                    {row.p50Ms.toFixed(2)}
+                  </td>
+                  <td className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums">
+                    {row.p99Ms.toFixed(2)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </MagicBentoCard>
 
