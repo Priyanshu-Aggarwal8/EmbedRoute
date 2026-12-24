@@ -913,7 +913,18 @@ export function BenchmarksPage() {
           <div className="flex flex-wrap items-end gap-2">
             {primaryView === 'compute' ? (
               <Magnet strength={0.14}>
-                <Button variant="primary" onClick={() => void handleRunMatrix()} disabled={busy || !online}>
+                <Button
+                  variant="primary"
+                  onClick={() => void handleRunMatrix()}
+                  disabled={busy || !online}
+                  title={
+                    !online
+                      ? 'Server offline — waiting to reconnect'
+                      : busy
+                        ? 'A benchmark run is already in progress'
+                        : undefined
+                  }
+                >
                   {runningMatrix ? <M3CircularProgress /> : <PlayIcon className="h-4 w-4" />}
                   <span>{runningMatrix ? 'Running...' : 'Run Matrix'}</span>
                 </Button>
@@ -924,11 +935,30 @@ export function BenchmarksPage() {
                   variant="primary"
                   onClick={() => void handleRunRetrieval()}
                   disabled={busy || !online || isVision}
+                  title={
+                    !online
+                      ? 'Server offline — waiting to reconnect'
+                      : isVision
+                        ? 'Retrieval benchmarks require a text embedding checkpoint'
+                        : busy
+                          ? 'A benchmark run is already in progress'
+                          : undefined
+                  }
                 >
                   {runningRetrieval ? <M3CircularProgress /> : <BenchmarksIcon className="h-4 w-4" />}
                   <span>{runningRetrieval ? 'Measuring...' : 'Run Retrieval'}</span>
                 </Button>
               </Magnet>
+            )}
+            {(!online || (primaryView === 'retrieval' && isVision)) && (
+              <span
+                className="font-mono text-[10.5px]"
+                style={{ color: 'var(--md-sys-color-error)' }}
+              >
+                {!online
+                  ? 'Offline — reconnecting…'
+                  : 'Select a text checkpoint for retrieval'}
+              </span>
             )}
           </div>
         </div>

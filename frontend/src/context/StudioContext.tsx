@@ -298,10 +298,13 @@ export function StudioProvider({ children }: { readonly children: ReactNode }) {
   useEffect(() => {
     if (!polling) return;
     const id = window.setInterval(() => {
+      if (health === null || offlineReason !== null) {
+        void refreshCatalogAndHealth();
+      }
       void refreshLiveTelemetry();
     }, 1200);
     return () => window.clearInterval(id);
-  }, [polling, refreshLiveTelemetry]);
+  }, [health, offlineReason, polling, refreshCatalogAndHealth, refreshLiveTelemetry]);
 
   const value = useMemo<StudioContextValue>(
     () => ({
