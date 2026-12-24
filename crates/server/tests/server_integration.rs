@@ -3064,3 +3064,277 @@ async fn admin_key_scopes_control_plane_separately_from_api_key() {
         .unwrap();
     assert_eq!(mutate_with_admin_key.status(), StatusCode::NOT_IMPLEMENTED);
 }
+
+#[tokio::test]
+async fn vllm_gateway_proxies_caches_per_tenant_and_exposes_metrics() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let hits = hits_srv.clone();
+            async move {
+                let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                axum::Json(serde_json::json!({
+                    "id": format!("mock-{n}"),
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("reply-{n}")}, "finish_reason": "stop"}]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mut upstreams = std::collections::HashMap::new();
+    upstreams.insert(
+        "vllm".to_string(),
+        embedroute_server::gateway::UpstreamSpec {
+            base_url: format!("http://{mock_addr}"),
+            model: Some("mock-vllm".to_string()),
+            api_key_env: None,
+            timeout_ms: 5_000,
+            failure_threshold: 2,
+            cooldown_ms: 1_000,
+            fallback_upstream: None,
+        },
+    );
+    let gw = Arc::new(
+        embedroute_server::gateway::UpstreamGateway::new(
+            embedroute_server::gateway::UpstreamsConfig {
+                default_upstream: Some("vllm".to_string()),
+                response_cache_capacity: 16,
+                response_cache_threshold: 0.95,
+                upstreams,
+                routes: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        gateway: Some(gw),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    let body = r#"{"messages":[{"role":"user","content":"gpu shader question"}]}"#;
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-tenant-id", "tenant-a")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-embedroute-cache").unwrap(), "miss");
+    assert_eq!(r1.headers().get("x-embedroute-upstream").unwrap(), "vllm");
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-tenant-id", "tenant-a")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get("x-embedroute-cache").unwrap(), "exact_hit");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-tenant-id", "tenant-b")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers().get("x-embedroute-cache").unwrap(), "miss");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let up_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/gateway/upstreams")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_res.status(), StatusCode::OK);
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("embedroute_http_request_duration_ms_bucket"));
+    assert!(metrics_text.contains("embedroute_gateway_requests_total 3"));
+    assert!(metrics_text.contains("embedroute_gateway_cache_hits_total 1"));
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn multi_tenant_registry_and_ha_lease_guard_work() {
+    let dir = std::env::temp_dir().join(format!("embedroute_ha_http_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lease_path = dir.join("lease.json");
+    let leader = embedroute_server::ha::FileLeaseElector::new(
+        lease_path.clone(),
+        "node-leader".to_string(),
+        10_000,
+    );
+    assert_eq!(leader.refresh().unwrap().role, "leader");
+    let standby = Arc::new(embedroute_server::ha::FileLeaseElector::new(
+        lease_path,
+        "node-standby".to_string(),
+        10_000,
+    ));
+
+    let tenants = Arc::new(
+        embedroute_server::tenant::TenantRegistry::from_specs(vec![
+            embedroute_server::tenant::TenantSpec {
+                id: "acme".to_string(),
+                key_sha256: embedroute_server::tenant::sha256_hex(b"acme-secret"),
+                rps: Some(1.0),
+                admin: false,
+            },
+            embedroute_server::tenant::TenantSpec {
+                id: "ops".to_string(),
+                key_sha256: embedroute_server::tenant::sha256_hex(b"ops-secret"),
+                rps: None,
+                admin: true,
+            },
+        ])
+        .unwrap(),
+    );
+
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        tenants: Some(tenants),
+        ha_lease: Some(standby),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    let ok_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer acme-secret")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_req.status(), StatusCode::OK);
+
+    let limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/route")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer acme-secret")
+                .body(Body::from(r#"{"input":"gpu shader"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer acme-secret")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let standby_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/routes/mutate")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer ops-secret")
+                .body(Body::from(
+                    r#"{"op":"delete","generation":1,"name":"billing"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(standby_blocked.status(), StatusCode::CONFLICT);
+
+    let ha_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/ha/status")
+                .header("authorization", "Bearer ops-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ha_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(ha_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ha_json["role"], "standby");
+    assert_eq!(ha_json["lease_holder"], "node-leader");
+    assert_eq!(ha_json["leader_epoch"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

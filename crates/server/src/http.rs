@@ -448,6 +448,8 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/routes/state", get(route_state))
         .route("/v1/routes/log", get(route_log))
         .route("/v1/routes/replicate", post(replicate_routes))
+        .route("/v1/gateway/upstreams", get(gateway_upstreams))
+        .route("/v1/ha/status", get(ha_status))
         .fallback(get(studio_spa_fallback))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -584,46 +586,116 @@ async fn request_context_middleware(
             | "/v1/routes/log"
             | "/v1/models/load"
             | "/v1/vision/load"
+            | "/v1/gateway/upstreams"
     ) || (method == "DELETE" && path.starts_with("/v1/models/"));
-    let required_key = if is_admin_route {
-        state
-            .runtime
-            .admin_key
-            .as_deref()
-            .or(state.runtime.api_key.as_deref())
-    } else {
-        state.runtime.api_key.as_deref()
-    };
-    if path.starts_with("/v1/")
-        && required_key.is_some()
-        && !verify_bearer(
-            required_key,
-            req.headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok()),
-        )
-    {
-        log_and_record_http_error(
-            &state,
-            &HttpErrorRecord {
-                kind: "unauthorized",
-                req_id: &req_id,
-                method: &method,
-                path: &path,
-                status: StatusCode::UNAUTHORIZED,
-                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                summary: "unauthorized",
-            },
-        );
-        let mut res = (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".to_string(),
-            }),
-        )
-            .into_response();
-        attach_audit_and_cors(&mut res, &state, &req_id);
-        return res;
+
+    let mut req = req;
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let tenant_header = req
+        .headers()
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    if path.starts_with("/v1/") {
+        if let Some(tenant_registry) = &state.runtime.tenants {
+            match tenant_registry.authenticate(auth_header.as_deref()) {
+                None => {
+                    log_and_record_http_error(
+                        &state,
+                        &HttpErrorRecord {
+                            kind: "unauthorized",
+                            req_id: &req_id,
+                            method: &method,
+                            path: &path,
+                            status: StatusCode::UNAUTHORIZED,
+                            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                            summary: "unauthorized",
+                        },
+                    );
+                    let mut res = (
+                        StatusCode::UNAUTHORIZED,
+                        Json(ErrorBody {
+                            error: "unauthorized".to_string(),
+                        }),
+                    )
+                        .into_response();
+                    attach_audit_and_cors(&mut res, &state, &req_id);
+                    return res;
+                }
+                Some((ctx, allowed)) => {
+                    if is_admin_route && !ctx.is_admin {
+                        let mut res = (
+                            StatusCode::FORBIDDEN,
+                            Json(ErrorBody {
+                                error: "admin tenant required".to_string(),
+                            }),
+                        )
+                            .into_response();
+                        attach_audit_and_cors(&mut res, &state, &req_id);
+                        return res;
+                    }
+                    if !allowed && !path.starts_with("/v1/studio/") {
+                        state
+                            .runtime
+                            .metrics
+                            .tenant_rate_limited_total
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut res = (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(header::RETRY_AFTER, HeaderValue::from_static("1"))],
+                            Json(ErrorBody {
+                                error: format!("tenant '{}' rate limit exceeded", ctx.id),
+                            }),
+                        )
+                            .into_response();
+                        attach_audit_and_cors(&mut res, &state, &req_id);
+                        return res;
+                    }
+                    req.extensions_mut()
+                        .insert(TenantId(Some(Arc::from(ctx.id))));
+                }
+            }
+        } else {
+            let required_key = if is_admin_route {
+                state
+                    .runtime
+                    .admin_key
+                    .as_deref()
+                    .or(state.runtime.api_key.as_deref())
+            } else {
+                state.runtime.api_key.as_deref()
+            };
+            if required_key.is_some() && !verify_bearer(required_key, auth_header.as_deref()) {
+                log_and_record_http_error(
+                    &state,
+                    &HttpErrorRecord {
+                        kind: "unauthorized",
+                        req_id: &req_id,
+                        method: &method,
+                        path: &path,
+                        status: StatusCode::UNAUTHORIZED,
+                        latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        summary: "unauthorized",
+                    },
+                );
+                let mut res = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorBody {
+                        error: "unauthorized".to_string(),
+                    }),
+                )
+                    .into_response();
+                attach_audit_and_cors(&mut res, &state, &req_id);
+                return res;
+            }
+            let sanitized = crate::tenant::sanitize_tenant_header(tenant_header.as_deref());
+            req.extensions_mut().insert(TenantId(sanitized));
+        }
     }
 
     let is_compute_route = path.starts_with("/v1/") && !path.starts_with("/v1/studio/");
@@ -656,6 +728,10 @@ async fn request_context_middleware(
     }
 
     let mut res = next.run(req).await;
+    state
+        .runtime
+        .metrics
+        .observe_latency_ms(start.elapsed().as_secs_f64() * 1000.0);
     let status = res.status();
     if status.is_client_error() || status.is_server_error() {
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -876,9 +952,27 @@ async fn reload_routes(
 
 async fn mutate_route(
     State(state): State<AppState>,
+    ext: Option<axum::Extension<TenantId>>,
     Json(mutation): Json<RouteMutation>,
 ) -> Result<Json<crate::MutationOutcome>, (StatusCode, Json<ErrorBody>)> {
     let accepted_at = std::time::Instant::now();
+    let actor = ext
+        .and_then(|e| e.0.0)
+        .unwrap_or_else(|| Arc::from("default"));
+    if let Some(lease) = &state.runtime.ha_lease {
+        let ha_status = lease.current_status();
+        if ha_status.role != "leader" {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    error: format!(
+                        "node '{}' is standby (leader={:?}, epoch={}); send mutations to leader",
+                        ha_status.node_id, ha_status.lease_holder, ha_status.leader_epoch
+                    ),
+                }),
+            ));
+        }
+    }
     if let Some(repl) = &state.runtime.replication {
         return Err((
             StatusCode::CONFLICT,
@@ -890,6 +984,11 @@ async fn mutate_route(
             }),
         ));
     }
+    let mutation_op = match &mutation {
+        RouteMutation::Upsert { .. } => "upsert",
+        RouteMutation::Delete { .. } => "delete",
+    };
+    let mutation_route = mutation.name().to_string();
     let Some(store) = state.route_store.clone() else {
         return Err((
             StatusCode::NOT_IMPLEMENTED,
@@ -943,6 +1042,10 @@ async fn mutate_route(
 
     tracing::info!(
         endpoint = "/v1/routes/mutate",
+        audit = true,
+        actor = %actor,
+        op = mutation_op,
+        route = %mutation_route,
         applied = outcome.applied,
         accepted_generation = outcome.accepted_generation.0,
         active_generation = outcome.active_generation.0,
@@ -1353,12 +1456,13 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         rate_limit_enabled,
         replication_lag,
     );
+    let extra = state.runtime.metrics.render_prometheus();
     (
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        body,
+        format!("{body}{extra}"),
     )
 }
 
@@ -1639,8 +1743,10 @@ async fn rerank(
 
 async fn route(
     State(state): State<AppState>,
+    ext: Option<axum::Extension<TenantId>>,
     Json(req): Json<RouteRequest>,
 ) -> Result<Json<RouteResponse>, (StatusCode, Json<ErrorBody>)> {
+    let tenant_id = ext.and_then(|e| e.0.0);
     let router = state.router.current().map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1652,10 +1758,14 @@ async fn route(
     let top_k = req.top_k;
     match req.input {
         EmbeddingInput::Single(input) => {
+            let tenant_clone = tenant_id.clone();
             let decision = run_guarded(&state, async move {
-                tokio::task::spawn_blocking(move || match top_k {
-                    Some(k) => router.route_with_top_k(&input, k),
-                    None => router.route(&input),
+                tokio::task::spawn_blocking(move || {
+                    router.route_with_tenant_top_k(
+                        tenant_clone.as_deref(),
+                        &input,
+                        top_k.unwrap_or(0),
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -1709,13 +1819,15 @@ async fn route(
                     }),
                 ));
             }
+            let tenant_clone = tenant_id.clone();
             let decisions = run_guarded(&state, async move {
                 tokio::task::spawn_blocking(move || {
                     let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-                    match top_k {
-                        Some(k) => router.route_batch_with_top_k(&refs, k),
-                        None => router.route_batch(&refs),
-                    }
+                    router.route_batch_with_tenant_top_k(
+                        tenant_clone.as_deref(),
+                        &refs,
+                        top_k.unwrap_or(0),
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -1759,8 +1871,309 @@ async fn route(
     }
 }
 
+#[derive(Clone, Default)]
+struct TenantId(Option<Arc<str>>);
+
+async fn gateway_upstreams(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let Some(gw) = &state.runtime.gateway else {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorBody {
+                error: "upstream gateway is not configured (set EMBEDROUTE_UPSTREAMS_CONFIG)"
+                    .to_string(),
+            }),
+        ));
+    };
+    Ok(Json(serde_json::json!({
+        "upstreams": gw.statuses(),
+    })))
+}
+
+async fn ha_status(State(state): State<AppState>) -> Json<crate::ha::HaStatus> {
+    match &state.runtime.ha_lease {
+        Some(lease) => Json(lease.current_status()),
+        None => Json(crate::ha::HaStatus {
+            role: if state.runtime.replication.is_some() {
+                "standby"
+            } else {
+                "standalone"
+            },
+            node_id: "standalone".to_string(),
+            lease_holder: None,
+            leader_epoch: 0,
+            expires_at_ms: None,
+        }),
+    }
+}
+
+async fn proxy_chat_via_gateway(
+    state: &AppState,
+    gw: Arc<crate::gateway::UpstreamGateway>,
+    tenant: Option<Arc<str>>,
+    req: &ChatCompletionsRequest,
+) -> Result<Option<Response>, (StatusCode, Json<ErrorBody>)> {
+    use std::sync::atomic::Ordering;
+
+    let raw_query = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or_else(|| req.messages.last().map_or("", |m| m.content.as_str()));
+    let (clean_query, _) = if state.runtime.redact_pii {
+        crate::redact::redact_sensitive_text(raw_query)
+    } else {
+        (raw_query.to_string(), 0)
+    };
+
+    let router = state.router.current().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    let decision = router
+        .route_with_tenant_top_k(tenant.as_deref(), &clean_query, 1)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+    let chain = gw.resolve_chain(&decision.route);
+    if chain.is_empty() {
+        return Ok(None);
+    }
+
+    state
+        .runtime
+        .metrics
+        .gateway_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    let want_stream = req.stream.unwrap_or(false);
+    let query_key = format!(
+        "{}\0{}",
+        req.model.as_deref().unwrap_or(""),
+        clean_query.trim().to_ascii_lowercase()
+    );
+    let query_vec = if !want_stream {
+        if let Some((cached, est_tokens)) = gw.lookup_exact(tenant.as_deref(), &query_key) {
+            state
+                .runtime
+                .metrics
+                .gateway_cache_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .runtime
+                .metrics
+                .gateway_saved_tokens_est_total
+                .fetch_add(est_tokens, Ordering::Relaxed);
+            let mut res = (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                cached,
+            )
+                .into_response();
+            res.headers_mut().insert(
+                HeaderName::from_static("x-embedroute-cache"),
+                HeaderValue::from_static("exact_hit"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&decision.route) {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("x-embedroute-route"), v);
+            }
+            return Ok(Some(res));
+        }
+        router.embedder().embed(&clean_query).ok()
+    } else {
+        None
+    };
+
+    if !want_stream
+        && let Some(ref vec) = query_vec
+        && let Some((cached, est_tokens)) = gw.lookup_semantic(tenant.as_deref(), vec)
+    {
+        state
+            .runtime
+            .metrics
+            .gateway_cache_hits_total
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .runtime
+            .metrics
+            .gateway_saved_tokens_est_total
+            .fetch_add(est_tokens, Ordering::Relaxed);
+        let mut res = (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            cached,
+        )
+            .into_response();
+        res.headers_mut().insert(
+            HeaderName::from_static("x-embedroute-cache"),
+            HeaderValue::from_static("semantic_hit"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&decision.route) {
+            res.headers_mut()
+                .insert(HeaderName::from_static("x-embedroute-route"), v);
+        }
+        return Ok(Some(res));
+    }
+
+    let mut last_err = "no healthy upstream available".to_string();
+    for (upstream_name, spec) in chain {
+        if !gw.allow_upstream(&upstream_name) {
+            last_err = format!("upstream '{upstream_name}' circuit open");
+            continue;
+        }
+        let target_url = format!(
+            "{}/v1/chat/completions",
+            spec.base_url.trim_end_matches('/')
+        );
+        let mut upstream_body = serde_json::json!({
+            "model": spec.model.as_deref().or(req.model.as_deref()).unwrap_or("default"),
+            "messages": req.messages.iter().map(|m| serde_json::json!({
+                "role": m.role,
+                "content": m.content,
+            })).collect::<Vec<_>>(),
+            "stream": want_stream,
+        });
+        if let Some(mt) = req.max_tokens {
+            upstream_body["max_tokens"] = serde_json::json!(mt);
+        }
+        if let Some(t) = req.temperature {
+            upstream_body["temperature"] = serde_json::json!(t);
+        }
+        let body_bytes = serde_json::to_vec(&upstream_body).unwrap_or_default();
+        let mut builder = gw
+            .client()
+            .post(&target_url)
+            .timeout(std::time::Duration::from_millis(spec.timeout_ms.max(100)))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+        if let Some(env_name) = &spec.api_key_env
+            && let Ok(key) = std::env::var(env_name)
+        {
+            builder = builder.bearer_auth(key);
+        }
+        match builder.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                gw.record_success(&upstream_name);
+                if want_stream {
+                    let bytes = resp.bytes().await.map_err(|e| {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            Json(ErrorBody {
+                                error: e.to_string(),
+                            }),
+                        )
+                    })?;
+                    let mut out = (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        bytes,
+                    )
+                        .into_response();
+                    out.headers_mut().insert(
+                        HeaderName::from_static("x-embedroute-cache"),
+                        HeaderValue::from_static("miss"),
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&upstream_name) {
+                        out.headers_mut()
+                            .insert(HeaderName::from_static("x-embedroute-upstream"), v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&decision.route) {
+                        out.headers_mut()
+                            .insert(HeaderName::from_static("x-embedroute-route"), v);
+                    }
+                    return Ok(Some(out));
+                }
+                let text = resp.text().await.map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(ErrorBody {
+                            error: e.to_string(),
+                        }),
+                    )
+                })?;
+                if let Some(vec) = query_vec {
+                    let est_tokens = crate::gateway::estimate_tokens(&clean_query)
+                        + crate::gateway::estimate_tokens(&text);
+                    gw.store_response(
+                        tenant.as_deref().map(str::to_string),
+                        query_key,
+                        vec,
+                        text.clone(),
+                        est_tokens,
+                    );
+                }
+                let mut out = (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    text,
+                )
+                    .into_response();
+                out.headers_mut().insert(
+                    HeaderName::from_static("x-embedroute-cache"),
+                    HeaderValue::from_static("miss"),
+                );
+                if let Ok(v) = HeaderValue::from_str(&upstream_name) {
+                    out.headers_mut()
+                        .insert(HeaderName::from_static("x-embedroute-upstream"), v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&decision.route) {
+                    out.headers_mut()
+                        .insert(HeaderName::from_static("x-embedroute-route"), v);
+                }
+                return Ok(Some(out));
+            }
+            Ok(resp) => {
+                gw.record_failure(&upstream_name);
+                state
+                    .runtime
+                    .metrics
+                    .gateway_upstream_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                last_err = format!("upstream '{upstream_name}' returned {}", resp.status());
+            }
+            Err(err) => {
+                gw.record_failure(&upstream_name);
+                state
+                    .runtime
+                    .metrics
+                    .gateway_upstream_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                last_err = format!("upstream '{upstream_name}' failed: {err}");
+            }
+        }
+    }
+
+    Err((StatusCode::BAD_GATEWAY, Json(ErrorBody { error: last_err })))
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
+    ext: Option<axum::Extension<TenantId>>,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorBody>)> {
     let start = Instant::now();
@@ -1771,6 +2184,12 @@ async fn chat_completions(
                 error: "messages must contain at least one message".to_string(),
             }),
         ));
+    }
+    if let Some(gw) = state.runtime.gateway.clone() {
+        let tenant = ext.and_then(|e| e.0.0);
+        if let Some(proxied) = proxy_chat_via_gateway(&state, gw, tenant, &req).await? {
+            return Ok(proxied);
+        }
     }
     let embedder = state
         .registry

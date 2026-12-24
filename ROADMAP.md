@@ -32,8 +32,19 @@
   - Self-contained Qdrant RAG showcase (`examples/rag_showcase/rag_demo.py`, `--dry-run` exit `0`), `cargo doc --no-deps --workspace` (exit `0` with `RUSTDOCFLAGS="-D warnings"`), CI drift checks in `.github/workflows/ci.yml`, Vite code-splitting (`index-*.js` `61.77 kB` / `18.43 kB` gzip), `POST /v1/routes/mutate` follower write guard (`409 Conflict`), and `PipelineCache` verified (`2098 ms` disabled → `1778 ms` miss → `1402 ms` warm hit on MX450 Vulkan).
   - Verified live: GitHub Actions CI run `50502252592` (`3333eb1`, all 5 jobs green with Node 24 actions), Release Binaries + multi-arch GHCR run `50502910109` (`success`), all 4 crates published to `crates.io` at `6.0.0` with clean-room `cargo install embedroute-server --version 6.0.0 --locked` passing, and all 4 `docs.rs` `6.0.0` builds returning `HTTP 200`.
 
-## Deferred & Future Enhancements (`v6.x` & Ecosystem)
+- **`v6.1.0` (Fast `MaxSim` Benchmarking, CLI Cache Flush & Admin Key Scoping):**
+  - `CachedMaxSimReranker` + `--skip-cpu` (`SciFact` `100×25` `maxsim@10` dropped from `>300s` to `67s` on MX450 Vulkan), `PipelineCache` flushing in `verify`/`bench`, scoped `EMBEDROUTE_ADMIN_KEY`, and Node 24 action upgrades in `.github/workflows/release.yml`.
+- **`v6.2.0` (vLLM Upstream Gateway, Multi-Tenant Safety, PII Redaction & SRE Ops):**
+  - `UpstreamGateway` (`EMBEDROUTE_UPSTREAMS_CONFIG`) with per-upstream `CircuitBreaker`, fallback chains, tenant-scoped exact + semantic response cache, JSON/SSE passthrough to vLLM/OpenAI, and admin-scoped `GET /v1/gateway/upstreams`.
+  - Per-tenant L1/L1.5 cache isolation (`route_with_tenant_top_k`), pure-Rust SHA-256 `TenantRegistry` (`EMBEDROUTE_TENANTS_CONFIG`) with admin scopes and per-tenant rate limits, optional `EMBEDROUTE_REDACT_PII=true` redaction, structured audit tracing, and Prometheus latency histograms + gateway counters.
+  - Added Helm chart (`deploy/helm/embedroute/`), Grafana dashboard (`deploy/grafana/embedroute-dashboard.json`), vLLM gateway Compose demo (`examples/vllm_gateway/`), competitive backend benchmark harness (`examples/bench_vs_backends.py`), and soak test (`examples/soak_test.py`).
+- **`v7.0.0` (Automatic HA Lease Election, Pluggable State Backend & Enterprise Security):**
+  - `ControlPlaneLease` + `FileLeaseElector` (`EMBEDROUTE_HA_LEASE_PATH`, `EMBEDROUTE_NODE_ID`, `EMBEDROUTE_LEASE_TTL_MS`) with atomic CAS lease writes, monotonic `leader_epoch` failover, background renewal loop, standby `409 Conflict` write guards, and `GET /v1/ha/status`.
+  - `StateSnapshotBackend` trait + `LocalFsSnapshotBackend` default implementation in `embedroute-router`.
+  - Added `docs/architecture/enterprise-security.md` (TLS/mTLS Ingress profiles) and `docs/architecture/ha-v7.md`.
+
+## Deferred & Future Enhancements (`v7.x` & Ecosystem)
 - **Automated `crates.io` Trusted Publishing (OIDC):** Enable Trusted Publishing on `crates.io` settings to switch from `.env.local` tokens to `.github/workflows/publish-crates.yml`.
-- **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Collect community `bench-matrix` and `bench-retrieval` reports on AMD RDNA (`RADV`/Windows DX12) and Apple `M1`-`M4` (Metal) via the capture protocol in `BENCHMARKS.md`.
-- **Distributed Leader Election:** Current replicated control plane enforces single-writer follower guards (`409 Conflict` on direct follower `POST /v1/routes/mutate`) with manual primary selection; automatic failover remains future work.
-- **Full-Scale BEIR/MTEB Corpus Runs:** Expand beyond the `100×25` BEIR `SciFact` capture to full `SciFact` (`5,183` docs), `NFCorpus`, and `FiQA`.
+- **Bare-Metal AMD RDNA & Apple Silicon Telemetry:** Open issues `#1` (AMD RDNA) and `#2` (Apple M1–M4) linking to the capture protocol in `BENCHMARKS.md`.
+- **External `StateSnapshotBackend` Implementations:** Concrete PostgreSQL, etcd, and S3 adapters implementing `embedroute_router::StateSnapshotBackend`.
+- **Full-Scale BEIR/MTEB & Competitor Runs:** Run `examples/bench_vs_backends.py` against TEI, Infinity, and vLLM `/v1/embeddings` on identical GPU hardware alongside full `SciFact`/`NFCorpus`/`FiQA`.

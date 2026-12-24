@@ -609,10 +609,43 @@ pub struct RouterStats {
     pub l1_5_entries: usize,
 }
 
+pub trait StateSnapshotBackend: Send + Sync {
+    fn load(&self) -> Result<Option<Vec<u8>>, RouterError>;
+    fn store(&self, bytes: &[u8]) -> Result<(), RouterError>;
+}
+
+pub struct LocalFsSnapshotBackend {
+    path: PathBuf,
+}
+
+impl LocalFsSnapshotBackend {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl StateSnapshotBackend for LocalFsSnapshotBackend {
+    fn load(&self) -> Result<Option<Vec<u8>>, RouterError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(std::fs::read(&self.path)?))
+    }
+
+    fn store(&self, bytes: &[u8]) -> Result<(), RouterError> {
+        write_atomic(&self.path, bytes)?;
+        Ok(())
+    }
+}
+
 struct SemanticCache {
     capacity: usize,
     threshold: f32,
-    entries: VecDeque<(Vec<f32>, RouteDecision)>,
+    entries: VecDeque<(Option<String>, Vec<f32>, RouteDecision)>,
 }
 
 impl SemanticCache {
@@ -632,13 +665,16 @@ impl SemanticCache {
         }
     }
 
-    fn get(&self, query_vec: &[f32]) -> Option<RouteDecision> {
+    fn get(&self, tenant: Option<&str>, query_vec: &[f32]) -> Option<RouteDecision> {
         if self.capacity == 0 || self.entries.is_empty() {
             return None;
         }
         let mut best_sim = self.threshold;
         let mut best_decision: Option<&RouteDecision> = None;
-        for (vec, decision) in &self.entries {
+        for (entry_tenant, vec, decision) in &self.entries {
+            if entry_tenant.as_deref() != tenant {
+                continue;
+            }
             let sim: f32 = vec.iter().zip(query_vec.iter()).map(|(a, b)| a * b).sum();
             if sim >= best_sim {
                 best_sim = sim;
@@ -648,14 +684,14 @@ impl SemanticCache {
         best_decision.cloned()
     }
 
-    fn insert(&mut self, query_vec: Vec<f32>, decision: RouteDecision) {
+    fn insert(&mut self, tenant: Option<String>, query_vec: Vec<f32>, decision: RouteDecision) {
         if self.capacity == 0 {
             return;
         }
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        self.entries.push_back((query_vec, decision));
+        self.entries.push_back((tenant, query_vec, decision));
     }
 }
 
@@ -1431,11 +1467,15 @@ impl SemanticRouter {
         })
     }
 
-    fn cache_key(&self, query: &str) -> String {
-        if self.config.normalize_cache_keys {
-            query.trim().to_ascii_lowercase()
+    fn cache_key(&self, tenant: Option<&str>, query: &str) -> String {
+        let base = if self.config.normalize_cache_keys {
+            Cow::Owned(query.trim().to_ascii_lowercase())
         } else {
-            query.to_string()
+            Cow::Borrowed(query)
+        };
+        match tenant {
+            Some(t) if !t.is_empty() => format!("{t}\0{base}"),
+            _ => base.into_owned(),
         }
     }
 
@@ -1532,18 +1572,36 @@ impl SemanticRouter {
         query: &str,
         top_k: usize,
     ) -> Result<RouteDecision, RouterError> {
-        self.route_batch_with_top_k(&[query], top_k)?
+        self.route_with_tenant_top_k(None, query, top_k)
+    }
+
+    pub fn route_with_tenant_top_k(
+        &self,
+        tenant: Option<&str>,
+        query: &str,
+        top_k: usize,
+    ) -> Result<RouteDecision, RouterError> {
+        self.route_batch_with_tenant_top_k(tenant, &[query], top_k)?
             .into_iter()
             .next()
             .ok_or_else(|| RouterError::EmbedFailed("empty route batch result".to_string()))
     }
 
     pub fn route_batch(&self, queries: &[&str]) -> Result<Vec<RouteDecision>, RouterError> {
-        self.route_batch_with_top_k(queries, self.default_top_k)
+        self.route_batch_with_tenant_top_k(None, queries, self.default_top_k)
     }
 
     pub fn route_batch_with_top_k(
         &self,
+        queries: &[&str],
+        top_k: usize,
+    ) -> Result<Vec<RouteDecision>, RouterError> {
+        self.route_batch_with_tenant_top_k(None, queries, top_k)
+    }
+
+    pub fn route_batch_with_tenant_top_k(
+        &self,
+        tenant: Option<&str>,
         queries: &[&str],
         top_k: usize,
     ) -> Result<Vec<RouteDecision>, RouterError> {
@@ -1555,7 +1613,7 @@ impl SemanticRouter {
         self.total_requests
             .fetch_add(queries.len() as u64, Ordering::Relaxed);
 
-        let keys: Vec<String> = queries.iter().map(|q| self.cache_key(q)).collect();
+        let keys: Vec<String> = queries.iter().map(|q| self.cache_key(tenant, q)).collect();
         let mut out: Vec<Option<RouteDecision>> = vec![None; queries.len()];
         let mut miss_indices = Vec::new();
         let mut miss_queries = Vec::new();
@@ -1620,7 +1678,7 @@ impl SemanticRouter {
                 let query_vec = l2_normalize_cpu(&raw);
                 let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
-                if let Some(mut cached) = sem_guard.get(&query_vec)
+                if let Some(mut cached) = sem_guard.get(tenant, &query_vec)
                     && cached.top_k.len() >= effective_top_k
                 {
                     if effective_top_k < cached.top_k.len() {
@@ -1716,8 +1774,9 @@ impl SemanticRouter {
                 .semantic_cache
                 .write()
                 .map_err(|_| RouterError::CachePoisoned)?;
+            let tenant_owned = tenant.filter(|t| !t.is_empty()).map(str::to_string);
             for (v, d) in new_semantic {
-                sem_guard.insert(v, d);
+                sem_guard.insert(tenant_owned.clone(), v, d);
             }
         }
 
@@ -4615,6 +4674,49 @@ mod tests {
         assert!(!reopened.seed_if_empty(seed_routes, Generation(1)).unwrap());
         assert!(reopened.active_routes().unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tenant_cache_isolates_exact_and_semantic_hits() {
+        let (router, _) = build_router();
+        let router = router.with_semantic_cache(16, 0.95).unwrap();
+
+        let a1 = router
+            .route_with_tenant_top_k(Some("tenant-a"), "check my invoice", 2)
+            .unwrap();
+        assert!(!a1.cache_hit);
+
+        let a2 = router
+            .route_with_tenant_top_k(Some("tenant-a"), "check my invoice", 2)
+            .unwrap();
+        assert!(a2.cache_hit);
+
+        let b1 = router
+            .route_with_tenant_top_k(Some("tenant-b"), "check my invoice", 2)
+            .unwrap();
+        assert!(!b1.cache_hit);
+
+        let b2 = router
+            .route_with_tenant_top_k(Some("tenant-b"), "billing question", 2)
+            .unwrap();
+        assert!(b2.cache_hit);
+    }
+
+    #[test]
+    fn local_fs_snapshot_backend_roundtrips_bytes_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedroute_snapshot_backend_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = LocalFsSnapshotBackend::new(dir.join("snap.bin"));
+        assert!(backend.load().unwrap().is_none());
+        backend.store(b"gen-42-snapshot").unwrap();
+        assert_eq!(
+            backend.load().unwrap().as_deref(),
+            Some(&b"gen-42-snapshot"[..])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,19 @@
+{
+  "default_upstream": "vllm_main",
+  "response_cache_capacity": 512,
+  "response_cache_threshold": 0.94,
+  "upstreams": {
+    "vllm_main": {
+      "base_url": "http://vllm:8000",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "timeout_ms": 30000,
+      "failure_threshold": 3,
+      "cooldown_ms": 15000
+    }
+  },
+  "routes": {
+    "billing": "vllm_main",
+    "gpu_compute": "vllm_main",
+    "auth_security": "vllm_main"
+  }
+}

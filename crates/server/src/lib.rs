@@ -1,10 +1,15 @@
 pub mod backend;
 pub mod batcher;
+pub mod gateway;
 pub mod gpu_telemetry;
 pub mod grpc;
+pub mod ha;
 pub mod hf_hub;
 pub mod http;
+pub mod metrics;
 pub mod otel;
+pub mod redact;
+pub mod tenant;
 pub mod web_assets;
 
 use std::collections::{HashMap, VecDeque};
@@ -410,6 +415,11 @@ pub struct ServerRuntime {
     pub cors_origins: Option<Arc<str>>,
     pub replication: Option<ReplicationConfig>,
     pub replication_lag_generations: Arc<AtomicU64>,
+    pub gateway: Option<Arc<gateway::UpstreamGateway>>,
+    pub tenants: Option<Arc<tenant::TenantRegistry>>,
+    pub ha_lease: Option<Arc<ha::FileLeaseElector>>,
+    pub metrics: Arc<metrics::GatewayMetrics>,
+    pub redact_pii: bool,
 }
 
 impl ServerRuntime {
@@ -428,6 +438,36 @@ impl ServerRuntime {
             .map(Arc::from);
         let replication =
             ReplicationConfig::from_env(admin_key.clone().or_else(|| api_key.clone()));
+        let gateway = std::env::var_os("EMBEDROUTE_UPSTREAMS_CONFIG").and_then(|p| {
+            match gateway::UpstreamGateway::from_file(std::path::Path::new(&p)) {
+                Ok(gw) => {
+                    tracing::info!(path = ?p, upstreams = gw.statuses().len(), "loaded upstream vLLM gateway config");
+                    Some(Arc::new(gw))
+                }
+                Err(err) => {
+                    tracing::error!(path = ?p, error = %err, "failed to load EMBEDROUTE_UPSTREAMS_CONFIG");
+                    None
+                }
+            }
+        });
+        let tenants = std::env::var_os("EMBEDROUTE_TENANTS_CONFIG").and_then(|p| {
+            match tenant::TenantRegistry::from_file(std::path::Path::new(&p)) {
+                Ok(reg) => {
+                    tracing::info!(path = ?p, tenants = reg.len(), "loaded multi-tenant key registry");
+                    Some(Arc::new(reg))
+                }
+                Err(err) => {
+                    tracing::error!(path = ?p, error = %err, "failed to load EMBEDROUTE_TENANTS_CONFIG");
+                    None
+                }
+            }
+        });
+        let ha_lease = ha::FileLeaseElector::from_env().map(Arc::new);
+        let redact_pii = std::env::var("EMBEDROUTE_REDACT_PII")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
         Self {
             request_timeout: cfg
                 .request_timeout_ms
@@ -451,6 +491,11 @@ impl ServerRuntime {
                 .map(Arc::from),
             replication,
             replication_lag_generations: Arc::new(AtomicU64::new(0)),
+            gateway,
+            tenants,
+            ha_lease,
+            metrics: Arc::new(metrics::GatewayMetrics::default()),
+            redact_pii,
         }
     }
 
@@ -2138,6 +2183,18 @@ pub async fn serve_dual_with_config(
     } else {
         None
     };
+    let ha_task = runtime.ha_lease.clone().map(|lease| {
+        let renew_every = Duration::from_millis((lease.ttl_ms() / 3).max(200));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(renew_every);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = lease.refresh() {
+                    tracing::warn!(error = %err, "HA lease refresh failed");
+                }
+            }
+        })
+    });
     app_state.routes_path = routes_path;
     if let Some(cfg) = base_config {
         app_state = app_state.with_base_config(cfg);
@@ -2166,6 +2223,9 @@ pub async fn serve_dual_with_config(
 
     let result = tokio::try_join!(http_task, grpc_task);
     if let Some(task) = repl_task {
+        task.abort();
+    }
+    if let Some(task) = ha_task {
         task.abort();
     }
     result?;

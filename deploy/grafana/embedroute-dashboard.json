@@ -1,0 +1,78 @@
+{
+  "title": "EmbedRoute Gateway & GPU Plane",
+  "uid": "embedroute-ops-v6",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP Request Latency Quantiles (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(embedroute_http_request_duration_ms_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(embedroute_http_request_duration_ms_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(embedroute_http_request_duration_ms_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Router Cache Hit Ratio",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "embedroute_router_cache_hit_ratio", "legendFormat": "hit ratio" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Estimated Tokens Saved (Gateway Cache)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "embedroute_gateway_saved_tokens_est_total", "legendFormat": "saved tokens" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Gateway Requests, Cache Hits & Upstream Errors",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "rate(embedroute_gateway_requests_total[1m])", "legendFormat": "requests/s" },
+        { "expr": "rate(embedroute_gateway_cache_hits_total[1m])", "legendFormat": "cache hits/s" },
+        { "expr": "rate(embedroute_gateway_upstream_errors_total[1m])", "legendFormat": "upstream errors/s" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Embedding Throughput (vectors/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "rate(embedroute_vectors_total[1m])", "legendFormat": "vectors/s" },
+        { "expr": "rate(embedroute_batches_total[1m])", "legendFormat": "batches/s" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Tenant Rate Limits & Replication Lag",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "rate(embedroute_tenant_rate_limited_total[1m])", "legendFormat": "tenant 429/s" },
+        { "expr": "embedroute_replication_lag_generations", "legendFormat": "lag gens" }
+      ]
+    }
+  ]
+}

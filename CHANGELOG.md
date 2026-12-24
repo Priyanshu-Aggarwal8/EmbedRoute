@@ -2,7 +2,20 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
-## [Unreleased]
+## [7.0.0] - 2026-12-24
+- **Automatic HA Lease-Based Leader Election (`crates/server/src/ha.rs`):** Added `ControlPlaneLease` trait and `FileLeaseElector` (`EMBEDROUTE_HA_LEASE_PATH`, `EMBEDROUTE_NODE_ID`, `EMBEDROUTE_LEASE_TTL_MS`) with atomic temp+sync+rename leases, monotonic `leader_epoch` promotion on expiry, background renewal loop in `serve_dual_with_config`, standby `409 Conflict` write guards on `POST /v1/routes/mutate`, and `GET /v1/ha/status`.
+- **Pluggable Snapshot Persistence (`StateSnapshotBackend`):** Added `StateSnapshotBackend` trait and `LocalFsSnapshotBackend` default implementation in `embedroute-router` to decouple durable route snapshots from local disk for PostgreSQL/etcd/S3 adapters.
+- **Enterprise Architecture Guides:** Added `docs/architecture/enterprise-security.md` (TLS/mTLS Ingress profiles, hashed multi-tenant auth, PII redaction, audit logs) and `docs/architecture/ha-v7.md` (lease election, epoch fencing, snapshot backend contract).
+
+## [6.2.0] - 2026-12-24
+- **Native vLLM / OpenAI Upstream Gateway (`crates/server/src/gateway.rs`):** Added `EMBEDROUTE_UPSTREAMS_CONFIG`, per-upstream `CircuitBreaker` (`closed`/`open`/`half_open` with cooldown recovery and fallback chains), tenant-scoped exact + semantic response caching in `POST /v1/chat/completions`, JSON and SSE passthrough, `x-embedroute-{route,upstream,cache}` headers, and admin-scoped `GET /v1/gateway/upstreams`.
+- **Multi-Tenant Cache Isolation & Hashed Key Auth (`crates/server/src/tenant.rs`, `crates/router/src/lib.rs`):** Isolated L1 `ExactCache` and L1.5 `SemanticCache` strictly per tenant (`route_with_tenant_top_k`, `route_batch_with_tenant_top_k`), added pure-Rust SHA-256 `TenantRegistry` (`EMBEDROUTE_TENANTS_CONFIG`) with constant-time digest checks, admin scope enforcement (`403 Forbidden`), and per-tenant token-bucket rate limiting (`429 Too Many Requests`).
+- **PII / Secret Redaction & Structured Audit Logs (`crates/server/src/redact.rs`):** Added optional `EMBEDROUTE_REDACT_PII=true` masking emails, SSN-like numbers, and API token prefixes before caching/routing keys, plus structured `audit=true` tracing events (`actor`, `op`, `route`, `applied`, `accepted_generation`, `active_generation`) on `POST /v1/routes/mutate`.
+- **Prometheus Latency Histograms & Gateway Metrics (`crates/server/src/metrics.rs`):** Added `embedroute_http_request_duration_ms_{bucket,sum,count}`, `embedroute_gateway_requests_total`, `embedroute_gateway_cache_hits_total`, `embedroute_gateway_upstream_errors_total`, `embedroute_gateway_saved_tokens_est_total`, and `embedroute_tenant_rate_limited_total`.
+- **Kubernetes, Grafana, vLLM Demo & Scale Scripts:** Added Helm chart (`deploy/helm/embedroute/`), Grafana dashboard (`deploy/grafana/embedroute-dashboard.json`), vLLM gateway Docker Compose demo (`examples/vllm_gateway/`), competitive backend benchmark harness (`examples/bench_vs_backends.py`), and sustained soak test (`examples/soak_test.py`).
+
+## [6.1.0] - 2026-12-19
+- **Fast `MaxSim` Retrieval Benchmarking & CLI Hygiene:** Added `CachedMaxSimReranker` (`encode_hidden_norm` + `score_maxsim_preencoded`), `--skip-cpu` on `embedroute-server bench-retrieval` (dropping BEIR `SciFact` `100×25` `maxsim@10` from `>300s` to `67s` on MX450 Vulkan), `PipelineCache` flushing in `verify` and `bench`, scoped `EMBEDROUTE_ADMIN_KEY`, and Node 24 action upgrades in `.github/workflows/release.yml`.
 
 ## [6.0.0] - 2026-12-19
 - **Replicated Generation-Fenced Control Plane (`docs/architecture/control-plane-ha.md`):** Added `GET /v1/routes/log?since_gen=N` (returning incremental WAL entries or `410 Gone` + snapshot when `since_gen < tombstone_gc_watermark`), `POST /v1/routes/replicate` (idempotent fenced batch apply), `RouteStore::{snapshot, replay_since, apply_batch, replace_from_snapshot, current_router_with_generation}`, background pull sync loop (`EMBEDROUTE_CONTROL_PLANE_URL`, `EMBEDROUTE_REPLICATION_INTERVAL_MS`), and `embedroute_replication_lag_generations` Prometheus gauge, verified with 2-replica loopback tests covering out-of-order fencing, L1/L1.5 cache invalidation, `410 Gone` snapshot catch-up, and restart recovery.

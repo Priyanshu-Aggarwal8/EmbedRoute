@@ -1,0 +1,38 @@
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    command: --model Qwen/Qwen2.5-7B-Instruct --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  embedroute:
+    image: ghcr.io/priyanshu-aggarwal8/embedroute:latest
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    environment:
+      WGPU_BACKEND: vulkan
+      EMBEDROUTE_MODEL: /models/model.safetensors
+      EMBEDROUTE_VOCAB: /models/tokenizer.json
+      EMBEDROUTE_ROUTES: /config/routes.json
+      EMBEDROUTE_ROUTE_STATE_PATH: /data/routes.state.json
+      EMBEDROUTE_PIPELINE_CACHE_DIR: /data/pipeline_cache
+      EMBEDROUTE_UPSTREAMS_CONFIG: /config/upstreams.json
+      EMBEDROUTE_REDACT_PII: "true"
+    volumes:
+      - ./models:/models:ro
+      - ./upstreams.json:/config/upstreams.json:ro
+      - ../routes.json:/config/routes.json:ro
+      - embedroute-data:/data
+    depends_on:
+      - vllm
+
+volumes:
+  embedroute-data:

@@ -1,0 +1,15 @@
+apiVersion: v2
+name: embedroute
+description: Hardware-agnostic GPU embedding, semantic routing, and vLLM gateway plane in Rust (wgpu)
+type: application
+version: 6.2.0
+appVersion: "7.0.0"
+keywords:
+  - embeddings
+  - semantic-router
+  - vllm
+  - wgpu
+  - gateway
+maintainers:
+  - name: Priyanshu Aggarwal
+    url: https://github.com/Priyanshu-Aggarwal8/EmbedRoute
