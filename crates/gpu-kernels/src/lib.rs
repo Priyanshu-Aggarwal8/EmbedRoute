@@ -13,7 +13,10 @@ pub mod vit;
 
 pub use bert::{GpuBertModel, WeightPrecision};
 pub use context::{AdapterInfoSummary, GpuContext};
-pub use decoder::{DecodeActiveSlot, GpuCausalDecoder};
+pub use decoder::{
+    BatchStepOutcome, DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot, GpuCausalDecoder,
+    PrefillChunkState, RowOutput,
+};
 pub use error::GpuError;
 pub use kernels::argmax::argmax_vocab_gpu;
 pub use kernels::attention::{

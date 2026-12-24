@@ -19,6 +19,7 @@ use crate::{GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::Compiled
 const TILE_SIZE: u32 = 64;
 const WG_64: u32 = 64;
 pub const DEFAULT_DECODER_MAX_CONTEXT: usize = 2048;
+pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 512;
 const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 16;
 
 struct DecoderKernels {
@@ -113,9 +114,22 @@ struct DecoderLayerBindGroups {
     ffn_res_next_norm: wgpu::BindGroup,
 }
 
-enum StepOutput {
+#[derive(Debug, Clone)]
+pub enum RowOutput {
+    Argmax(u32),
     Logits(Vec<f32>),
-    ArgmaxIds(Vec<u32>),
+}
+
+#[derive(Debug)]
+pub struct BatchStepOutcome {
+    pub outputs: Vec<(usize, RowOutput)>,
+    pub failed: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefillChunkState {
+    pub slot: DecodeActiveSlot,
+    pub cursor: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -892,11 +906,13 @@ impl GpuCausalDecoder {
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, prompt_ids.len())?.to_vec();
-        let res = self.run_prefill_step(ctx, s, prompt_ids, &table, 1, false);
+        let res = self.run_prefill_step(ctx, s, prompt_ids, &table, 1, true, &[false]);
         s.alloc.free_seq(seq_id);
-        match res? {
-            StepOutput::Logits(v) => Ok(v),
-            StepOutput::ArgmaxIds(_) => unreachable!("use_argmax=false returns Logits"),
+        match res?.and_then(|mut rows| rows.pop()) {
+            Some(RowOutput::Logits(v)) => Ok(v),
+            Some(RowOutput::Argmax(_)) | None => {
+                Err(CoreError::InvalidConfig("expected logits row from prefill".into()).into())
+            }
         }
     }
 
@@ -926,12 +942,23 @@ impl GpuCausalDecoder {
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
         let table = s.alloc.allocate_for_seq(seq_id, tokens.len())?.to_vec();
-        let res = self.run_prefill_step(ctx, s, tokens, &table, trailing_count, true);
+        let argmax_flags = vec![true; trailing_count];
+        let res =
+            self.run_prefill_step(ctx, s, tokens, &table, trailing_count, true, &argmax_flags);
         s.alloc.free_seq(seq_id);
-        match res? {
-            StepOutput::ArgmaxIds(ids) => Ok(ids),
-            StepOutput::Logits(_) => unreachable!("use_argmax=true returns ArgmaxIds"),
-        }
+        let rows = res?.ok_or_else(|| {
+            GpuError::from(CoreError::InvalidConfig(
+                "expected argmax rows from prefill".into(),
+            ))
+        })?;
+        rows.into_iter()
+            .map(|r| match r {
+                RowOutput::Argmax(id) => Ok(id),
+                RowOutput::Logits(_) => {
+                    Err(CoreError::InvalidConfig("expected argmax row".into()).into())
+                }
+            })
+            .collect()
     }
 
     pub fn generate(
@@ -988,14 +1015,12 @@ impl GpuCausalDecoder {
         let (mut slot, first_out) = self.begin_slot(ctx, s, prompt_ids, use_gpu_argmax)?;
 
         let mut seen = prompt_ids.to_vec();
-        let mut cur_step_out = first_out;
+        let mut cur_row_out = first_out;
         let run_result = (|| -> Result<Vec<u32>, GpuError> {
             let mut generated = Vec::new();
             for step in 0..sampling.max_tokens {
                 let next_id = pick_next_token(
-                    &cur_step_out,
-                    0,
-                    self.config.vocab_size,
+                    &cur_row_out,
                     sampling,
                     &seen,
                     step,
@@ -1015,12 +1040,23 @@ impl GpuCausalDecoder {
                     break;
                 }
                 slot.next_token_pending = Some(next_id);
-                cur_step_out = self.step_slots_decode(
+                let outcome = self.step_slots_decode_isolated(
                     ctx,
                     s,
                     std::slice::from_mut(&mut slot),
-                    use_gpu_argmax,
+                    &[use_gpu_argmax],
                 )?;
+                if let Some((_, msg)) = outcome.failed.into_iter().next() {
+                    return Err(CoreError::InvalidConfig(msg).into());
+                }
+                cur_row_out = outcome
+                    .outputs
+                    .into_iter()
+                    .next()
+                    .map(|(_, out)| out)
+                    .ok_or_else(|| {
+                        GpuError::from(CoreError::InvalidConfig("missing decode output".into()))
+                    })?;
             }
             Ok(generated)
         })();
@@ -1063,7 +1099,7 @@ impl GpuCausalDecoder {
 
         let use_gpu_argmax = sampling.is_greedy_fast_path();
         let mut active: Vec<Option<DecodeActiveSlot>> = Vec::with_capacity(prompts.len());
-        let mut step_outs: Vec<Option<(StepOutput, usize)>> = Vec::with_capacity(prompts.len());
+        let mut row_outs: Vec<Option<RowOutput>> = Vec::with_capacity(prompts.len());
         let mut generated = vec![Vec::new(); prompts.len()];
         let mut seen_all: Vec<Vec<u32>> = prompts.iter().map(|p| p.to_vec()).collect();
 
@@ -1071,7 +1107,7 @@ impl GpuCausalDecoder {
             match self.begin_slot(ctx, s, p, use_gpu_argmax) {
                 Ok((slot, out)) => {
                     active.push(Some(slot));
-                    step_outs.push(Some((out, 0)));
+                    row_outs.push(Some(out));
                 }
                 Err(err) => {
                     for slot in active.into_iter().flatten() {
@@ -1088,11 +1124,9 @@ impl GpuCausalDecoder {
                 let Some(slot) = maybe_slot.as_mut() else {
                     continue;
                 };
-                let (out_ref, out_row) = step_outs[idx].as_ref().expect("active slot has output");
+                let out_ref = row_outs[idx].as_ref().expect("active slot has output");
                 let next_id = pick_next_token(
                     out_ref,
-                    *out_row,
-                    self.config.vocab_size,
                     sampling,
                     &seen_all[idx],
                     step,
@@ -1125,23 +1159,28 @@ impl GpuCausalDecoder {
                 .iter()
                 .map(|&idx| active[idx].take().unwrap())
                 .collect();
-            let batch_res = self.step_slots_decode(ctx, s, &mut batch_slots, use_gpu_argmax);
-            match batch_res {
-                Ok(out) => {
-                    let shared_out = std::sync::Arc::new(out);
-                    for (row, (idx, slot)) in live_indices.into_iter().zip(batch_slots).enumerate()
+            let argmax_flags = vec![use_gpu_argmax; batch_slots.len()];
+            match self.step_slots_decode_isolated(ctx, s, &mut batch_slots, &argmax_flags) {
+                Ok(outcome) => {
+                    if let Some((_, msg)) = outcome.failed.into_iter().next() {
+                        for slot in batch_slots {
+                            self.finish_slot(s, slot, false);
+                        }
+                        for slot in active.into_iter().flatten() {
+                            self.finish_slot(s, slot, false);
+                        }
+                        return Err(CoreError::InvalidConfig(msg).into());
+                    }
+                    let mut out_map: Vec<Option<RowOutput>> =
+                        (0..batch_slots.len()).map(|_| None).collect();
+                    for (local_idx, out) in outcome.outputs {
+                        out_map[local_idx] = Some(out);
+                    }
+                    for ((idx, slot), maybe_out) in
+                        live_indices.into_iter().zip(batch_slots).zip(out_map)
                     {
                         active[idx] = Some(slot);
-                        step_outs[idx] = Some((
-                            match shared_out.as_ref() {
-                                StepOutput::Logits(v) => {
-                                    let vs = self.config.vocab_size;
-                                    StepOutput::Logits(v[row * vs..(row + 1) * vs].to_vec())
-                                }
-                                StepOutput::ArgmaxIds(ids) => StepOutput::ArgmaxIds(vec![ids[row]]),
-                            },
-                            0,
-                        ));
+                        row_outs[idx] = maybe_out;
                     }
                 }
                 Err(err) => {
@@ -1162,34 +1201,36 @@ impl GpuCausalDecoder {
         Ok(generated)
     }
 
-    pub fn prefill_for_scheduler(
+    pub fn begin_prefill_chunk_for_scheduler(
         &self,
-        ctx: &GpuContext,
         prompt_ids: &[u32],
-        use_gpu_argmax: bool,
-    ) -> Result<(DecodeActiveSlot, Vec<f32>, Option<u32>), GpuError> {
+    ) -> Result<PrefillChunkState, GpuError> {
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let s = &mut *session;
-        self.validate_prompt(prompt_ids, s.max_seq_len)?;
-        let (slot, out) = self.begin_slot(ctx, s, prompt_ids, use_gpu_argmax)?;
-        match out {
-            StepOutput::Logits(v) => Ok((slot, v, None)),
-            StepOutput::ArgmaxIds(ids) => Ok((slot, Vec::new(), Some(ids[0]))),
-        }
+        self.begin_prefill_chunk_inner(s, prompt_ids)
     }
 
-    pub fn step_batch_for_scheduler(
+    pub fn step_prefill_chunk_for_scheduler(
+        &self,
+        ctx: &GpuContext,
+        state: &mut PrefillChunkState,
+        chunk_tokens: usize,
+        use_gpu_argmax: bool,
+    ) -> Result<Option<RowOutput>, GpuError> {
+        let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
+        let s = &mut *session;
+        self.step_prefill_chunk_inner(ctx, s, state, chunk_tokens, use_gpu_argmax)
+    }
+
+    pub fn step_batch_isolated_for_scheduler(
         &self,
         ctx: &GpuContext,
         slots: &mut [DecodeActiveSlot],
-        use_gpu_argmax: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<u32>>), GpuError> {
+        use_argmax: &[bool],
+    ) -> Result<BatchStepOutcome, GpuError> {
         let mut session = self.session.lock().map_err(|_| GpuError::ScratchPoisoned)?;
         let s = &mut *session;
-        match self.step_slots_decode(ctx, s, slots, use_gpu_argmax)? {
-            StepOutput::Logits(v) => Ok((v, None)),
-            StepOutput::ArgmaxIds(ids) => Ok((Vec::new(), Some(ids))),
-        }
+        self.step_slots_decode_isolated(ctx, s, slots, use_argmax)
     }
 
     pub fn finish_slot_for_scheduler(
@@ -1224,13 +1265,12 @@ impl GpuCausalDecoder {
         Ok(())
     }
 
-    fn begin_slot(
+    fn begin_prefill_chunk_inner(
         &self,
-        ctx: &GpuContext,
         s: &mut DecoderSessionState,
         prompt_ids: &[u32],
-        use_gpu_argmax: bool,
-    ) -> Result<(DecodeActiveSlot, StepOutput), GpuError> {
+    ) -> Result<PrefillChunkState, GpuError> {
+        self.validate_prompt(prompt_ids, s.max_seq_len)?;
         let seq_id = s.next_seq_id;
         s.next_seq_id += 1;
 
@@ -1258,46 +1298,84 @@ impl GpuCausalDecoder {
             }
         };
 
-        let step_res = if shared_blocks == 0 {
-            self.run_prefill_step(ctx, s, prompt_ids, &table, 1, use_gpu_argmax)
-        } else {
-            let start_pos = shared_blocks * KV_PAGE_SIZE;
-            let mut last_out = None;
-            let suffix = &prompt_ids[start_pos..];
-            for (offset, &tok) in suffix.iter().enumerate() {
-                let pos = start_pos + offset;
-                let is_last = offset + 1 == suffix.len();
-                let mut tmp_slot = DecodeActiveSlot {
-                    seq_id,
-                    prompt_ids: Vec::new(),
-                    cur_len: pos,
-                    next_token_pending: Some(tok),
-                    block_table: table.clone(),
-                };
-                last_out = Some(self.dispatch_batched_decode_raw(
-                    ctx,
-                    s,
-                    std::slice::from_mut(&mut tmp_slot),
-                    is_last && use_gpu_argmax,
-                )?);
-            }
-            Ok(last_out.expect("shared_blocks keeps at least 1 trailing token"))
-        };
+        let cursor = shared_blocks * KV_PAGE_SIZE;
+        Ok(PrefillChunkState {
+            slot: DecodeActiveSlot {
+                seq_id,
+                prompt_ids: prompt_ids.to_vec(),
+                cur_len: cursor,
+                next_token_pending: None,
+                block_table: table,
+            },
+            cursor,
+        })
+    }
 
-        match step_res {
-            Ok(out) => Ok((
-                DecodeActiveSlot {
-                    seq_id,
-                    prompt_ids: prompt_ids.to_vec(),
-                    cur_len: prompt_ids.len(),
-                    next_token_pending: None,
-                    block_table: table,
-                },
-                out,
-            )),
-            Err(err) => {
-                s.alloc.free_seq(seq_id);
-                Err(err)
+    fn step_prefill_chunk_inner(
+        &self,
+        ctx: &GpuContext,
+        s: &mut DecoderSessionState,
+        state: &mut PrefillChunkState,
+        chunk_tokens: usize,
+        use_gpu_argmax: bool,
+    ) -> Result<Option<RowOutput>, GpuError> {
+        let total_len = state.slot.prompt_ids.len();
+        if state.cursor >= total_len {
+            return Err(CoreError::InvalidConfig("prefill chunk already complete".into()).into());
+        }
+        let budget = chunk_tokens.max(1);
+        let out = if state.cursor == 0 {
+            let end = budget.min(total_len);
+            let is_final = end == total_len;
+            let res = self.run_prefill_step(
+                ctx,
+                s,
+                &state.slot.prompt_ids[..end],
+                &state.slot.block_table,
+                1,
+                is_final,
+                &[use_gpu_argmax],
+            )?;
+            state.cursor = end;
+            state.slot.cur_len = end;
+            res.and_then(|mut rows| rows.pop())
+        } else {
+            let sub_limit = budget.min(s.max_decode_batch);
+            let end = (state.cursor + sub_limit).min(total_len);
+            let is_final = end == total_len;
+            let res = self.run_prefill_paged_subchunk(
+                ctx,
+                s,
+                &state.slot.prompt_ids[state.cursor..end],
+                state.cursor,
+                &state.slot.block_table,
+                is_final,
+                use_gpu_argmax,
+            )?;
+            state.cursor = end;
+            state.slot.cur_len = end;
+            res
+        };
+        Ok(out)
+    }
+
+    fn begin_slot(
+        &self,
+        ctx: &GpuContext,
+        s: &mut DecoderSessionState,
+        prompt_ids: &[u32],
+        use_gpu_argmax: bool,
+    ) -> Result<(DecodeActiveSlot, RowOutput), GpuError> {
+        let mut state = self.begin_prefill_chunk_inner(s, prompt_ids)?;
+        let chunk_budget = prompt_ids.len().max(1);
+        loop {
+            match self.step_prefill_chunk_inner(ctx, s, &mut state, chunk_budget, use_gpu_argmax) {
+                Ok(Some(out)) => return Ok((state.slot, out)),
+                Ok(None) => continue,
+                Err(err) => {
+                    s.alloc.free_seq(state.slot.seq_id);
+                    return Err(err);
+                }
             }
         }
     }
@@ -1325,28 +1403,78 @@ impl GpuCausalDecoder {
         s.alloc.free_seq(slot.seq_id);
     }
 
-    fn step_slots_decode(
+    fn step_slots_decode_isolated(
         &self,
         ctx: &GpuContext,
         s: &mut DecoderSessionState,
         slots: &mut [DecodeActiveSlot],
-        use_gpu_argmax: bool,
-    ) -> Result<StepOutput, GpuError> {
-        for slot in slots.iter_mut() {
-            let next_len = slot.cur_len + 1;
-            if next_len.div_ceil(KV_PAGE_SIZE) > slot.block_table.len() {
-                s.prefix_cache.evict_lru_for_pages(&mut s.alloc, 1);
-                slot.block_table = s.alloc.allocate_for_seq(slot.seq_id, next_len)?.to_vec();
+        use_argmax: &[bool],
+    ) -> Result<BatchStepOutcome, GpuError> {
+        if slots.len() != use_argmax.len() {
+            return Err(CoreError::InvalidConfig(format!(
+                "slot count {} != argmax flag count {}",
+                slots.len(),
+                use_argmax.len()
+            ))
+            .into());
+        }
+        let mut healthy_indices = Vec::with_capacity(slots.len());
+        let mut healthy_slots = Vec::with_capacity(slots.len());
+        let mut healthy_argmax = Vec::with_capacity(slots.len());
+        let mut failed = Vec::new();
+
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if slot.next_token_pending.is_none() {
+                s.alloc.free_seq(slot.seq_id);
+                failed.push((idx, "missing pending token for decode slot".to_string()));
+                continue;
             }
+            let next_len = slot.cur_len + 1;
+            if slot.cur_len >= s.max_seq_len {
+                s.alloc.free_seq(slot.seq_id);
+                failed.push((idx, format!("slot exceeded max_seq_len {}", s.max_seq_len)));
+                continue;
+            }
+            let needed_blocks = next_len.div_ceil(KV_PAGE_SIZE);
+            if needed_blocks > slot.block_table.len() {
+                s.prefix_cache.evict_lru_for_pages(&mut s.alloc, 1);
+                match s.alloc.allocate_for_seq(slot.seq_id, next_len) {
+                    Ok(t) => slot.block_table = t.to_vec(),
+                    Err(err) => {
+                        s.alloc.free_seq(slot.seq_id);
+                        failed.push((idx, err.to_string()));
+                        continue;
+                    }
+                }
+            }
+            if slot.cur_len / KV_PAGE_SIZE >= slot.block_table.len() {
+                s.alloc.free_seq(slot.seq_id);
+                failed.push((idx, "slot block table out of bounds".to_string()));
+                continue;
+            }
+            healthy_indices.push(idx);
+            healthy_slots.push(slot.clone());
+            healthy_argmax.push(use_argmax[idx]);
         }
-        let out = self.dispatch_batched_decode_raw(ctx, s, slots, use_gpu_argmax)?;
-        for slot in slots.iter_mut() {
-            slot.cur_len += 1;
-            slot.next_token_pending = None;
+
+        if healthy_slots.is_empty() {
+            return Ok(BatchStepOutcome {
+                outputs: Vec::new(),
+                failed,
+            });
         }
-        Ok(out)
+
+        let rows = self.dispatch_batched_decode_raw(ctx, s, &mut healthy_slots, &healthy_argmax)?;
+        let mut outputs = Vec::with_capacity(rows.len());
+        for (idx, row_out) in healthy_indices.into_iter().zip(rows) {
+            slots[idx].cur_len += 1;
+            slots[idx].next_token_pending = None;
+            outputs.push((idx, row_out));
+        }
+        Ok(BatchStepOutcome { outputs, failed })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_prefill_step(
         &self,
         ctx: &GpuContext,
@@ -1354,8 +1482,9 @@ impl GpuCausalDecoder {
         tokens: &[u32],
         block_table: &[usize],
         trailing_rows: usize,
-        use_gpu_argmax: bool,
-    ) -> Result<StepOutput, GpuError> {
+        emit_lm_head: bool,
+        use_argmax: &[bool],
+    ) -> Result<Option<Vec<RowOutput>>, GpuError> {
         let num_tokens_usize = tokens.len();
         let trailing = trailing_rows.clamp(1, num_tokens_usize.min(session.max_decode_batch));
         let positions: Vec<u32> = (0..num_tokens_usize).map(|i| i as u32).collect();
@@ -1407,6 +1536,11 @@ impl GpuCausalDecoder {
             });
         self.encode_transformer_stack(&mut encoder, session, num_tokens_usize, 1, true);
 
+        if !emit_lm_head {
+            ctx.queue.submit(Some(encoder.finish()));
+            return Ok(None);
+        }
+
         let row_bytes = (self.config.hidden_size * 4) as u64;
         let start_offset = ((num_tokens_usize - trailing) * self.config.hidden_size * 4) as u64;
         encoder.copy_buffer_to_buffer(
@@ -1416,7 +1550,112 @@ impl GpuCausalDecoder {
             0,
             row_bytes * trailing as u64,
         );
-        self.encode_lm_head_and_readback(ctx, session, encoder, trailing, use_gpu_argmax)
+        self.encode_lm_head_and_readback_selective(ctx, session, encoder, trailing, use_argmax)
+            .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_paged_subchunk(
+        &self,
+        ctx: &GpuContext,
+        session: &mut DecoderSessionState,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[usize],
+        emit_lm_head: bool,
+        use_gpu_argmax: bool,
+    ) -> Result<Option<RowOutput>, GpuError> {
+        let sub_len = tokens.len();
+        if sub_len == 0 || sub_len > session.max_decode_batch {
+            return Err(CoreError::InvalidConfig(format!(
+                "paged prefill subchunk len {sub_len} outside [1, {}]",
+                session.max_decode_batch
+            ))
+            .into());
+        }
+        let mut positions = Vec::with_capacity(sub_len);
+        let mut kv_slots = Vec::with_capacity(sub_len);
+        let mut context_lens = Vec::with_capacity(sub_len);
+        let mut bt_padded = vec![0_u32; sub_len * session.max_blocks];
+        for i in 0..sub_len {
+            let pos = start_pos + i;
+            let phys_blk = block_table[pos / KV_PAGE_SIZE];
+            positions.push(pos as u32);
+            kv_slots.push((phys_blk * KV_PAGE_SIZE + (pos % KV_PAGE_SIZE)) as u32);
+            context_lens.push((pos + 1) as u32);
+            for (col, &pblk) in block_table.iter().enumerate() {
+                bt_padded[i * session.max_blocks + col] = pblk as u32;
+            }
+        }
+
+        ctx.queue
+            .write_buffer(&session.ids_buf, 0, bytemuck::cast_slice(tokens));
+        ctx.queue
+            .write_buffer(&session.pos_buf, 0, bytemuck::cast_slice(&positions));
+        ctx.queue.write_buffer(
+            &session.slot_mapping_buf,
+            0,
+            bytemuck::cast_slice(&kv_slots),
+        );
+        ctx.queue.write_buffer(
+            &session.block_table_buf,
+            0,
+            bytemuck::cast_slice(&bt_padded),
+        );
+        ctx.queue.write_buffer(
+            &session.context_len_buf,
+            0,
+            bytemuck::cast_slice(&context_lens),
+        );
+
+        let heads = self.config.num_attention_heads as u32;
+        let kv_heads = self.config.effective_kv_heads() as u32;
+        let head_dim = (self.config.hidden_size / self.config.num_attention_heads) as u32;
+        self.write_common_uniforms(ctx, session, sub_len, 1);
+        ctx.queue.write_buffer(
+            &session.attn_paged_params,
+            0,
+            bytemuck::bytes_of(&PagedAttentionParams {
+                num_heads: heads,
+                head_dim,
+                max_blocks_per_seq: session.max_blocks as u32,
+                page_size: KV_PAGE_SIZE as u32,
+                num_kv_heads: kv_heads,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            }),
+        );
+
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dec-prefill-chunk"),
+            });
+        self.encode_transformer_stack(&mut encoder, session, sub_len, sub_len, false);
+
+        if !emit_lm_head {
+            ctx.queue.submit(Some(encoder.finish()));
+            return Ok(None);
+        }
+
+        let row_bytes = (self.config.hidden_size * 4) as u64;
+        let last_offset = ((sub_len - 1) * self.config.hidden_size * 4) as u64;
+        encoder.copy_buffer_to_buffer(
+            &session.norm_buf,
+            last_offset,
+            &session.last_norm_buf,
+            0,
+            row_bytes,
+        );
+        let mut rows = self.encode_lm_head_and_readback_selective(
+            ctx,
+            session,
+            encoder,
+            1,
+            &[use_gpu_argmax],
+        )?;
+        Ok(rows.pop())
     }
 
     fn dispatch_batched_decode_raw(
@@ -1424,8 +1663,8 @@ impl GpuCausalDecoder {
         ctx: &GpuContext,
         session: &mut DecoderSessionState,
         slots_data: &mut [DecodeActiveSlot],
-        use_gpu_argmax: bool,
-    ) -> Result<StepOutput, GpuError> {
+        use_argmax: &[bool],
+    ) -> Result<Vec<RowOutput>, GpuError> {
         let batch_size = slots_data.len();
         let mut tokens = Vec::with_capacity(batch_size);
         let mut positions = Vec::with_capacity(batch_size);
@@ -1503,7 +1742,7 @@ impl GpuCausalDecoder {
             0,
             batch_hidden_bytes,
         );
-        self.encode_lm_head_and_readback(ctx, session, encoder, batch_size, use_gpu_argmax)
+        self.encode_lm_head_and_readback_selective(ctx, session, encoder, batch_size, use_argmax)
     }
 
     fn write_common_uniforms(
@@ -1755,14 +1994,21 @@ impl GpuCausalDecoder {
         }
     }
 
-    fn encode_lm_head_and_readback(
+    fn encode_lm_head_and_readback_selective(
         &self,
         ctx: &GpuContext,
         session: &DecoderSessionState,
         mut encoder: wgpu::CommandEncoder,
         lm_rows: usize,
-        use_gpu_argmax: bool,
-    ) -> Result<StepOutput, GpuError> {
+        use_argmax: &[bool],
+    ) -> Result<Vec<RowOutput>, GpuError> {
+        if use_argmax.len() != lm_rows {
+            return Err(CoreError::InvalidConfig(format!(
+                "argmax flag len {} != lm_rows {lm_rows}",
+                use_argmax.len()
+            ))
+            .into());
+        }
         let vocab = self.config.vocab_size as u32;
         let wg_mm_hv = [
             vocab.div_ceil(TILE_SIZE),
@@ -1775,7 +2021,8 @@ impl GpuCausalDecoder {
             &session.lm_head_bg,
             wg_mm_hv,
         );
-        if use_gpu_argmax {
+        let any_argmax = use_argmax.iter().any(|&a| a);
+        if any_argmax {
             self.kernels.argmax_vocab.encode_bound(
                 &mut encoder,
                 "dec-argmax",
@@ -1790,36 +2037,70 @@ impl GpuCausalDecoder {
                 0,
                 bytes,
             );
-            ctx.queue.submit(Some(encoder.finish()));
-            Ok(StepOutput::ArgmaxIds(buffer::map_readback_u32_range(
-                ctx,
-                &session.argmax_staging,
-                bytes,
-            )?))
-        } else {
-            let bytes = (lm_rows * self.config.vocab_size * 4) as u64;
+        }
+
+        let row_bytes = (self.config.vocab_size * 4) as u64;
+        let non_greedy_rows: Vec<usize> = use_argmax
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &is_argmax)| (!is_argmax).then_some(idx))
+            .collect();
+
+        if non_greedy_rows.len() == lm_rows {
             encoder.copy_buffer_to_buffer(
                 &session.logits_buf,
                 0,
                 &session.logits_staging,
                 0,
-                bytes,
+                lm_rows as u64 * row_bytes,
             );
-            ctx.queue.submit(Some(encoder.finish()));
-            Ok(StepOutput::Logits(buffer::map_readback_f32_range(
+        } else {
+            for (packed_idx, &row) in non_greedy_rows.iter().enumerate() {
+                encoder.copy_buffer_to_buffer(
+                    &session.logits_buf,
+                    row as u64 * row_bytes,
+                    &session.logits_staging,
+                    packed_idx as u64 * row_bytes,
+                    row_bytes,
+                );
+            }
+        }
+
+        ctx.queue.submit(Some(encoder.finish()));
+
+        let argmax_ids = if any_argmax {
+            buffer::map_readback_u32_range(ctx, &session.argmax_staging, (lm_rows * 4) as u64)?
+        } else {
+            Vec::new()
+        };
+        let packed_logits = if non_greedy_rows.is_empty() {
+            Vec::new()
+        } else {
+            buffer::map_readback_f32_range(
                 ctx,
                 &session.logits_staging,
-                bytes,
-            )?))
+                non_greedy_rows.len() as u64 * row_bytes,
+            )?
+        };
+
+        let mut packed_cursor = 0usize;
+        let mut out = Vec::with_capacity(lm_rows);
+        for (row, &is_argmax) in use_argmax.iter().enumerate() {
+            if is_argmax {
+                out.push(RowOutput::Argmax(argmax_ids[row]));
+            } else {
+                let start = packed_cursor * self.config.vocab_size;
+                let end = start + self.config.vocab_size;
+                out.push(RowOutput::Logits(packed_logits[start..end].to_vec()));
+                packed_cursor += 1;
+            }
         }
+        Ok(out)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pick_next_token(
-    out: &StepOutput,
-    row: usize,
-    vocab_size: usize,
+    out: &RowOutput,
     sampling: SamplingParams,
     seen_tokens: &[u32],
     step: usize,
@@ -1828,9 +2109,8 @@ fn pick_next_token(
     json_mask: Option<&mut JsonMaskState>,
 ) -> u32 {
     match out {
-        StepOutput::ArgmaxIds(ids) => ids[row],
-        StepOutput::Logits(all) => {
-            let row_logits = &all[row * vocab_size..(row + 1) * vocab_size];
+        RowOutput::Argmax(id) => *id,
+        RowOutput::Logits(row_logits) => {
             if let (Some(mask), Some(pieces)) = (json_mask, vocab_pieces) {
                 let tok = mask.select_next_token(row_logits, pieces, eos_token_id, sampling, step);
                 if Some(tok) != eos_token_id
@@ -1867,6 +2147,148 @@ mod tests {
 
     fn zeros(dims: &[usize]) -> Tensor {
         Tensor::zeros(TensorShape::new(dims.to_vec()).unwrap())
+    }
+
+    fn sample_causal_weights(max_seq_len: usize) -> ModernBertWeights {
+        let h = 16;
+        let kv_heads = 2;
+        let heads = 4;
+        let head_dim = h / heads;
+        let kv_h = kv_heads * head_dim;
+        let inter = 32;
+        let det = |dims: &[usize], seed: f32| -> Tensor {
+            let n: usize = dims.iter().product();
+            let data: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 * 0.173 + seed).sin()) * 0.15)
+                .collect();
+            Tensor::new(data, TensorShape::new(dims.to_vec()).unwrap()).unwrap()
+        };
+        ModernBertWeights {
+            config: ModernBertConfig {
+                vocab_size: 32,
+                hidden_size: h,
+                num_hidden_layers: 2,
+                num_attention_heads: heads,
+                num_kv_heads: kv_heads,
+                intermediate_size: inter,
+                max_seq_len,
+                norm_eps: 1e-5,
+                rope_theta: 10_000.0,
+                pooling: PoolingStrategy::LastToken,
+                is_causal: true,
+            },
+            word_embeddings: det(&[32, h], 0.1),
+            final_norm_w: Tensor::new(vec![1.0; h], TensorShape::new(vec![h]).unwrap()).unwrap(),
+            lm_head_w: None,
+            layers: (0..2)
+                .map(|li| {
+                    let s = (li + 1) as f32;
+                    ModernBertLayerWeights {
+                        attn_norm_w: Tensor::new(vec![1.0; h], TensorShape::new(vec![h]).unwrap())
+                            .unwrap(),
+                        w_q: det(&[h, h], s + 0.2),
+                        b_q: zeros(&[h]),
+                        w_k: det(&[h, kv_h], s + 0.3),
+                        b_k: zeros(&[kv_h]),
+                        w_v: det(&[h, kv_h], s + 0.4),
+                        b_v: zeros(&[kv_h]),
+                        w_o: det(&[h, h], s + 0.5),
+                        b_o: zeros(&[h]),
+                        ffn_norm_w: Tensor::new(vec![1.0; h], TensorShape::new(vec![h]).unwrap())
+                            .unwrap(),
+                        w_gate: det(&[h, inter], s + 0.6),
+                        b_gate: zeros(&[inter]),
+                        w_up: det(&[h, inter], s + 0.7),
+                        b_up: zeros(&[inter]),
+                        w_down: det(&[inter, h], s + 0.8),
+                        b_down: zeros(&[h]),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_matches_single_shot_logits() {
+        let weights = sample_causal_weights(32);
+        let ctx = GpuContext::new().expect("GPU context required");
+        let decoder = GpuCausalDecoder::from_weights(&ctx, &weights).expect("decoder init");
+        let prompt = vec![1_u32, 4, 7, 11, 15, 2, 9, 13, 18, 5, 8];
+
+        let expected = decoder.next_token_logits_gpu(&ctx, &prompt).unwrap();
+        let mut state = decoder.begin_prefill_chunk_for_scheduler(&prompt).unwrap();
+        let mut got = None;
+        while got.is_none() {
+            got = decoder
+                .step_prefill_chunk_for_scheduler(&ctx, &mut state, 4, false)
+                .unwrap();
+        }
+        let Some(RowOutput::Logits(actual)) = got else {
+            panic!("expected logits from final chunk");
+        };
+        assert_eq!(actual.len(), expected.len());
+        let max_diff = actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff <= 1e-4, "chunked prefill max_diff={max_diff}");
+        decoder
+            .finish_slot_for_scheduler(state.slot, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn mixed_argmax_and_isolated_slot_failure_preserve_healthy_slots() {
+        let weights = sample_causal_weights(32);
+        let ctx = GpuContext::new().expect("GPU context required");
+        let decoder = GpuCausalDecoder::from_weights(&ctx, &weights).expect("decoder init");
+
+        let mut s0 = decoder
+            .begin_prefill_chunk_for_scheduler(&[1, 2, 3])
+            .unwrap();
+        let mut s1 = decoder
+            .begin_prefill_chunk_for_scheduler(&[4, 5, 6])
+            .unwrap();
+        let mut s2 = decoder
+            .begin_prefill_chunk_for_scheduler(&[7, 8, 9])
+            .unwrap();
+        let _ = decoder
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s0, 16, true)
+            .unwrap()
+            .unwrap();
+        let _ = decoder
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s1, 16, false)
+            .unwrap()
+            .unwrap();
+        let _ = decoder
+            .step_prefill_chunk_for_scheduler(&ctx, &mut s2, 16, true)
+            .unwrap()
+            .unwrap();
+
+        s0.slot.next_token_pending = Some(10);
+        s1.slot.next_token_pending = Some(11);
+        s2.slot.next_token_pending = None;
+
+        let mut slots = vec![s0.slot, s1.slot, s2.slot];
+        let outcome = decoder
+            .step_batch_isolated_for_scheduler(&ctx, &mut slots, &[true, false, true])
+            .unwrap();
+
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, 2);
+        assert_eq!(outcome.outputs.len(), 2);
+        assert!(matches!(outcome.outputs[0], (0, RowOutput::Argmax(_))));
+        match &outcome.outputs[1] {
+            (1, RowOutput::Logits(v)) => assert_eq!(v.len(), weights.config.vocab_size),
+            other => panic!("expected logits for slot 1, got {other:?}"),
+        }
+        decoder
+            .finish_slot_for_scheduler(slots[0].clone(), false)
+            .unwrap();
+        decoder
+            .finish_slot_for_scheduler(slots[1].clone(), false)
+            .unwrap();
     }
 
     #[test]

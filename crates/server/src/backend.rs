@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -8,9 +9,10 @@ use embedroute_core::{
     sample_next_token_with_history,
 };
 use embedroute_gpu::{
-    DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext, GpuCosineScorer,
-    GpuMemoryBreakdown, GpuModernBertModel, GpuNomicModel, GpuVitModel, PipelineCausalDecoder,
-    SpeculativeDecoder, WeightPrecision, maxsim_gpu,
+    DEFAULT_PREFILL_CHUNK_TOKENS, DecodeActiveSlot, GpuBertModel, GpuCausalDecoder, GpuContext,
+    GpuCosineScorer, GpuMemoryBreakdown, GpuModernBertModel, GpuNomicModel, GpuVitModel,
+    PipelineCausalDecoder, PrefillChunkState, RowOutput, SpeculativeDecoder, WeightPrecision,
+    maxsim_gpu,
 };
 use embedroute_router::eval::{RetrievalRerankStrategy, RetrievalReranker};
 use embedroute_router::{MatrixScorer, RouterError, TextEmbedder};
@@ -165,33 +167,42 @@ struct RunningChatSlot {
     emitted: usize,
 }
 
+struct PendingPrefill {
+    state: PrefillChunkState,
+    job: ScheduledChatJob,
+    use_argmax: bool,
+}
+
 impl RunningChatSlot {
-    fn select_from_output(
-        &mut self,
-        logits: &[f32],
-        argmax_id: Option<u32>,
-        _vocab_size: usize,
-    ) -> u32 {
-        if let Some(id) = argmax_id {
-            return id;
-        }
-        if let (Some(mask), Some(pieces)) = (self.json_mask.as_mut(), self.vocab_pieces.as_deref())
-        {
-            let tok = mask.select_next_token(
-                logits,
-                pieces,
-                self.eos_token_id,
-                self.sampling,
-                self.emitted,
-            );
-            if Some(tok) != self.eos_token_id
-                && let Some(piece) = pieces.get(tok as usize)
-            {
-                mask.feed_str(piece);
+    fn select_from_output(&mut self, out: &RowOutput) -> u32 {
+        match out {
+            RowOutput::Argmax(id) => *id,
+            RowOutput::Logits(logits) => {
+                if let (Some(mask), Some(pieces)) =
+                    (self.json_mask.as_mut(), self.vocab_pieces.as_deref())
+                {
+                    let tok = mask.select_next_token(
+                        logits,
+                        pieces,
+                        self.eos_token_id,
+                        self.sampling,
+                        self.emitted,
+                    );
+                    if Some(tok) != self.eos_token_id
+                        && let Some(piece) = pieces.get(tok as usize)
+                    {
+                        mask.feed_str(piece);
+                    }
+                    tok
+                } else {
+                    sample_next_token_with_history(
+                        logits,
+                        self.sampling,
+                        &self.seen_tokens,
+                        self.emitted,
+                    )
+                }
             }
-            tok
-        } else {
-            sample_next_token_with_history(logits, self.sampling, &self.seen_tokens, self.emitted)
         }
     }
 }
@@ -213,71 +224,113 @@ impl CausalScheduler {
         let worker_dec = decoder.clone();
         let max_ctx = decoder.max_context_len().unwrap_or(1);
         let max_batch = decoder.max_decode_batch().unwrap_or(1);
-        let vocab_size = decoder.config().vocab_size;
+        let prefill_chunk_tokens = std::env::var("EMBEDROUTE_PREFILL_CHUNK_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_PREFILL_CHUNK_TOKENS)
+            .clamp(1, max_ctx);
 
         let _ = std::thread::Builder::new()
             .name("embedroute-causal-scheduler".to_string())
             .spawn(move || {
+                let mut waiting: VecDeque<ScheduledChatJob> = VecDeque::new();
+                let mut prefill_queue: VecDeque<PendingPrefill> = VecDeque::new();
                 let mut running: Vec<RunningChatSlot> = Vec::new();
-                loop {
-                    let mut arrived = Vec::new();
-                    if running.is_empty() {
+                let mut channel_open = true;
+
+                while channel_open
+                    || !waiting.is_empty()
+                    || !prefill_queue.is_empty()
+                    || !running.is_empty()
+                {
+                    if waiting.is_empty() && prefill_queue.is_empty() && running.is_empty() {
                         match rx.recv() {
-                            Ok(job) => arrived.push(job),
+                            Ok(job) => waiting.push_back(job),
                             Err(_) => break,
                         }
                     }
-                    while running.len() + arrived.len() < max_batch {
-                        match rx.try_recv() {
-                            Ok(job) => arrived.push(job),
-                            Err(_) => break,
+                    if channel_open {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(job) => waiting.push_back(job),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    channel_open = false;
+                                    break;
+                                }
+                            }
                         }
                     }
 
-                    for job in arrived {
+                    while running.len() + prefill_queue.len() < max_batch {
+                        let Some(job) = waiting.pop_front() else {
+                            break;
+                        };
                         let use_argmax =
                             job.sampling.is_greedy_fast_path() && job.json_mask.is_none();
-                        let initial_seen = job.prompt_ids.clone();
-                        match worker_dec.prefill_for_scheduler(
+                        match worker_dec.begin_prefill_chunk_for_scheduler(&job.prompt_ids) {
+                            Ok(state) => {
+                                prefill_queue.push_back(PendingPrefill {
+                                    state,
+                                    job,
+                                    use_argmax,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = job.token_tx.send(Err(err.to_string()));
+                            }
+                        }
+                    }
+
+                    if let Some(mut pending) = prefill_queue.pop_front() {
+                        match worker_dec.step_prefill_chunk_for_scheduler(
                             &worker_ctx,
-                            &job.prompt_ids,
-                            use_argmax,
+                            &mut pending.state,
+                            prefill_chunk_tokens,
+                            pending.use_argmax,
                         ) {
-                            Ok((slot, logits, argmax_id)) => {
+                            Ok(None) => {
+                                prefill_queue.push_back(pending);
+                            }
+                            Ok(Some(row_out)) => {
+                                let initial_seen = pending.job.prompt_ids;
                                 let mut r = RunningChatSlot {
-                                    slot,
-                                    sampling: job.sampling,
-                                    eos_token_id: job.eos_token_id,
-                                    vocab_pieces: job.vocab_pieces,
-                                    json_mask: job.json_mask,
-                                    token_tx: job.token_tx,
+                                    slot: pending.state.slot,
+                                    sampling: pending.job.sampling,
+                                    eos_token_id: pending.job.eos_token_id,
+                                    vocab_pieces: pending.job.vocab_pieces,
+                                    json_mask: pending.job.json_mask,
+                                    token_tx: pending.job.token_tx,
                                     seen_tokens: initial_seen,
                                     emitted: 0,
                                 };
-                                let tok = r.select_from_output(&logits, argmax_id, vocab_size);
+                                let tok = r.select_from_output(&row_out);
                                 let hit_eos = Some(tok) == r.eos_token_id;
                                 let at_cap = r.slot.cur_len >= max_ctx;
                                 if hit_eos || at_cap || r.sampling.max_tokens == 0 {
                                     let _ = r.token_tx.send(Ok(None));
                                     let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                    continue;
+                                } else {
+                                    r.seen_tokens.push(tok);
+                                    r.emitted += 1;
+                                    let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
+                                    if !client_open
+                                        || r.emitted >= r.sampling.max_tokens
+                                        || r.slot.cur_len + 1 >= max_ctx
+                                    {
+                                        let _ = r.token_tx.send(Ok(None));
+                                        let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    } else {
+                                        r.slot.next_token_pending = Some(tok);
+                                        running.push(r);
+                                    }
                                 }
-                                r.seen_tokens.push(tok);
-                                r.emitted += 1;
-                                let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
-                                if !client_open
-                                    || r.emitted >= r.sampling.max_tokens
-                                    || r.slot.cur_len + 1 >= max_ctx
-                                {
-                                    let _ = r.token_tx.send(Ok(None));
-                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                    continue;
-                                }
-                                r.slot.next_token_pending = Some(tok);
-                                running.push(r);
                             }
                             Err(err) => {
-                                let _ = job.token_tx.send(Err(err.to_string()));
+                                let _ = pending.job.token_tx.send(Err(err.to_string()));
+                                let _ =
+                                    worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
                             }
                         }
                     }
@@ -286,25 +339,32 @@ impl CausalScheduler {
                         continue;
                     }
 
-                    let all_argmax = running
+                    let use_argmax: Vec<bool> = running
                         .iter()
-                        .all(|r| r.sampling.is_greedy_fast_path() && r.json_mask.is_none());
+                        .map(|r| r.sampling.is_greedy_fast_path() && r.json_mask.is_none())
+                        .collect();
                     let mut slots: Vec<DecodeActiveSlot> =
                         running.iter().map(|r| r.slot.clone()).collect();
-                    match worker_dec.step_batch_for_scheduler(&worker_ctx, &mut slots, all_argmax) {
-                        Ok((logits, argmax_ids)) => {
-                            let mut next_running = Vec::with_capacity(running.len());
-                            for (idx, (mut r, updated_slot)) in
-                                running.drain(..).zip(slots).enumerate()
-                            {
-                                r.slot = updated_slot;
-                                let row_logits = if logits.is_empty() {
-                                    &[]
-                                } else {
-                                    &logits[idx * vocab_size..(idx + 1) * vocab_size]
+                    match worker_dec.step_batch_isolated_for_scheduler(
+                        &worker_ctx,
+                        &mut slots,
+                        &use_argmax,
+                    ) {
+                        Ok(outcome) => {
+                            let mut active: Vec<Option<RunningChatSlot>> =
+                                running.drain(..).map(Some).collect();
+                            for (failed_idx, msg) in outcome.failed {
+                                if let Some(bad) = active[failed_idx].take() {
+                                    let _ = bad.token_tx.send(Err(msg));
+                                }
+                            }
+                            let mut next_running = Vec::with_capacity(outcome.outputs.len());
+                            for (idx, row_out) in outcome.outputs {
+                                let Some(mut r) = active[idx].take() else {
+                                    continue;
                                 };
-                                let argmax_id = argmax_ids.as_ref().map(|ids| ids[idx]);
-                                let tok = r.select_from_output(row_logits, argmax_id, vocab_size);
+                                r.slot = slots[idx].clone();
+                                let tok = r.select_from_output(&row_out);
                                 let hit_eos =
                                     Some(tok) == r.eos_token_id || r.slot.cur_len >= max_ctx;
                                 if hit_eos {
@@ -336,6 +396,9 @@ impl CausalScheduler {
                             }
                         }
                     }
+                }
+                for pending in prefill_queue {
+                    let _ = worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
                 }
                 for r in running {
                     let _ = worker_dec.finish_slot_for_scheduler(r.slot, false);
@@ -979,49 +1042,24 @@ impl BertEmbedder {
                 .iter()
                 .map(|b| (b.input_ids.as_slice(), b.attention_mask.as_slice()))
                 .collect();
-            let (raw_seqs, maybe_ctx) = self
+            let (raw_seqs, _) = self
                 .engine
                 .run_hidden_batch_with_ctx(&slices)
                 .map_err(RouterError::EmbedFailed)?;
             let dim = self.dim;
-            let norm_tokens = |flat: &[f32]| -> Vec<f32> {
-                let mut out = Vec::with_capacity(flat.len());
-                for chunk in flat.chunks_exact(dim) {
-                    out.extend_from_slice(&l2_normalize_cpu(chunk));
-                }
-                out
-            };
-            let q_toks = norm_tokens(&raw_seqs[0]);
-            let q_len = q_toks.len() / dim;
-            let doc_vecs: Vec<Vec<f32>> = raw_seqs[1..].iter().map(|d| norm_tokens(d)).collect();
-            let doc_lens: Vec<usize> = doc_vecs.iter().map(|v| v.len() / dim).collect();
-            let max_doc_len = doc_lens.iter().copied().max().unwrap_or(1).max(1);
-            let mut docs_flat = vec![0.0_f32; doc_vecs.len() * max_doc_len * dim];
-            for (idx, vec) in doc_vecs.iter().enumerate() {
-                let dst =
-                    &mut docs_flat[idx * max_doc_len * dim..idx * max_doc_len * dim + vec.len()];
-                dst.copy_from_slice(vec);
-            }
-            let scores = if let Some(ctx) = maybe_ctx {
-                maxsim_gpu(
-                    &ctx,
-                    &q_toks,
-                    q_len,
-                    &docs_flat,
-                    &doc_lens,
-                    max_doc_len,
-                    dim,
-                )
-                .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
-            } else {
-                maxsim_cpu(&q_toks, q_len, &docs_flat, &doc_lens, max_doc_len, dim)
-                    .map_err(|e| RouterError::EmbedFailed(e.to_string()))?
-            };
-            scores
+            let normed: Vec<Vec<f32>> = raw_seqs
                 .into_iter()
-                .enumerate()
-                .map(|(idx, s)| (idx, ((s + 1.0) * 0.5).clamp(0.0, 1.0)))
-                .collect()
+                .map(|flat| {
+                    let mut out = Vec::with_capacity(flat.len());
+                    for chunk in flat.chunks_exact(dim) {
+                        out.extend_from_slice(&l2_normalize_cpu(chunk));
+                    }
+                    out
+                })
+                .collect();
+            let doc_refs: Vec<&[f32]> = normed[1..].iter().map(Vec::as_slice).collect();
+            let scores = self.score_maxsim_preencoded(&normed[0], &doc_refs)?;
+            scores.into_iter().enumerate().collect()
         } else if let Some(head) = &self.rerank_head {
             let pairs: Vec<TokenBatch> = documents
                 .iter()
