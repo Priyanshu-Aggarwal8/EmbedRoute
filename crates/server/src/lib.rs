@@ -474,6 +474,11 @@ fn collect_allowed_model_roots(cfg: &ServerConfig) -> Vec<PathBuf> {
         && !parent.as_os_str().is_empty()
     {
         push_dir(parent);
+        if let Some(grandparent) = parent.parent()
+            && grandparent.file_name().is_some_and(|n| n == "models")
+        {
+            push_dir(grandparent);
+        }
     }
     roots
 }

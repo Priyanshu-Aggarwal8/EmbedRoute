@@ -623,13 +623,36 @@ pub(super) async fn studio_verify(
 
                 let cpu = build_embedder_from_spec(base_cfg.as_deref(), &cpu_spec)?;
                 let gpu = build_embedder_from_spec(base_cfg.as_deref(), &gpu_spec)?;
-                let expected = cpu
-                    .embed(&prompt)
-                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-                let actual = gpu
-                    .embed(&prompt)
-                    .map_err(|e| embedroute_core::CoreError::InvalidConfig(e.to_string()))?;
-                let cos_sim: f32 = expected.iter().zip(actual.iter()).map(|(a, b)| a * b).sum();
+                let (expected, actual) = if cpu.supports_chat() {
+                    let e = cpu.next_token_logits(&prompt).map_err(|err| {
+                        embedroute_core::CoreError::InvalidConfig(err.to_string())
+                    })?;
+                    let a = gpu.next_token_logits(&prompt).map_err(|err| {
+                        embedroute_core::CoreError::InvalidConfig(err.to_string())
+                    })?;
+                    (e, a)
+                } else {
+                    let e = cpu.embed(&prompt).map_err(|err| {
+                        embedroute_core::CoreError::InvalidConfig(err.to_string())
+                    })?;
+                    let a = gpu.embed(&prompt).map_err(|err| {
+                        embedroute_core::CoreError::InvalidConfig(err.to_string())
+                    })?;
+                    (e, a)
+                };
+                let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (a, b) in expected.iter().zip(actual.iter()) {
+                    let (af, bf) = (*a as f64, *b as f64);
+                    dot += af * bf;
+                    na += af * af;
+                    nb += bf * bf;
+                }
+                let denom = na.sqrt() * nb.sqrt();
+                let cos_sim = if denom > 0.0 {
+                    (dot / denom) as f32
+                } else {
+                    0.0
+                };
                 let diff = max_abs_diff(&expected, &actual)?;
                 Ok::<_, crate::ServerError>((
                     gpu.arch_kind(),

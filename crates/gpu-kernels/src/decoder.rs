@@ -1115,7 +1115,22 @@ impl GpuCausalDecoder {
             layers,
             session: Mutex::new(DecoderSessionState::empty(ctx)?),
         };
-        let state = DecoderSessionState::new(ctx, &decoder, max_context_limit)?;
+        let val_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let state_res = DecoderSessionState::new(ctx, &decoder, max_context_limit);
+        let oom_err = pollster::block_on(oom_scope.pop());
+        let val_err = pollster::block_on(val_scope.pop());
+        if let Some(err) = oom_err {
+            return Err(GpuError::Allocation(format!(
+                "out of VRAM while allocating causal decoder KV/scratch buffers (max_context={max_context_limit}): {err}"
+            )));
+        }
+        if let Some(err) = val_err {
+            return Err(GpuError::Allocation(format!(
+                "validation error while initializing causal decoder (max_context={max_context_limit}): {err}"
+            )));
+        }
+        let state = state_res?;
         decoder.session = Mutex::new(state);
         Ok(decoder)
     }

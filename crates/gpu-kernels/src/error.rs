@@ -17,6 +17,8 @@ pub enum GpuError {
     MappingChannelClosed,
     #[error("gpu device lost or unhealthy")]
     DeviceLost,
+    #[error("gpu allocation or validation failed: {0}")]
+    Allocation(String),
     #[error("gpu readback timed out after {0:?}")]
     ReadbackTimeout(std::time::Duration),
     #[error("buffer length {0} exceeds u32 GPU dispatch bounds")]

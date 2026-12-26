@@ -897,62 +897,135 @@ impl BertEmbedder {
                                 "{} ({:?})",
                                 ctx.adapter_info.name, ctx.adapter_info.backend
                             );
-                            match GpuModernBertModel::from_weights_with_precision(
-                                &ctx, &mb, precision,
-                            ) {
-                                Ok(model) => {
-                                    let ctx_arc = Arc::new(ctx);
-                                    let decoder = if mb.config.is_causal {
-                                        match GpuCausalDecoder::from_weights_with_precision(
-                                            &ctx_arc, &mb, precision,
-                                        ) {
-                                            Ok(dec) => Some(Arc::new(CausalEngine::Gpu(Box::new(
-                                                CausalScheduler::new(ctx_arc.clone(), dec),
-                                            )))),
-                                            Err(err) => {
-                                                tracing::warn!(
-                                                    model = %model_name,
-                                                    arch = arch,
-                                                    adapter = %adapter_name,
-                                                    requested_precision = ?precision,
-                                                    error = %err,
-                                                    "GPU causal decoder init failed; decoder unavailable"
-                                                );
-                                                None
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    let precision_str = resolve_precision(&ctx_arc);
-                                    return Ok(Self {
-                                        tokenizer,
-                                        max_seq_len,
-                                        dim,
-                                        arch,
-                                        precision: precision_str,
-                                        model_name,
-                                        adapter_name,
-                                        backend_kind: "gpu",
-                                        engine: Arc::new(ComputeEngine::ModernBertGpu(Box::new((
-                                            ctx_arc, model,
-                                        )))),
-                                        decoder,
-                                        vocab_pieces_cache: OnceLock::new(),
-                                        rerank_head: None,
-                                        stats,
-                                        batcher: None,
+                            if mb.config.is_causal {
+                                // Allocate only GpuCausalDecoder (avoid duplicating all
+                                // transformer weights + vocab embeddings in GpuModernBertModel,
+                                // which doubles VRAM usage and OOMs 2 GB GPUs on Qwen2.5-0.5B).
+                                let ctx_arc = Arc::new(ctx);
+                                let ctx_cap = std::env::var("EMBEDROUTE_MAX_CONTEXT")
+                                    .ok()
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .filter(|&v| v > 0)
+                                    .unwrap_or_else(|| {
+                                        max_seq_len.clamp(
+                                            64,
+                                            embedroute_gpu::decoder::DEFAULT_DECODER_MAX_CONTEXT,
+                                        )
                                     });
+                                let dec_res =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        GpuCausalDecoder::from_weights_with_context(
+                                            &ctx_arc, &mb, precision, ctx_cap,
+                                        )
+                                    }));
+                                match dec_res {
+                                    Ok(Ok(dec)) => {
+                                        let precision_str = resolve_precision(&ctx_arc);
+                                        let decoder = Some(Arc::new(CausalEngine::Gpu(Box::new(
+                                            CausalScheduler::new(ctx_arc, dec),
+                                        ))));
+                                        return Ok(Self {
+                                            tokenizer,
+                                            max_seq_len,
+                                            dim,
+                                            arch,
+                                            precision: precision_str,
+                                            model_name,
+                                            adapter_name,
+                                            backend_kind: "gpu",
+                                            engine: Arc::new(ComputeEngine::ModernBertCpu(mb)),
+                                            decoder,
+                                            vocab_pieces_cache: OnceLock::new(),
+                                            rerank_head: None,
+                                            stats,
+                                            batcher: None,
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            model = %model_name,
+                                            arch = arch,
+                                            adapter = %adapter_name,
+                                            requested_precision = ?precision,
+                                            error = %err,
+                                            "GPU causal decoder init failed; falling back to CPU f32"
+                                        );
+                                    }
+                                    Err(payload) => {
+                                        let msg = payload
+                                            .downcast_ref::<&str>()
+                                            .copied()
+                                            .or_else(|| {
+                                                payload.downcast_ref::<String>().map(String::as_str)
+                                            })
+                                            .unwrap_or("wgpu buffer allocation panicked (likely out of VRAM)");
+                                        tracing::warn!(
+                                            model = %model_name,
+                                            arch = arch,
+                                            adapter = %adapter_name,
+                                            requested_precision = ?precision,
+                                            error = %msg,
+                                            "GPU causal decoder allocation panicked (try i8, q4_k, or i4); falling back to CPU f32"
+                                        );
+                                    }
                                 }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        model = %model_name,
-                                        arch = arch,
-                                        adapter = %adapter_name,
-                                        requested_precision = ?precision,
-                                        error = %err,
-                                        "GPU model init failed; falling back to CPU f32"
-                                    );
+                            } else {
+                                let model_res =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        GpuModernBertModel::from_weights_with_precision(
+                                            &ctx, &mb, precision,
+                                        )
+                                    }));
+                                match model_res {
+                                    Ok(Ok(model)) => {
+                                        let ctx_arc = Arc::new(ctx);
+                                        let precision_str = resolve_precision(&ctx_arc);
+                                        return Ok(Self {
+                                            tokenizer,
+                                            max_seq_len,
+                                            dim,
+                                            arch,
+                                            precision: precision_str,
+                                            model_name,
+                                            adapter_name,
+                                            backend_kind: "gpu",
+                                            engine: Arc::new(ComputeEngine::ModernBertGpu(
+                                                Box::new((ctx_arc, model)),
+                                            )),
+                                            decoder: None,
+                                            vocab_pieces_cache: OnceLock::new(),
+                                            rerank_head: None,
+                                            stats,
+                                            batcher: None,
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            model = %model_name,
+                                            arch = arch,
+                                            adapter = %adapter_name,
+                                            requested_precision = ?precision,
+                                            error = %err,
+                                            "GPU model init failed; falling back to CPU f32"
+                                        );
+                                    }
+                                    Err(payload) => {
+                                        let msg = payload
+                                            .downcast_ref::<&str>()
+                                            .copied()
+                                            .or_else(|| {
+                                                payload.downcast_ref::<String>().map(String::as_str)
+                                            })
+                                            .unwrap_or("wgpu buffer allocation panicked (likely out of VRAM)");
+                                        tracing::warn!(
+                                            model = %model_name,
+                                            arch = arch,
+                                            adapter = %adapter_name,
+                                            requested_precision = ?precision,
+                                            error = %msg,
+                                            "GPU model allocation panicked (try i8, q4_k, or i4); falling back to CPU f32"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1086,7 +1159,11 @@ impl BertEmbedder {
             ComputeEngine::ModernBertGpu(inner) => Some(&inner.0),
             ComputeEngine::BertCpu(_)
             | ComputeEngine::NomicCpu(_)
-            | ComputeEngine::ModernBertCpu(_) => None,
+            | ComputeEngine::ModernBertCpu(_) => self.decoder.as_deref().and_then(|d| match d {
+                CausalEngine::Gpu(s) => Some(&s.ctx),
+                CausalEngine::Speculative(inner) => Some(&inner.1.ctx),
+                CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => None,
+            }),
         }
     }
 
@@ -1097,7 +1174,18 @@ impl BertEmbedder {
             ComputeEngine::ModernBertGpu(inner) => Some(inner.1.weight_bytes()),
             ComputeEngine::BertCpu(weights) => Some(weights.weight_bytes()),
             ComputeEngine::NomicCpu(weights) => Some(weights.weight_bytes()),
-            ComputeEngine::ModernBertCpu(weights) => Some(weights.weight_bytes()),
+            ComputeEngine::ModernBertCpu(weights) => {
+                if let Some(d) = self.decoder.as_deref() {
+                    match d {
+                        CausalEngine::Gpu(s) => return Some(s.decoder.weight_bytes()),
+                        CausalEngine::Speculative(inner) => {
+                            return Some(inner.1.decoder.weight_bytes());
+                        }
+                        CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => {}
+                    }
+                }
+                Some(weights.weight_bytes())
+            }
         }
     }
 
@@ -1116,12 +1204,49 @@ impl BertEmbedder {
                 scratch_bytes: 0,
                 kv_cache_bytes: 0,
             },
-            ComputeEngine::ModernBertCpu(weights) => GpuMemoryBreakdown {
-                weight_bytes: weights.weight_bytes(),
-                scratch_bytes: 0,
-                kv_cache_bytes: 0,
-            },
+            ComputeEngine::ModernBertCpu(weights) => {
+                if let Some(d) = self.decoder.as_deref() {
+                    match d {
+                        CausalEngine::Gpu(s) => return Some(s.decoder.memory_breakdown()),
+                        CausalEngine::Speculative(inner) => {
+                            return Some(inner.1.decoder.memory_breakdown());
+                        }
+                        CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => {}
+                    }
+                }
+                GpuMemoryBreakdown {
+                    weight_bytes: weights.weight_bytes(),
+                    scratch_bytes: 0,
+                    kv_cache_bytes: 0,
+                }
+            }
         })
+    }
+
+    pub fn next_token_logits(&self, prompt: &str) -> Result<Vec<f32>, RouterError> {
+        let Some(dec) = self.decoder.as_deref() else {
+            return Err(RouterError::EmbedFailed(
+                "model is not a causal decoder".to_string(),
+            ));
+        };
+        let encoded = self.tokenizer.encode(prompt, self.max_seq_len.max(16));
+        match dec {
+            CausalEngine::Gpu(sched) => sched
+                .decoder
+                .next_token_logits_gpu(&sched.ctx, &encoded.input_ids)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
+            CausalEngine::Speculative(inner) => inner
+                .1
+                .decoder
+                .next_token_logits_gpu(&inner.1.ctx, &encoded.input_ids)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
+            CausalEngine::Cpu(weights) => weights
+                .next_token_logits_cpu(&encoded.input_ids)
+                .map_err(|e| RouterError::EmbedFailed(e.to_string())),
+            CausalEngine::Pipeline(_) => Err(RouterError::EmbedFailed(
+                "next_token_logits not supported on sharded pipeline".to_string(),
+            )),
+        }
     }
 
     pub fn create_cosine_scorer(
