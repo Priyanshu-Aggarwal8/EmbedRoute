@@ -694,6 +694,22 @@ Profiling `bge-small-en-v1.5` (`bs=8, seq=512`, `m=4096`, `12` layers) on `NVIDI
 | `q4_k` | `7.504916` | `0.825346` | `(271, 16.76)` | `(198, 14.62)` | `[198, 785, 6722, 315]` |
 | `i4_packed` | `10.081794` | `0.691539` | `(271, 16.76)` | `(198, 14.76)` | `[198, 785, 6722, 315]` |
 
+*Quantization note:* Verified both `pack_q4_k_matrix_row_major` (`crates/core/src/gguf.rs`) and `pack_i4_matrix_row_major` (`crates/core/src/ops.rs`) match their CPU references cleanly with no packing bug. `q4_k` beats `i4_packed` (`0.825` vs `0.692` cosine) due to 32-element sub-blocks and `dmin` asymmetric offsets (vs symmetric `group_size=128`), while naive round-to-nearest 4-bit quantization across all 24 layers plus the tied `lm_head` amplifies logit outliers on 0.5B models.
+
+### 4.6 Chunked-Prefill ITL Under Concurrent Load (`Qwen2.5-0.5B-Instruct`, `MX450` Vulkan, `--release`)
+
+Measured with `examples/bench_chunked_prefill.py` (`4` concurrent `32`-token streaming decodes + `1` long `320`-word prompt overlapping mid-decode, `i8_packed`, `EMBEDROUTE_MAX_CONTEXT=1024`, `3` rounds, `372` ITL samples / `408` tokens / `0` errors per config):
+
+| `EMBEDROUTE_PREFILL_CHUNK_TOKENS` | `itl_p50_ms` | `itl_p95_ms` | `itl_p99_ms` | `itl_max_ms` | `long_ttft_p50_ms` | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`128`** (chunked) | `150.62 ms` | `300.80 ms` | **`389.49 ms`** | **`394.85 ms`** | `300.97 ms` | `0` |
+| `512` (single-shot) | `149.24 ms` | `301.72 ms` | `1,224.58 ms` | `1,228.18 ms` | `302.16 ms` | `0` |
+| `4096` (unchunked) | `148.95 ms` | `301.81 ms` | `1,236.54 ms` | `1,238.27 ms` | `302.68 ms` | `0` |
+
+Chunking at `128` tokens cuts `p99` ITL by **`3.18×`** (`1,236.54 → 389.49 ms`) and `max` ITL by **`3.14×`** (`1,238.27 → 394.85 ms`) with `~1.1%` median ITL delta. Caveat: rounds 2–3 reuse the same long prompt text and hit `PrefixCache` (driving `long_ttft_p50_ms` ~`301 ms`), while round 1 executes the full uncached prefill that causes the `1.2 s` tail spike when unchunked.
+
+*Shader note:* `attention_fa2_d128.wgsl` (`38` total `naga`-validated WGSL shaders, `10,240 B` shared memory, `16×16` tiles, causal/bidirectional GQA) is also wired across `bert`, `nomic`, `modernbert`, `decoder`, and `pipeline` and verified on MX450 Vulkan (`max_abs_diff <= 2e-3`).
+
 ## 5. Pending Bare-Metal Vendor Captures
 
 These slots are intentionally empty until bare-metal captures are run on external hardware. Follow the **Reproducible Capture Protocol** at the top of this file and replace `pending capture` cells with exact tool output.

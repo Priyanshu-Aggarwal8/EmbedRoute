@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use std::sync::Mutex;
 
 struct KeywordEmbedder {
     calls: AtomicUsize,

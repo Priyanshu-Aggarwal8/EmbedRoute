@@ -301,6 +301,7 @@ pub(crate) fn select_varlen_attention_shader_for(
 ) -> (wgpu::ShaderModuleDescriptor<'static>, bool) {
     if precision == WeightPrecision::F16Auto && ctx.supports_shader_f16 {
         match head_dim {
+            128 => return (wgpu::include_wgsl!("shaders/attention_fa2_d128.wgsl"), true),
             64 => return (wgpu::include_wgsl!("shaders/attention_fa2_d64.wgsl"), true),
             32 => return (wgpu::include_wgsl!("shaders/attention_fa2_d32.wgsl"), true),
             _ => {}

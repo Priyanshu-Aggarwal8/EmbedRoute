@@ -2494,3 +2494,143 @@ fn pack_q4_k_roundtrip_and_sample_masked_gpu_work() {
     .unwrap();
     assert_eq!(picked_pen, vec![0]);
 }
+
+#[test]
+fn fa2_d128_varlen_matches_cpu_bidirectional_and_causal_gqa() {
+    use bytemuck::{Pod, Zeroable};
+    use embedroute_gpu::{buffer, dispatch::CompiledKernel};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct AttnParams {
+        total_tokens: u32,
+        hidden_size: u32,
+        num_heads: u32,
+        head_dim: u32,
+        is_causal: u32,
+        num_kv_heads: u32,
+        kv_hidden: u32,
+        _pad2: u32,
+    }
+
+    let ctx = GpuContext::new().expect("GPU context required");
+    if !ctx.supports_shader_f16 {
+        eprintln!("skipping fa2_d128 test: adapter lacks SHADER_F16");
+        return;
+    }
+
+    let kernel = CompiledKernel::new(
+        &ctx,
+        "test-fa2-d128",
+        wgpu::include_wgsl!("../src/shaders/attention_fa2_d128.wgsl"),
+    );
+
+    // Ragged multi-sequence batch spanning >1 BQ=16 block and crossing sequence boundaries inside a block.
+    let seq_lens = [19_usize, 5, 33];
+    let total_tokens: usize = seq_lens.iter().sum();
+    let mut cu_seqlens = vec![0_u32];
+    let mut token_seq_idx = Vec::with_capacity(total_tokens);
+    for (sid, &len) in seq_lens.iter().enumerate() {
+        for _ in 0..len {
+            token_seq_idx.push(sid as u32);
+        }
+        cu_seqlens.push(token_seq_idx.len() as u32);
+    }
+
+    let head_dim = 128_usize;
+    let num_heads = 4_usize;
+    let num_kv_heads = 2_usize;
+    let hidden = num_heads * head_dim;
+    let kv_hidden = num_kv_heads * head_dim;
+    let q: Vec<f32> = (0..(total_tokens * hidden))
+        .map(|i| ((i as f32) * 0.037).sin() * 0.6)
+        .collect();
+    let k: Vec<f32> = (0..(total_tokens * kv_hidden))
+        .map(|i| ((i as f32) * 0.053).cos() * 0.6)
+        .collect();
+    let v: Vec<f32> = (0..(total_tokens * kv_hidden))
+        .map(|i| ((i as f32) * 0.029).sin() * 0.5)
+        .collect();
+
+    let byte_len = (total_tokens * hidden * 4) as u64;
+    let q_buf = buffer::storage_read_f32(&ctx, "q", &q);
+    let k_buf = buffer::storage_read_f32(&ctx, "k", &k);
+    let v_buf = buffer::storage_read_f32(&ctx, "v", &v);
+    let cu_buf = buffer::storage_read_u32(&ctx, "cu", &cu_seqlens);
+    let idx_buf = buffer::storage_read_u32(&ctx, "idx", &token_seq_idx);
+    let out_buf = buffer::storage_rw_buffer(&ctx, "out", byte_len);
+    let staging = buffer::staging_read_buffer(&ctx, "staging", byte_len);
+
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let group_size = num_heads / num_kv_heads;
+
+    for is_causal in [0_u32, 1_u32] {
+        let params = AttnParams {
+            total_tokens: total_tokens as u32,
+            hidden_size: hidden as u32,
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            is_causal,
+            num_kv_heads: num_kv_heads as u32,
+            kv_hidden: kv_hidden as u32,
+            _pad2: 0,
+        };
+        let p_buf = buffer::uniform_buffer(&ctx, "params", &params);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        kernel.encode(
+            &ctx,
+            &mut enc,
+            "fa2-d128",
+            &[&p_buf, &q_buf, &k_buf, &v_buf, &cu_buf, &idx_buf, &out_buf],
+            [(total_tokens as u32).div_ceil(16), num_heads as u32, 1],
+        );
+        enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, byte_len);
+        ctx.queue.submit(Some(enc.finish()));
+        let actual: Vec<f32> = buffer::map_readback_pod_range(&ctx, &staging, byte_len).unwrap();
+
+        let mut expected = vec![0.0_f32; total_tokens * hidden];
+        for qi in 0..total_tokens {
+            let sid = token_seq_idx[qi] as usize;
+            let s_start = cu_seqlens[sid] as usize;
+            let s_end = if is_causal != 0 {
+                (qi + 1).min(cu_seqlens[sid + 1] as usize)
+            } else {
+                cu_seqlens[sid + 1] as usize
+            };
+            for h in 0..num_heads {
+                let kvh = h / group_size;
+                let mut scores = Vec::with_capacity(s_end - s_start);
+                let mut max_s = f32::NEG_INFINITY;
+                for ki in s_start..s_end {
+                    let mut dot = 0.0_f32;
+                    for d in 0..head_dim {
+                        dot += q[qi * hidden + h * head_dim + d]
+                            * k[ki * kv_hidden + kvh * head_dim + d];
+                    }
+                    let sc = dot * scale;
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut sum_e = 0.0_f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0_f32;
+                    for (j, ki) in (s_start..s_end).enumerate() {
+                        acc += (scores[j] / sum_e) * v[ki * kv_hidden + kvh * head_dim + d];
+                    }
+                    expected[qi * hidden + h * head_dim + d] = acc;
+                }
+            }
+        }
+        let diff = max_abs_diff(&expected, &actual).unwrap();
+        assert!(
+            diff <= 2e-3,
+            "fa2_d128 is_causal={is_causal} max_abs_diff={diff}"
+        );
+    }
+}
