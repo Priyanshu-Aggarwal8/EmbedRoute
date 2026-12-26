@@ -120,122 +120,6 @@ impl StateSnapshotBackend for HttpSnapshotBackend {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    use axum::body::Bytes;
-    use axum::extract::State;
-    use axum::http::HeaderMap;
-    use axum::routing::get;
-    use axum::{Router, response::IntoResponse};
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn http_snapshot_backend_roundtrips_put_get_and_404() {
-        let store: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let app = Router::new()
-            .route(
-                "/snap",
-                get(
-                    |State(s): State<Arc<Mutex<Option<Vec<u8>>>>>, headers: HeaderMap| async move {
-                        if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
-                            != Some("Bearer snap-tok")
-                        {
-                            return StatusCode::UNAUTHORIZED.into_response();
-                        }
-                        match s.lock().unwrap().clone() {
-                            Some(b) => (StatusCode::OK, b).into_response(),
-                            None => StatusCode::NOT_FOUND.into_response(),
-                        }
-                    },
-                )
-                .put(
-                    |State(s): State<Arc<Mutex<Option<Vec<u8>>>>>,
-                     headers: HeaderMap,
-                     body: Bytes| async move {
-                        if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
-                            != Some("Bearer snap-tok")
-                        {
-                            return StatusCode::UNAUTHORIZED;
-                        }
-                        *s.lock().unwrap() = Some(body.to_vec());
-                        StatusCode::OK
-                    },
-                ),
-            )
-            .with_state(store);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let backend = HttpSnapshotBackend::new(
-            format!("http://{addr}/snap"),
-            Some("snap-tok".to_string()),
-            Duration::from_secs(5),
-        );
-        assert_eq!(backend.load().unwrap(), None);
-        backend.store(b"route-state-v7").unwrap();
-        assert_eq!(
-            backend.load().unwrap().as_deref(),
-            Some(b"route-state-v7".as_slice())
-        );
-        srv.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn etcd_snapshot_backend_roundtrips_put_range_and_empty() {
-        let store: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let app = Router::new()
-            .route(
-                "/v3/kv/put",
-                axum::routing::post(
-                    |State(s): State<Arc<Mutex<Option<String>>>>,
-                     axum::Json(body): axum::Json<serde_json::Value>| async move {
-                        let val = body["value"].as_str().unwrap_or_default().to_string();
-                        *s.lock().unwrap() = Some(val);
-                        axum::Json(serde_json::json!({ "header": { "revision": "1" } }))
-                    },
-                ),
-            )
-            .route(
-                "/v3/kv/range",
-                axum::routing::post(|State(s): State<Arc<Mutex<Option<String>>>>| async move {
-                    match s.lock().unwrap().clone() {
-                        Some(v) => axum::Json(serde_json::json!({
-                            "kvs": [{ "value": v }]
-                        })),
-                        None => axum::Json(serde_json::json!({ "kvs": [] })),
-                    }
-                }),
-            )
-            .with_state(store);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let backend = EtcdSnapshotBackend::new(
-            format!("http://{addr}"),
-            "/embedroute/state",
-            None,
-            Duration::from_secs(5),
-        );
-        assert_eq!(backend.load().unwrap(), None);
-        backend.store(b"etcd-snap-v7.1").unwrap();
-        assert_eq!(
-            backend.load().unwrap().as_deref(),
-            Some(b"etcd-snap-v7.1".as_slice())
-        );
-        srv.abort();
-    }
-}
-
 /// Pure-Rust base64 encoder/decoder used by [`EtcdSnapshotBackend`] (zero extra deps).
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -470,4 +354,120 @@ pub fn snapshot_backend_from_env() -> Option<Box<dyn StateSnapshotBackend>> {
         )));
     }
     HttpSnapshotBackend::from_env().map(|b| Box::new(b) as Box<dyn StateSnapshotBackend>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use axum::{Router, response::IntoResponse};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_snapshot_backend_roundtrips_put_get_and_404() {
+        let store: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/snap",
+                get(
+                    |State(s): State<Arc<Mutex<Option<Vec<u8>>>>>, headers: HeaderMap| async move {
+                        if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+                            != Some("Bearer snap-tok")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        match s.lock().unwrap().clone() {
+                            Some(b) => (StatusCode::OK, b).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                )
+                .put(
+                    |State(s): State<Arc<Mutex<Option<Vec<u8>>>>>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+                            != Some("Bearer snap-tok")
+                        {
+                            return StatusCode::UNAUTHORIZED;
+                        }
+                        *s.lock().unwrap() = Some(body.to_vec());
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(store);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = HttpSnapshotBackend::new(
+            format!("http://{addr}/snap"),
+            Some("snap-tok".to_string()),
+            Duration::from_secs(5),
+        );
+        assert_eq!(backend.load().unwrap(), None);
+        backend.store(b"route-state-v7").unwrap();
+        assert_eq!(
+            backend.load().unwrap().as_deref(),
+            Some(b"route-state-v7".as_slice())
+        );
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn etcd_snapshot_backend_roundtrips_put_range_and_empty() {
+        let store: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/v3/kv/put",
+                axum::routing::post(
+                    |State(s): State<Arc<Mutex<Option<String>>>>,
+                     axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        let val = body["value"].as_str().unwrap_or_default().to_string();
+                        *s.lock().unwrap() = Some(val);
+                        axum::Json(serde_json::json!({ "header": { "revision": "1" } }))
+                    },
+                ),
+            )
+            .route(
+                "/v3/kv/range",
+                axum::routing::post(|State(s): State<Arc<Mutex<Option<String>>>>| async move {
+                    match s.lock().unwrap().clone() {
+                        Some(v) => axum::Json(serde_json::json!({
+                            "kvs": [{ "value": v }]
+                        })),
+                        None => axum::Json(serde_json::json!({ "kvs": [] })),
+                    }
+                }),
+            )
+            .with_state(store);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = EtcdSnapshotBackend::new(
+            format!("http://{addr}"),
+            "/embedroute/state",
+            None,
+            Duration::from_secs(5),
+        );
+        assert_eq!(backend.load().unwrap(), None);
+        backend.store(b"etcd-snap-v7.1").unwrap();
+        assert_eq!(
+            backend.load().unwrap().as_deref(),
+            Some(b"etcd-snap-v7.1".as_slice())
+        );
+        srv.abort();
+    }
 }
