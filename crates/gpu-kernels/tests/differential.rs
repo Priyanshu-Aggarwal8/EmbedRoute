@@ -2330,6 +2330,98 @@ fn matmul_bias_q4_k_matches_cpu_golden() {
 }
 
 #[test]
+fn matmul_bias_q4_k_large_and_padded_shapes_match_cpu_golden() {
+    use embedroute_core::pack_q4_k_matrix_row_major;
+    let ctx = shared_ctx();
+    for &(m, k, n) in &[(10, 768, 2304), (10, 3072, 768), (10, 1536, 384)] {
+        let w_data: Vec<f32> = (0..(k * n))
+            .map(|i| ((i as f32) * 0.0317).sin() * 0.25)
+            .collect();
+        let w_tensor = Tensor::from_slice(&w_data, vec![k, n]).unwrap();
+        let packed_words = pack_q4_k_matrix_row_major(&w_tensor).unwrap();
+        let packed_bytes: Vec<u8> = packed_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let a = Tensor::from_slice(
+            &(0..m * k)
+                .map(|i| ((i as f32) * 0.071).cos() * 0.5)
+                .collect::<Vec<_>>(),
+            vec![m, k],
+        )
+        .unwrap();
+        let bias = Tensor::from_slice(
+            &(0..n).map(|i| ((i % 7) as f32) * 0.01).collect::<Vec<_>>(),
+            vec![n],
+        )
+        .unwrap();
+        let expected = matmul_bias_q4_k_cpu(&a, &packed_bytes, &bias, n).unwrap();
+        let actual = matmul_bias_q4_k_gpu(&ctx, &a, &packed_bytes, n, &bias).unwrap();
+        let diff = max_abs_diff(expected.as_slice(), actual.as_slice()).unwrap();
+        assert!(
+            diff <= 1e-3,
+            "q4_k mismatch for shape=({m},{k},{n}) on {:?}: diff={diff}",
+            ctx.adapter_info.backend
+        );
+    }
+
+    // Regression check for non-256 inner dim (e.g. BERT/MiniLM 384-dim) and full
+    // straight-line scale/min unpacking avoiding FXC /O3 DX12 miscompilation.
+    let (m, k, n) = (6_usize, 384_usize, 384_usize);
+    let w_data: Vec<f32> = (0..(k * n))
+        .map(|i| ((i as f32) * 0.097).sin() * 0.12)
+        .collect();
+    let w_tensor = Tensor::from_slice(&w_data, vec![k, n]).unwrap();
+    let packed_words = pack_q4_k_matrix_row_major(&w_tensor).unwrap();
+    let packed_bytes: Vec<u8> = packed_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let a_data: Vec<f32> = (0..(m * k))
+        .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+        .collect();
+    let mut a_pad = vec![0.0_f32; m * 512];
+    for r in 0..m {
+        a_pad[r * 512..r * 512 + k].copy_from_slice(&a_data[r * k..(r + 1) * k]);
+    }
+    let bias = Tensor::from_slice(
+        &(0..n).map(|i| ((i % 13) as f32) * 0.01).collect::<Vec<_>>(),
+        vec![n],
+    )
+    .unwrap();
+    let expected = matmul_bias_q4_k_cpu(
+        &Tensor::from_slice(&a_pad, vec![m, 512]).unwrap(),
+        &packed_bytes,
+        &bias,
+        n,
+    )
+    .unwrap();
+    let kernel = embedroute_gpu::dispatch::CompiledKernel::new(
+        &ctx,
+        "q4k-padded-regression",
+        wgpu::include_wgsl!("../src/shaders/matmul_bias_q4_k.wgsl"),
+    );
+    let params =
+        embedroute_gpu::buffer::uniform_buffer(&ctx, "p", &[m as u32, n as u32, k as u32, 2_u32]);
+    let ab = embedroute_gpu::buffer::storage_read_f32(&ctx, "a", &a_data);
+    let wb = embedroute_gpu::buffer::storage_read_u32(&ctx, "w", &packed_words);
+    let bb = embedroute_gpu::buffer::storage_read_f32(&ctx, "b", bias.as_slice());
+    let cb = embedroute_gpu::buffer::storage_rw_buffer(&ctx, "c", (m * n * 4) as u64);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    kernel.encode(
+        &ctx,
+        &mut enc,
+        "q4k",
+        &[&params, &ab, &wb, &bb, &cb],
+        [n.div_ceil(64) as u32, m as u32, 1],
+    );
+    ctx.queue.submit(Some(enc.finish()));
+    let gpu_out = embedroute_gpu::buffer::readback_f32(&ctx, &cb, m * n).unwrap();
+    let diff = max_abs_diff(expected.as_slice(), &gpu_out).unwrap();
+    assert!(
+        diff <= 1e-4,
+        "q4_k padded regression failed on {:?}: diff={diff}",
+        ctx.adapter_info.backend
+    );
+}
+
+#[test]
 fn pack_q4_k_roundtrip_and_sample_masked_gpu_work() {
     use embedroute_core::{JsonMaskState, TensorShape, pack_q4_k_matrix_row_major};
     use embedroute_gpu::{SampleMaskedRequest, sample_masked_gpu};

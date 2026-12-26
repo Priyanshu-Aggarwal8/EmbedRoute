@@ -520,7 +520,65 @@ embedroute-server bench-retrieval scifact_500x50.json 1 --skip-cpu
 | gpu | i4_packed | ivf(c=4,p=2) | none | 0.760 | 0.880 | 0.890 | 0.843 | 0.831 | 16.46 | 32.09 | 46.5 | 55.59 | 759.9 |
 | gpu | i4_packed | hybrid(a=0.35) | none | 0.740 | 0.910 | 0.950 | 0.859 | 0.834 | 30.84 | 33.49 | 33.7 | 55.59 | 750.0 |
 
-Note on full `5,183`-doc SciFact: on the 2 GB MX450 (`Vulkan`), `f32`, `f16`, and `f16_hw` completed in `~6m41s`–`7m17s` each before hitting a Windows `Device is lost` TDR on `i8` because `run_retrieval_benchmark` currently re-embeds documents per mode (`dense`/`ivf`/`hybrid`). Full `5,183`-doc capture remains open for a higher-memory GPU or after caching doc embeddings across modes.
+Note on full `5,183`-doc SciFact: on `22452cc`, `run_retrieval_benchmark` re-embedded documents per mode (`dense`/`ivf`/`hybrid`) and hit a Windows TDR on `i8`. After sharing `doc_matrix` across modes (`0b81f7d`), the full `5,183 × 300` sweep completed cleanly across all 5 precisions in `23m05s` (Section 3.8 below).
+
+### 3.8 Full BEIR SciFact (`5,183 × 300`, `MX450`, `Vulkan`, shared `doc_matrix`)
+
+Captured on `main` @ `0b81f7d` (`NVIDIA GeForce MX450 (Vulkan)`, `supports_shader_f16=true`, `BAAI/bge-small-en-v1.5`, `max_seq_len=128`, `iters=1`, `--skip-cpu`, `--precisions f32,f16_hw,i8,i4,q4_k`). Sharing the normalized `doc_matrix` across `dense`, `ivf`, and `hybrid` cut `f32`/`f16_hw` runtime from `~7m17s`/`6m41s` down to `3m00s`/`2m32s` and eliminated the TDR.
+
+```powershell
+$env:WGPU_BACKEND = "vulkan"
+$env:EMBEDROUTE_ADAPTER = "1"
+embedroute-server bench-retrieval scifact_full.json 1 --skip-cpu --precisions f32,f16_hw,i8,i4,q4_k
+```
+
+| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gpu | f32 | dense | none | 0.530 | 0.727 | 0.798 | 0.671 | 0.641 | 30.36 | 32.78 | 32.0 | 126.46 | 7774.5 |
+| gpu | f32 | ivf(c=4,p=2) | none | 0.517 | 0.703 | 0.768 | 0.650 | 0.624 | 30.84 | 32.91 | 32.1 | 126.46 | 7821.0 |
+| gpu | f32 | hybrid(a=0.35) | none | 0.597 | 0.788 | 0.843 | 0.730 | 0.703 | 40.94 | 51.74 | 24.0 | 126.46 | 7774.5 |
+| gpu | f16_hw | dense | none | 0.530 | 0.727 | 0.798 | 0.671 | 0.641 | 30.52 | 32.80 | 32.1 | 85.96 | 7774.5 |
+| gpu | f16_hw | ivf(c=4,p=2) | none | 0.517 | 0.706 | 0.772 | 0.652 | 0.626 | 30.69 | 32.63 | 32.1 | 85.96 | 7821.0 |
+| gpu | f16_hw | hybrid(a=0.35) | none | 0.597 | 0.788 | 0.843 | 0.730 | 0.703 | 31.56 | 40.17 | 30.6 | 85.96 | 7774.5 |
+| gpu | i8_packed | dense | none | 0.524 | 0.727 | 0.795 | 0.667 | 0.637 | 30.28 | 33.43 | 32.0 | 65.71 | 7774.5 |
+| gpu | i8_packed | ivf(c=4,p=2) | none | 0.517 | 0.703 | 0.768 | 0.651 | 0.625 | 30.58 | 33.55 | 31.9 | 65.71 | 7821.0 |
+| gpu | i8_packed | hybrid(a=0.35) | none | 0.598 | 0.788 | 0.840 | 0.729 | 0.704 | 37.37 | 50.67 | 25.8 | 65.71 | 7774.5 |
+| gpu | i4_packed | dense | none | 0.530 | 0.750 | 0.801 | 0.675 | 0.647 | **18.46** | **20.39** | **52.6** | **55.59** | 7774.5 |
+| gpu | i4_packed | ivf(c=4,p=2) | none | 0.523 | 0.730 | 0.776 | 0.660 | 0.634 | **17.64** | **19.73** | **54.8** | **55.59** | 7821.0 |
+| gpu | i4_packed | hybrid(a=0.35) | none | 0.598 | 0.788 | **0.858** | **0.735** | 0.704 | 22.71 | 28.42 | 42.8 | **55.59** | 7774.5 |
+| gpu | q4_k | dense | none | 0.537 | 0.734 | 0.782 | 0.672 | 0.649 | 30.08 | 39.91 | 31.6 | 59.38 | 7774.5 |
+| gpu | q4_k | ivf(c=4,p=2) | none | 0.540 | 0.722 | 0.772 | 0.669 | 0.647 | 30.30 | 39.98 | 32.0 | 59.38 | 7821.0 |
+| gpu | q4_k | hybrid(a=0.35) | none | 0.598 | 0.785 | 0.846 | 0.733 | **0.706** | 36.59 | 53.33 | 25.8 | 59.38 | 7774.5 |
+
+Key observation: `i4_packed` (`55.59 MB`, `2.27×` smaller than `f32`) matched or slightly beat `f32` quality (`hybrid NDCG@10 0.735` vs `0.730`, `R@10 0.858` vs `0.843`) while delivering the lowest latency (`18.46 ms` dense p50, `52.6 q/s`). Note on `q4_k` DX12 parity: an `FXC /O3` miscompilation in `matmul_bias_q4_k.wgsl` previously broke DX12 release builds (`0.451` on `bge-small`, `0.067` on `all-MiniLM-L6-v2`, `0.465` on `nomic`); rewriting scale/min unpacking with straight-line `u32` bit ops aligned DX12 bit-for-bit with Vulkan (`bge-small`: `0.985528` on NVIDIA Vulkan, NVIDIA DX12, and AMD DX12; `all-MiniLM-L6-v2`: `0.971583` on Vulkan and DX12). For `nomic-embed-text-v1.5` (`768`-dim), both `i4_packed` (`0.7802`) and `q4_k` (`0.7754`) lose accuracy due to 4-bit quantization sensitivity; `f16_hw` (`0.999998`) and `i8_packed` (`0.997691`) are recommended instead.
+
+### 3.9 Full BEIR NFCorpus (`3,633 × 323`, `MX450`, `Vulkan`, straight-line `q4_k`)
+
+Captured on `NVIDIA GeForce MX450 (Vulkan)` (`supports_shader_f16=true`, `BAAI/bge-small-en-v1.5`, `max_seq_len=128`, `iters=1`, `--skip-cpu`, `--precisions f32,f16_hw,i8,i4,q4_k`, `14m51s` total across all 5 precisions) using `BeIR/nfcorpus` (`3,633` documents, `323` test queries).
+
+```powershell
+$env:WGPU_BACKEND = "vulkan"
+$env:EMBEDROUTE_ADAPTER = "1"
+embedroute-server bench-retrieval nfcorpus_full.json 1 --skip-cpu --precisions f32,f16_hw,i8,i4,q4_k
+```
+
+| Backend | Precision | Mode | Rerank | Recall@1 | Recall@5 | Recall@10 | NDCG@10 | MRR | p50 (ms) | p95 (ms) | q/s | Weights (MB) | Index (KB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gpu | f32 | dense | none | 0.055 | 0.115 | 0.157 | 0.329 | 0.531 | 17.46 | 19.58 | 55.0 | 126.46 | 5449.5 |
+| gpu | f32 | ivf(c=4,p=2) | none | 0.045 | 0.099 | 0.137 | 0.298 | 0.502 | 17.10 | 18.66 | 57.3 | 126.46 | 5483.9 |
+| gpu | f32 | hybrid(a=0.35) | none | 0.065 | 0.136 | 0.171 | 0.352 | 0.566 | 19.06 | 42.28 | 44.7 | 126.46 | 5449.5 |
+| gpu | f16_hw | dense | none | 0.055 | 0.115 | 0.157 | 0.329 | 0.531 | 17.09 | 18.67 | 57.3 | 85.96 | 5449.5 |
+| gpu | f16_hw | ivf(c=4,p=2) | none | 0.045 | 0.100 | 0.136 | 0.296 | 0.502 | 16.62 | 18.12 | **59.0** | 85.96 | 5483.9 |
+| gpu | f16_hw | hybrid(a=0.35) | none | 0.065 | 0.136 | 0.171 | 0.352 | 0.566 | 30.64 | 33.95 | 32.1 | 85.96 | 5449.5 |
+| gpu | i8_packed | dense | none | 0.055 | 0.117 | 0.157 | 0.328 | 0.530 | 30.93 | 32.43 | 32.6 | 65.71 | 5449.5 |
+| gpu | i8_packed | ivf(c=4,p=2) | none | 0.045 | 0.100 | 0.138 | 0.297 | 0.502 | 30.97 | 32.86 | 31.9 | 65.71 | 5483.9 |
+| gpu | i8_packed | hybrid(a=0.35) | none | 0.065 | 0.136 | 0.170 | 0.351 | 0.565 | 31.07 | 34.27 | 31.3 | 65.71 | 5449.5 |
+| gpu | i4_packed | dense | none | **0.057** | **0.120** | 0.157 | **0.332** | **0.539** | 30.78 | 32.27 | 32.4 | **55.59** | 5449.5 |
+| gpu | i4_packed | ivf(c=4,p=2) | none | 0.048 | 0.106 | 0.136 | 0.300 | 0.508 | 30.92 | 32.49 | 32.1 | **55.59** | 5483.9 |
+| gpu | i4_packed | hybrid(a=0.35) | none | **0.065** | **0.139** | **0.173** | **0.358** | **0.575** | 30.98 | 33.72 | 32.1 | **55.59** | 5449.5 |
+| gpu | q4_k | dense | none | 0.056 | 0.117 | 0.153 | 0.327 | 0.532 | **15.89** | 31.14 | 52.1 | 59.38 | 5449.5 |
+| gpu | q4_k | ivf(c=4,p=2) | none | 0.047 | 0.102 | 0.132 | 0.296 | 0.511 | 16.85 | 32.52 | 46.3 | 59.38 | 5483.9 |
+| gpu | q4_k | hybrid(a=0.35) | none | 0.065 | 0.136 | 0.170 | 0.352 | 0.566 | 25.85 | 34.90 | 41.7 | 59.38 | 5449.5 |
 
 ## 4. Head-to-Head External Backend Comparison (Google Colab Tesla T4)
 
@@ -549,6 +607,40 @@ Key takeaways and caveats:
 - **`q4_k` caveat on `384`-dim models (fixed after `3193d75`):** In the `3193d75` T4 run above, `embedroute-q4_k` returned `120 OK / 0 Err` at `1.1 req/s` (`9.0 vec/s`, `p50 7,167.42 ms`) because it silently fell back to `"adapter":"cpu-golden","backend":"cpu","precision":"f32"` when `Q4K` rejected `384 % 256 != 0`. On `main` (post-`22452cc`), GPU fallback emits `tracing::warn!`, `pack_q4_k_matrix_row_major` + `matmul_bias_q4_k.wgsl` zero-pad non-`256` inner dimensions (verified live on `MX450 Vulkan` `bge-small-en-v1.5`: `cosine_similarity=0.9855`, `max_abs_diff=0.0264`, vs. `i4_packed` `0.9826` / `0.0310`), and `PipelineCache` defaults to a per-user cache directory (`miss` -> `hit`, `97,599` bytes persisted).
 - **Colab host notes:** Colab's built-in `node` process binds port `8080` (so EmbedRoute uses `18080`/`18051` in the updated notebook), and `infinity_emb v2` requires `--url-prefix /v1` to serve `/v1/embeddings` instead of returning `404`.
 - **Hugging Face TEI:** `pending capture` (requires a Docker GPU host; Colab has no Docker daemon).
+
+### 4.2 Larger Model & Long-Sequence Sweep (`BAAI/bge-base-en-v1.5`, `768`-dim, Colab Tesla T4)
+
+Captured on `main` @ `0b81f7d` (same Tesla T4 GPU, driver `580.82.07`, CUDA `13.0`, Vulkan API `1.4.312`, `vllm==0.36.0`, `infinity-emb` v2) with **`EMBEDROUTE_MAX_SEQ_LEN=512`** for apples-to-apples sequence length across all three backends (`BATCH_SIZE=8`, `REQUESTS=120`, `CONCURRENCY=8`, all runs `120 OK / 0 Err`). Note: `/healthz` printed the default `EMBEDROUTE_MODEL_NAME` (`bge-small-en-v1.5`) while loading `/content/EmbedRoute/models/bge-base-en-v1.5` (`hidden_size: 768`, `num_hidden_layers: 12`, `418 MB`).
+
+#### Short prompts (`--prompt-repeat 1`)
+
+| Backend | Cold start (s) | OK | Err | req/s | vec/s | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `embedroute-f16_hw` (Vulkan) | **3.67** | 120 | 0 | 54.1 | 433.2 | 143.72 | 176.42 | 185.65 |
+| `embedroute-i8` (Vulkan) | **3.13** | 120 | 0 | 42.9 | 343.4 | 184.37 | 191.67 | 202.82 |
+| `embedroute-f32` (Vulkan) | **2.57** | 120 | 0 | 40.5 | 324.4 | 194.01 | 199.11 | 234.13 |
+| `embedroute-i4` (Vulkan) | **2.56** | 120 | 0 | 41.1 | 328.9 | 192.10 | 195.56 | 232.08 |
+| `embedroute-q4_k` (Vulkan) | **4.18** | 120 | 0 | 9.1 | 73.0 | 875.12 | 888.82 | 892.54 |
+| `infinity` (CUDA/PyTorch) | 39.64 | 120 | 0 | 52.5 | 419.8 | 136.42 | 188.84 | 200.72 |
+| `vllm-embed` (CUDA) | 92.08 | 120 | 0 | **71.1** | **569.1** | **109.77** | **150.70** | **157.40** |
+
+#### Long prompts (`--prompt-repeat 20`, ~256–320 tokens)
+
+| Backend | Cold start (s) | OK | Err | req/s | vec/s | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `embedroute-f16_hw` (Vulkan) | **3.67** | 120 | 0 | 1.8 | 14.5 | 4,370.00 | 4,654.79 | 4,683.44 |
+| `embedroute-i8` (Vulkan) | **3.13** | 120 | 0 | 1.3 | 10.3 | 6,202.78 | 6,389.20 | 6,395.12 |
+| `embedroute-f32` (Vulkan) | **2.57** | 120 | 0 | 1.3 | 10.0 | 6,364.78 | 6,531.37 | 6,539.08 |
+| `embedroute-i4` (Vulkan) | **2.56** | 120 | 0 | 1.3 | 10.1 | 6,329.43 | 6,426.94 | 6,431.50 |
+| `embedroute-q4_k` (Vulkan) | **4.18** | 120 | 0 | 0.4 | 3.4 | 18,994.18 | 19,110.11 | 19,335.03 |
+| `infinity` (CUDA/PyTorch) | 39.64 | 120 | 0 | **5.0** | **39.9** | **1,603.04** | **1,641.25** | **1,648.26** |
+| `vllm-embed` (CUDA) | 92.08 | 120 | 0 | 3.3 | 26.7 | 2,459.22 | 2,498.10 | 2,513.82 |
+
+Honest takeaways from the `768`-dim sweep:
+
+- **Cold start stays `10.8×–36×` faster:** `embedroute-f16_hw` starts in `3.67s` (`i4` in `2.56s`) vs `39.64s` for Infinity and `92.08s` for vLLM.
+- **Short-prompt regime (`bge-base`, `--prompt-repeat 1`):** `embedroute-f16_hw` (`433.2 vec/s`) still edges out Infinity (`419.8 vec/s`, lower p95/p99), while CUDA vLLM leads by `~31%` (`569.1 vec/s`).
+- **Compute-bound long-prompt regime (`bge-base`, `--prompt-repeat 20`):** Infinity (`39.9 vec/s`) and vLLM (`26.7 vec/s`) are `2.75×` and `1.84×` faster than `embedroute-f16_hw` (`14.5 vec/s`). Portable WGSL currently lacks Tensor Core MMA / FlashAttention-2 tiling, so long-sequence `768`-dim GEMM/attention is compute-bound — optimizing `matmul_bias_hw_f16.wgsl` and `matmul_bias_q4_k.wgsl` (which currently uses 1 column/thread without 2D register tiling, hence `73.0` / `3.4 vec/s`) is the top kernel performance priority.
 
 ## 5. Pending Bare-Metal Vendor Captures
 

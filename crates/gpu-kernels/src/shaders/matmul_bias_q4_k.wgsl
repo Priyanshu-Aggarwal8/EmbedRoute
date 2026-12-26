@@ -13,25 +13,35 @@ struct Params {
 
 var<workgroup> a_tile: array<f32, 256>;
 
-fn read_scale_byte(block_word_base: u32, idx: u32) -> u32 {
-    let w = w_q4k[block_word_base + 1u + (idx >> 2u)];
-    return (w >> ((idx & 3u) * 8u)) & 0xffu;
-}
+fn decode_q4k_chunk(
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    dd: vec2<f32>,
+    chunk: u32,
+) -> vec4<f32> {
+    // Straight-line GGML Q4_K 12-byte scale/min unpacking (no unsigned underflow branch,
+    // avoiding FXC /O3 miscompilation on DX12).
+    let shift16 = (chunk & 1u) * 16u;
+    let hi_shift = (chunk & 1u) * 16u;
+    let l0 = (s0 >> shift16) & 0xffu;
+    let l1 = (s0 >> (shift16 + 8u)) & 0xffu;
+    let m0 = (s1 >> shift16) & 0xffu;
+    let m1 = (s1 >> (shift16 + 8u)) & 0xffu;
+    let h0 = (s2 >> hi_shift) & 0xffu;
+    let h1 = (s2 >> (hi_shift + 8u)) & 0xffu;
 
-fn scale_min_k4(block_word_base: u32, dd: vec2<f32>, j: u32) -> vec2<f32> {
-    var sc: u32;
-    var mn: u32;
-    let b_j4 = read_scale_byte(block_word_base, j + 4u);
-    if (j < 4u) {
-        sc = read_scale_byte(block_word_base, j) & 63u;
-        mn = b_j4 & 63u;
-    } else {
-        let b_jm4 = read_scale_byte(block_word_base, j - 4u);
-        let b_j = read_scale_byte(block_word_base, j);
-        sc = (b_j4 & 0x0fu) | ((b_jm4 >> 6u) << 4u);
-        mn = (b_j4 >> 4u) | ((b_j >> 6u) << 4u);
-    }
-    return vec2<f32>(dd.x * f32(sc), dd.y * f32(mn));
+    let is_hi = chunk >= 2u;
+    let sc0 = select(l0 & 63u, (h0 & 0x0fu) | ((l0 >> 6u) << 4u), is_hi);
+    let mn0 = select(m0 & 63u, (h0 >> 4u) | ((m0 >> 6u) << 4u), is_hi);
+    let sc1 = select(l1 & 63u, (h1 & 0x0fu) | ((l1 >> 6u) << 4u), is_hi);
+    let mn1 = select(m1 & 63u, (h1 >> 4u) | ((m1 >> 6u) << 4u), is_hi);
+    return vec4<f32>(
+        dd.x * f32(sc0),
+        dd.y * f32(mn0),
+        dd.x * f32(sc1),
+        dd.y * f32(mn1),
+    );
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -65,10 +75,12 @@ fn main(
         if (is_active) {
             let word_base = (row_block_base + b) * 36u;
             let dd = unpack2x16float(w_q4k[word_base]);
+            let s0 = w_q4k[word_base + 1u];
+            let s1 = w_q4k[word_base + 2u];
+            let s2 = w_q4k[word_base + 3u];
 
             for (var chunk: u32 = 0u; chunk < 4u; chunk = chunk + 1u) {
-                let sm1 = scale_min_k4(word_base, dd, chunk * 2u);
-                let sm2 = scale_min_k4(word_base, dd, chunk * 2u + 1u);
+                let sm = decode_q4k_chunk(s0, s1, s2, dd, chunk);
                 let t_chunk = chunk * 64u;
                 let q_word_base = word_base + 4u + chunk * 8u;
 
@@ -77,8 +89,8 @@ fn main(
                     let t_sub = t_chunk + w_idx * 4u;
                     for (var lane: u32 = 0u; lane < 4u; lane = lane + 1u) {
                         let byte = (q_word >> (lane * 8u)) & 0xffu;
-                        let w_lo = sm1.x * f32(byte & 0x0fu) - sm1.y;
-                        let w_hi = sm2.x * f32(byte >> 4u) - sm2.y;
+                        let w_lo = sm.x * f32(byte & 0x0fu) - sm.y;
+                        let w_hi = sm.z * f32(byte >> 4u) - sm.w;
                         let t_lo = t_sub + lane;
                         acc = acc + a_tile[t_lo] * w_lo + a_tile[t_lo + 32u] * w_hi;
                     }

@@ -63,8 +63,20 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(128);
-    let model_name =
-        std::env::var("EMBEDROUTE_MODEL_NAME").unwrap_or_else(|_| "bge-small-en-v1.5".to_string());
+    let model_name = std::env::var("EMBEDROUTE_MODEL_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            model_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "models")
+                .or_else(|| model_path.file_stem().and_then(|s| s.to_str()))
+                .unwrap_or("embedroute-model")
+                .to_string()
+        });
     let batch_max_size = std::env::var("EMBEDROUTE_BATCH_MAX_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -350,6 +362,22 @@ struct BenchRetrievalArgs {
     rerank: RetrievalRerankStrategy,
     rerank_top_k: usize,
     include_cpu: bool,
+    precisions: Option<Vec<String>>,
+}
+
+fn parse_precisions_list(val: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = val
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if list.is_empty() {
+        return Err(
+            "--precisions requires at least one precision (e.g. f32,f16_hw,i8,i4,q4_k)".to_string(),
+        );
+    }
+    Ok(list)
 }
 
 fn parse_bench_retrieval_args(
@@ -361,6 +389,7 @@ fn parse_bench_retrieval_args(
     let mut rerank = RetrievalRerankStrategy::None;
     let mut rerank_top_k: usize = 20;
     let mut include_cpu = true;
+    let mut precisions: Option<Vec<String>> = None;
 
     while let Some(arg) = iter.next() {
         if let Some(val) = arg.strip_prefix("--rerank=") {
@@ -381,6 +410,13 @@ fn parse_bench_retrieval_args(
             rerank_top_k = val
                 .parse::<usize>()
                 .map_err(|_| format!("invalid --rerank-top-k value '{val}'"))?;
+        } else if let Some(val) = arg.strip_prefix("--precisions=") {
+            precisions = Some(parse_precisions_list(val)?);
+        } else if arg == "--precisions" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "--precisions requires a comma-separated list".to_string())?;
+            precisions = Some(parse_precisions_list(&val)?);
         } else if arg == "--skip-cpu" {
             include_cpu = false;
         } else if arg.starts_with('-') {
@@ -407,6 +443,7 @@ fn parse_bench_retrieval_args(
         rerank,
         rerank_top_k,
         include_cpu,
+        precisions,
     })
 }
 
@@ -431,10 +468,12 @@ fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(
         force_cpu: Some(cfg.force_cpu),
         adapter: None,
     };
-    let precisions = ["f32", "f16", "f16_hw", "i8", "i4"]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let precisions = args.precisions.unwrap_or_else(|| {
+        ["f32", "f16", "f16_hw", "i8", "i4"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    });
     let modes = [
         RetrievalMode::Dense,
         RetrievalMode::Ivf {
@@ -463,7 +502,7 @@ fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(
 
 fn print_usage() {
     println!(
-        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--skip-cpu] | --help]\n\
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--precisions list] [--skip-cpu] | --help]\n\
          Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_API_KEY, EMBEDROUTE_ADMIN_KEY, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4|q4_k)"
     );
 }

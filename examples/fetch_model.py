@@ -6,6 +6,7 @@ import urllib.request
 
 DEFAULT_MODELS = {
     "bge-small": "BAAI/bge-small-en-v1.5",
+    "bge-base": "BAAI/bge-base-en-v1.5",
     "minilm": "sentence-transformers/all-MiniLM-L6-v2",
     "nomic": "nomic-ai/nomic-embed-text-v1.5",
     "bge-reranker": "BAAI/bge-reranker-base",
