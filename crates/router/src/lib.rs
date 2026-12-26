@@ -10,6 +10,8 @@ use embedroute_core::l2_normalize_cpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod colbert_index;
+pub use colbert_index::{ColBertDocEntry, ColBertIndex, content_hash_fnv1a};
 pub mod eval;
 pub use eval::{
     RetrievalCorpus, RetrievalDocument, RetrievalEvalOutput, RetrievalMode,

@@ -3457,3 +3457,101 @@ async fn phase1_security_guards_studio_metrics_body_limit_and_path_traversal() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn tei_aliases_and_decisions_adapter_work_and_respect_auth() {
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        api_key: Some(Arc::from("client-key")),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    // /embed requires auth when api_key is set.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/embed")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"inputs":["hello"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // /embed returns bare float[][]
+    let embed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/embed")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer client-key")
+                .body(Body::from(r#"{"inputs":["gpu shader","billing"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_res.status(), StatusCode::OK);
+    let embed_json: Vec<Vec<f32>> = serde_json::from_slice(
+        &axum::body::to_bytes(embed_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(embed_json.len(), 2);
+    assert!(!embed_json[0].is_empty());
+
+    // /rerank returns [{index, score}]
+    let rerank_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/rerank")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer client-key")
+                .body(Body::from(
+                    r#"{"query":"gpu shader","texts":["reset billing","vulkan shader"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rerank_res.status(), StatusCode::OK);
+    let rerank_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(rerank_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rerank_json.as_array().unwrap().len(), 2);
+    assert!(rerank_json[0].get("score").is_some());
+
+    // /v1/decisions returns {name, matched, score, cache_hit, latency_ms}
+    let dec_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer client-key")
+                .body(Body::from(r#"{"input":"reset billing"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_res.status(), StatusCode::OK);
+    let dec_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(dec_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(dec_json.get("matched").is_some());
+    assert!(dec_json.get("score").is_some());
+}

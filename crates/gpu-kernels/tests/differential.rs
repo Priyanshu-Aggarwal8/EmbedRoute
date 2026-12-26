@@ -2409,7 +2409,7 @@ fn matmul_bias_q4_k_large_and_padded_shapes_match_cpu_golden() {
         &mut enc,
         "q4k",
         &[&params, &ab, &wb, &bb, &cb],
-        [n.div_ceil(64) as u32, m as u32, 1],
+        [n.div_ceil(64) as u32, m.div_ceil(4) as u32, 1],
     );
     ctx.queue.submit(Some(enc.finish()));
     let gpu_out = embedroute_gpu::buffer::readback_f32(&ctx, &cb, m * n).unwrap();

@@ -1,3 +1,4 @@
+use std::io::{BufRead, BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -502,9 +503,199 @@ fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(
 
 fn print_usage() {
     println!(
-        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--precisions list] [--skip-cpu] | --help]\n\
+        "embedroute-server [serve | verify | eval-routes | bench [iters] | bench-matrix [iters] | bench-retrieval [corpus.json] [iters] [--rerank none|cross_encoder|maxsim] [--rerank-top-k N] [--precisions list] [--skip-cpu] | embed-batch --input <in.jsonl> --output <out.jsonl> [--batch-size N] [--text-field text] [--id-field id] [--dimensions D] | --help]\n\
          Environment: EMBEDROUTE_MODEL, EMBEDROUTE_VOCAB, EMBEDROUTE_ROUTES, EMBEDROUTE_ROUTE_STATE_PATH, EMBEDROUTE_API_KEY, EMBEDROUTE_ADMIN_KEY, EMBEDROUTE_PRECISION (f32|f16|f16_hw|i8|i4|q4_k)"
     );
+}
+
+struct EmbedBatchArgs {
+    input: PathBuf,
+    output: PathBuf,
+    batch_size: usize,
+    text_field: String,
+    id_field: String,
+    dimensions: Option<usize>,
+}
+
+fn parse_embed_batch_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<EmbedBatchArgs, String> {
+    let mut iter = args.into_iter();
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut batch_size: usize = 32;
+    let mut text_field = "text".to_string();
+    let mut id_field = "id".to_string();
+    let mut dimensions: Option<usize> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--input" | "-i" => {
+                input =
+                    Some(PathBuf::from(iter.next().ok_or_else(|| {
+                        "--input requires a JSONL path".to_string()
+                    })?));
+            }
+            "--output" | "-o" => {
+                output =
+                    Some(PathBuf::from(iter.next().ok_or_else(|| {
+                        "--output requires a JSONL path".to_string()
+                    })?));
+            }
+            "--batch-size" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--batch-size requires a positive integer".to_string())?;
+                batch_size = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("invalid --batch-size '{raw}'"))?;
+            }
+            "--text-field" => {
+                text_field = iter
+                    .next()
+                    .ok_or_else(|| "--text-field requires a field name".to_string())?;
+            }
+            "--id-field" => {
+                id_field = iter
+                    .next()
+                    .ok_or_else(|| "--id-field requires a field name".to_string())?;
+            }
+            "--dimensions" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--dimensions requires a positive integer".to_string())?;
+                dimensions = Some(
+                    raw.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("invalid --dimensions '{raw}'"))?,
+                );
+            }
+            other => return Err(format!("unknown embed-batch argument '{other}'")),
+        }
+    }
+
+    Ok(EmbedBatchArgs {
+        input: input.ok_or_else(|| "embed-batch requires --input <in.jsonl>".to_string())?,
+        output: output.ok_or_else(|| "embed-batch requires --output <out.jsonl>".to_string())?,
+        batch_size,
+        text_field,
+        id_field,
+        dimensions,
+    })
+}
+
+fn run_embed_batch(cfg: &ServerConfig, args: EmbedBatchArgs) -> Result<(), String> {
+    let spec = ModelEntrySpec {
+        id: cfg.model_name.clone(),
+        model_path: cfg.model_path.clone(),
+        vocab_path: Some(cfg.vocab_path.clone()),
+        config_path: cfg.config_path.clone(),
+        arch: cfg.arch.clone(),
+        precision: Some(cfg.precision.clone()),
+        pooling: cfg.pooling,
+        max_seq_len: Some(cfg.max_seq_len),
+        force_cpu: Some(cfg.force_cpu),
+        adapter: None,
+    };
+    let embedder =
+        embedroute_server::build_embedder_from_spec(Some(cfg), &spec).map_err(|e| e.to_string())?;
+    let model_dim = embedder.dim();
+    let in_file = std::fs::File::open(&args.input)
+        .map_err(|e| format!("failed to open '{}': {e}", args.input.display()))?;
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = std::fs::File::create(&args.output)
+        .map_err(|e| format!("failed to create '{}': {e}", args.output.display()))?;
+    let reader = std::io::BufReader::new(in_file);
+    let mut writer = BufWriter::new(out_file);
+
+    let mut batch_ids: Vec<serde_json::Value> = Vec::with_capacity(args.batch_size);
+    let mut batch_texts: Vec<String> = Vec::with_capacity(args.batch_size);
+    let mut total = 0_usize;
+    let start = Instant::now();
+
+    let flush_batch = |ids: &mut Vec<serde_json::Value>,
+                       texts: &mut Vec<String>,
+                       writer: &mut BufWriter<std::fs::File>,
+                       total: &mut usize|
+     -> Result<(), String> {
+        if texts.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let raw_vecs = embedder.embed_batch(&refs).map_err(|e| e.to_string())?;
+        let vecs = embedroute_server::apply_matryoshka(raw_vecs, args.dimensions, model_dim)?;
+        for (id, emb) in ids.drain(..).zip(vecs) {
+            let line = serde_json::json!({ "id": id, "embedding": emb });
+            serde_json::to_writer(&mut *writer, &line).map_err(|e| e.to_string())?;
+            writer.write_all(b"\n").map_err(|e| e.to_string())?;
+            *total += 1;
+        }
+        texts.clear();
+        writer.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+
+    for (line_no, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| e.to_string())?;
+        let trimmed = if line_no == 0 {
+            line.trim_start_matches('\u{feff}').trim()
+        } else {
+            line.trim()
+        };
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
+        let text = obj
+            .get(&args.text_field)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "missing string field '{}' on line {}",
+                    args.text_field,
+                    line_no + 1
+                )
+            })?
+            .to_string();
+        let id = obj
+            .get(&args.id_field)
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::from(line_no));
+        batch_ids.push(id);
+        batch_texts.push(text);
+        if batch_texts.len() >= args.batch_size {
+            flush_batch(&mut batch_ids, &mut batch_texts, &mut writer, &mut total)?;
+        }
+    }
+    flush_batch(&mut batch_ids, &mut batch_texts, &mut writer, &mut total)?;
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let vec_per_s = if elapsed_s > 0.0 {
+        total as f64 / elapsed_s
+    } else {
+        0.0
+    };
+    tracing::info!(
+        input = %args.input.display(),
+        output = %args.output.display(),
+        records = total,
+        batch_size = args.batch_size,
+        elapsed_s,
+        vec_per_s,
+        "completed streaming embed-batch"
+    );
+    println!(
+        "{{\"records\":{total},\"elapsed_s\":{elapsed_s:.3},\"vec_per_s\":{vec_per_s:.1},\"output\":\"{}\"}}",
+        args.output.display().to_string().replace('\\', "\\\\")
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -581,6 +772,21 @@ async fn main() {
             };
             if let Err(err) = run_bench_retrieval(&cfg, parsed) {
                 tracing::error!(error = %err, "retrieval benchmark failed");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("embed-batch") => {
+            let parsed = match parse_embed_batch_args(args) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::error!(error = %err, "invalid embed-batch arguments");
+                    print_usage();
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = run_embed_batch(&cfg, parsed) {
+                tracing::error!(error = %err, "embed-batch failed");
                 std::process::exit(1);
             }
             return;

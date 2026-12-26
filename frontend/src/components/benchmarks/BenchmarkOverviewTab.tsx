@@ -3,9 +3,10 @@ import { CountUp, MagicBentoCard } from '@/components/motion/ReactBits';
 import { ArrowForwardIcon, PlayIcon } from '@/components/ui/Icons';
 import { Badge, Button } from '@/components/ui/Primitives';
 import {
+  FULL_BEIR_PARITY,
   HEAD_TO_HEAD_T4,
+  HEAD_TO_HEAD_T4_BGE_BASE,
   HEAD_TO_HEAD_T4_META,
-  SCIFACT_500X50_PARITY,
   WEIGHT_FOOTPRINT_POINTS,
 } from '@/data/verifiedBenchmarks';
 
@@ -90,10 +91,10 @@ export function BenchmarkOverviewTab({
             className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            <span>SciFact 500×50</span>
+            <span>Full SciFact</span>
             <Badge tone="neutral">2.27x pack</Badge>
           </div>
-          <div className="mt-2 font-mono text-2xl font-black tabular-nums">0.841</div>
+          <div className="mt-2 font-mono text-2xl font-black tabular-nums">0.735</div>
           <p
             className="mt-1 font-mono text-[11px]"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
@@ -308,13 +309,13 @@ export function BenchmarkOverviewTab({
                 className="font-mono text-[10px] font-bold tracking-widest uppercase"
                 style={{ color: 'var(--md-sys-color-primary)' }}
               >
-                BEIR SCIFACT 500×50 // MX450 DX12
+                FULL BEIR // MX450 VULKAN (SHARED MATRIX)
               </div>
               <h3 className="mt-0.5 text-base font-black tracking-tight">
-                Quantization Retrieval Parity
+                SciFact (5,183×300) &amp; NFCorpus (3,633×323)
               </h3>
             </div>
-            <Badge tone="ok">f16 exact parity</Badge>
+            <Badge tone="ok">5 precisions</Badge>
           </div>
           <div
             className="overflow-x-auto rounded-2xl border"
@@ -323,32 +324,30 @@ export function BenchmarkOverviewTab({
             <table className="w-full border-collapse text-left font-mono text-xs">
               <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
                 <tr>
-                  <th className="px-3.5 py-2.5">Precision</th>
-                  <th className="px-3.5 py-2.5 text-right">Weights</th>
-                  <th className="px-3.5 py-2.5 text-right">Dense R@10</th>
-                  <th className="px-3.5 py-2.5 text-right">NDCG@10</th>
-                  <th className="px-3.5 py-2.5 text-right">Hybrid</th>
+                  <th className="px-3.5 py-2.5 whitespace-nowrap">Corpus</th>
+                  <th className="px-3.5 py-2.5 whitespace-nowrap">Precision</th>
+                  <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Weights</th>
+                  <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Dense NDCG</th>
+                  <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Hybrid NDCG</th>
+                  <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Dense q/s</th>
                 </tr>
               </thead>
               <tbody
                 className="divide-y"
                 style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
               >
-                {SCIFACT_500X50_PARITY.map((row) => (
-                  <tr key={row.precision}>
-                    <td className="px-3.5 py-2.5 font-bold">{row.precision}</td>
-                    <td className="px-3.5 py-2.5 text-right tabular-nums">
+                {FULL_BEIR_PARITY.map((row) => (
+                  <tr key={`${row.dataset}-${row.precision}`}>
+                    <td className="px-3.5 py-2.5 whitespace-nowrap">{row.dataset}</td>
+                    <td className="px-3.5 py-2.5 font-bold whitespace-nowrap">{row.precision}</td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums whitespace-nowrap">
                       {row.weightsMb.toFixed(1)} MB
                     </td>
-                    <td className="px-3.5 py-2.5 text-right tabular-nums">
-                      {row.denseR10.toFixed(3)}
-                    </td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums">{row.denseNdcg10.toFixed(3)}</td>
                     <td className="px-3.5 py-2.5 text-right font-bold tabular-nums">
-                      {row.denseNdcg10.toFixed(3)}
-                    </td>
-                    <td className="px-3.5 py-2.5 text-right tabular-nums">
                       {row.hybridNdcg10.toFixed(3)}
                     </td>
+                    <td className="px-3.5 py-2.5 text-right tabular-nums">{row.denseQps.toFixed(1)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -358,10 +357,74 @@ export function BenchmarkOverviewTab({
             className="font-mono text-[11px]"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            i8_packed cuts resident weights by 48% while matching or beating f32 NDCG@10 (0.850 vs 0.843).
+            i4_packed (55.6 MB, 2.27× smaller) reaches 0.735 hybrid NDCG@10 on full SciFact and 0.358 on NFCorpus.
           </p>
         </MagicBentoCard>
       </div>
+
+      {/* Larger Model (768d, seq=512) Honest T4 Sweep */}
+      <MagicBentoCard className="min-w-0 space-y-4 p-6">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div
+              className="font-mono text-[10px] font-bold tracking-widest uppercase"
+              style={{ color: 'var(--md-sys-color-primary)' }}
+            >
+              TESLA T4 · bge-base-en-v1.5 (768d, seq=512)
+            </div>
+            <h3 className="mt-0.5 text-base font-black tracking-tight">
+              Short vs. Long-Sequence Head-to-Head
+            </h3>
+          </div>
+          <Badge tone="info">120/120 OK</Badge>
+        </div>
+        <div
+          className="overflow-x-auto rounded-2xl border"
+          style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)' }}
+        >
+          <table className="w-full border-collapse text-left font-mono text-xs">
+            <thead style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+              <tr>
+                <th className="px-4 py-2.5 whitespace-nowrap">Backend</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Cold (s)</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Short vec/s</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Short p50</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Long vec/s</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Long p50</th>
+              </tr>
+            </thead>
+            <tbody
+              className="divide-y"
+              style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 35%, transparent)' }}
+            >
+              {HEAD_TO_HEAD_T4_BGE_BASE.map((row) => (
+                <tr
+                  key={row.id}
+                  style={{
+                    backgroundColor:
+                      row.id === 'bb-er-f16_hw'
+                        ? 'color-mix(in srgb, var(--md-sys-color-primary-container) 24%, transparent)'
+                        : undefined,
+                  }}
+                >
+                  <td className="px-4 py-2.5 font-bold whitespace-nowrap">{row.backend}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{row.coldS.toFixed(2)}</td>
+                  <td className="px-4 py-2.5 text-right font-bold tabular-nums">{row.shortVecPerSec.toFixed(1)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{row.shortP50Ms.toFixed(1)} ms</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{row.longVecPerSec.toFixed(1)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{row.longP50Ms.toFixed(0)} ms</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p
+          className="font-mono text-[11px]"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          EmbedRoute edges out Infinity on short 768d prompts (433.2 vs 419.8 vec/s, 10.8× faster cold start). On ~256–320 tok long sequences, CUDA cuBLAS/FlashAttention leads until WGSL adds cooperative-matrix Tensor Core MMA.
+        </p>
+      </MagicBentoCard>
     </div>
   );
 }

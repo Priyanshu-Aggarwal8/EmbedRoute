@@ -279,7 +279,7 @@ pub fn matmul_bias_q4_k_gpu(
         "matmul-bias-q4k",
         wgpu::include_wgsl!("../shaders/matmul_bias_q4_k.wgsl"),
         &[&params_buf, &a_buf, &w_buf, &bias_buf, &c_buf],
-        [n.div_ceil(64), m, 1],
+        [n.div_ceil(64), m.div_ceil(4), 1],
     );
     let data = buffer::readback_f32(ctx, &c_buf, out_len)?;
     Ok(Tensor::new(

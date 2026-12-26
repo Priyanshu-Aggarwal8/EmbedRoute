@@ -44,7 +44,7 @@ impl WeightPrecision {
 
     pub fn matmul_workgroups(self, n: u32, m: u32) -> [u32; 3] {
         match self {
-            WeightPrecision::Q4K => [n.div_ceil(64), m, 1],
+            WeightPrecision::Q4K => [n.div_ceil(64), m.div_ceil(4), 1],
             _ => [n.div_ceil(TILE_SIZE), m.div_ceil(TILE_SIZE), 1],
         }
     }

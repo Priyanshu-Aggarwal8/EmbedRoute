@@ -266,6 +266,211 @@ pub(super) async fn rerank(
     }))
 }
 
+#[derive(Deserialize)]
+pub(super) struct TeiEmbedRequest {
+    inputs: EmbeddingInput,
+    #[serde(default)]
+    #[allow(dead_code)]
+    normalize: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    truncate: Option<bool>,
+}
+
+/// TEI-compatible `POST /embed` alias returning bare `float[][]` vectors.
+pub(super) async fn tei_embed(
+    State(state): State<AppState>,
+    Json(req): Json<TeiEmbedRequest>,
+) -> Result<Json<Vec<Vec<f32>>>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    let inputs = req.inputs.into_vec();
+    if inputs.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "inputs must contain at least one string".to_string(),
+            }),
+        ));
+    }
+    let embedder = state.registry.default_embedder();
+    let model_name = embedder.model_name().to_string();
+    let prec = embedder.precision_kind();
+    let vectors = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            embedder.embed_batch(&refs).map_err(|err| {
+                let msg = err.to_string();
+                let status = if msg.contains("queue is full") {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else if msg.contains("unhealthy") || msg.contains("panicked") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (status, Json(ErrorBody { error: msg }))
+            })
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    })
+    .await?;
+
+    state.tasks.record(
+        "tei_embed",
+        &model_name,
+        prec,
+        200,
+        start.elapsed().as_secs_f64() * 1000.0,
+        format!("items={}", vectors.len()),
+    );
+    Ok(Json(vectors))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TeiRerankRequest {
+    query: String,
+    texts: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    truncate: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TeiRerankItem {
+    index: usize,
+    score: f32,
+}
+
+/// TEI-compatible `POST /rerank` alias returning `[{ index, score }]`.
+pub(super) async fn tei_rerank(
+    State(state): State<AppState>,
+    Json(req): Json<TeiRerankRequest>,
+) -> Result<Json<Vec<TeiRerankItem>>, (StatusCode, Json<ErrorBody>)> {
+    let start = Instant::now();
+    if req.query.trim().is_empty() || req.texts.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "query and texts must be non-empty".to_string(),
+            }),
+        ));
+    }
+    let embedder = state.registry.default_embedder();
+    let model_name = embedder.model_name().to_string();
+    let prec = embedder.precision_kind();
+    let query = req.query;
+    let texts = req.texts;
+    let items = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            let ranked = embedder
+                .rerank_with_strategy(&query, &texts, None, None)
+                .map_err(|err| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody {
+                            error: err.to_string(),
+                        }),
+                    )
+                })?;
+            Ok::<_, (StatusCode, Json<ErrorBody>)>(
+                ranked
+                    .into_iter()
+                    .map(|(index, score)| TeiRerankItem { index, score })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+    })
+    .await?;
+
+    state.tasks.record(
+        "tei_rerank",
+        &model_name,
+        prec,
+        200,
+        start.elapsed().as_secs_f64() * 1000.0,
+        format!("results={}", items.len()),
+    );
+    Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DecisionRequest {
+    input: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct DecisionResponse {
+    name: Option<String>,
+    matched: bool,
+    score: f32,
+    cache_hit: bool,
+    latency_ms: f64,
+}
+
+/// Aurelio `semantic-router`-compatible `POST /v1/decisions` adapter over `/v1/route`.
+pub(super) async fn decisions(
+    State(state): State<AppState>,
+    ext: Option<axum::Extension<TenantId>>,
+    Json(req): Json<DecisionRequest>,
+) -> Result<Json<DecisionResponse>, (StatusCode, Json<ErrorBody>)> {
+    let tenant_id = ext.and_then(|e| e.0.0);
+    let router = state.router.current().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    let input = req.input;
+    let decision = run_guarded(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            router.route_with_tenant_top_k(tenant_id.as_deref(), &input, 0)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: e.to_string(),
+                }),
+            )
+        })
+    })
+    .await?;
+    Ok(Json(DecisionResponse {
+        name: decision.matched.then_some(decision.route),
+        matched: decision.matched,
+        score: decision.score,
+        cache_hit: decision.cache_hit,
+        latency_ms: decision.latency_ms,
+    }))
+}
+
 pub(super) async fn route(
     State(state): State<AppState>,
     ext: Option<axum::Extension<TenantId>>,

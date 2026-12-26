@@ -107,22 +107,6 @@ export const HEAD_TO_HEAD_T4: readonly HeadToHeadT4Row[] = [
   { id: 'infinity', backend: 'Infinity', runtime: 'CUDA/PyTorch (v2 --url-prefix /v1)', isEmbedRoute: false, coldStartS: 15.22, coldStartNote: '34.05s uncached', reqPerSec: 57.7, vecPerSec: 461.9, p50Ms: 128.14, p95Ms: 176.31, p99Ms: 193.55 },
 ];
 
-export interface SciFact500Row {
-  readonly precision: string;
-  readonly weightsMb: number;
-  readonly denseR10: number;
-  readonly denseNdcg10: number;
-  readonly hybridR10: number;
-  readonly hybridNdcg10: number;
-}
-
-export const SCIFACT_500X50_PARITY: readonly SciFact500Row[] = [
-  { precision: 'f32', weightsMb: 126.46, denseR10: 0.87, denseNdcg10: 0.843, hybridR10: 0.95, hybridNdcg10: 0.852 },
-  { precision: 'f16_packed', weightsMb: 85.96, denseR10: 0.87, denseNdcg10: 0.843, hybridR10: 0.95, hybridNdcg10: 0.852 },
-  { precision: 'i8_packed', weightsMb: 65.71, denseR10: 0.89, denseNdcg10: 0.85, hybridR10: 0.95, hybridNdcg10: 0.852 },
-  { precision: 'i4_packed', weightsMb: 55.59, denseR10: 0.89, denseNdcg10: 0.841, hybridR10: 0.95, hybridNdcg10: 0.859 },
-];
-
 export const VERIFIED_DEVICES: readonly VerifiedDeviceProfile[] = [
   {
     id: 'rtx4050',
@@ -374,7 +358,53 @@ export const WEIGHT_FOOTPRINT_POINTS = [
   { precision: 'f16_packed', weightsMb: 85.96, compression: '1.47x', cosine: 1.0 },
   { precision: 'f16_hw', weightsMb: 85.96, compression: '1.47x', cosine: 1.0 },
   { precision: 'i8_packed', weightsMb: 65.71, compression: '1.92x', cosine: 0.99985 },
+  { precision: 'q4_k', weightsMb: 59.38, compression: '2.13x', cosine: 0.98553 },
   { precision: 'i4_packed', weightsMb: 55.59, compression: '2.27x', cosine: 0.98096 },
 ] as const;
 
-export const PRECISION_ORDER = ['cpu_f32', 'f32', 'f16_packed', 'f16_hw', 'i8_packed', 'i4_packed'] as const;
+export const PRECISION_ORDER = ['cpu_f32', 'f32', 'f16_packed', 'f16_hw', 'i8_packed', 'q4_k', 'i4_packed'] as const;
+
+export interface FullBeirParityRow {
+  readonly dataset: string;
+  readonly precision: string;
+  readonly weightsMb: number;
+  readonly denseNdcg10: number;
+  readonly hybridNdcg10: number;
+  readonly hybridMrr: number;
+  readonly denseP50Ms: number;
+  readonly denseQps: number;
+}
+
+export const FULL_BEIR_PARITY: readonly FullBeirParityRow[] = [
+  { dataset: 'SciFact (5,183×300)', precision: 'f32', weightsMb: 126.46, denseNdcg10: 0.671, hybridNdcg10: 0.730, hybridMrr: 0.703, denseP50Ms: 30.36, denseQps: 32.0 },
+  { dataset: 'SciFact (5,183×300)', precision: 'f16_hw', weightsMb: 85.96, denseNdcg10: 0.671, hybridNdcg10: 0.730, hybridMrr: 0.703, denseP50Ms: 30.52, denseQps: 32.1 },
+  { dataset: 'SciFact (5,183×300)', precision: 'i8_packed', weightsMb: 65.71, denseNdcg10: 0.667, hybridNdcg10: 0.729, hybridMrr: 0.704, denseP50Ms: 30.28, denseQps: 32.0 },
+  { dataset: 'SciFact (5,183×300)', precision: 'q4_k', weightsMb: 59.38, denseNdcg10: 0.672, hybridNdcg10: 0.733, hybridMrr: 0.706, denseP50Ms: 30.08, denseQps: 31.6 },
+  { dataset: 'SciFact (5,183×300)', precision: 'i4_packed', weightsMb: 55.59, denseNdcg10: 0.675, hybridNdcg10: 0.735, hybridMrr: 0.704, denseP50Ms: 18.46, denseQps: 52.6 },
+  { dataset: 'NFCorpus (3,633×323)', precision: 'f32', weightsMb: 126.46, denseNdcg10: 0.329, hybridNdcg10: 0.352, hybridMrr: 0.566, denseP50Ms: 17.46, denseQps: 55.0 },
+  { dataset: 'NFCorpus (3,633×323)', precision: 'f16_hw', weightsMb: 85.96, denseNdcg10: 0.329, hybridNdcg10: 0.352, hybridMrr: 0.566, denseP50Ms: 17.09, denseQps: 57.3 },
+  { dataset: 'NFCorpus (3,633×323)', precision: 'i8_packed', weightsMb: 65.71, denseNdcg10: 0.328, hybridNdcg10: 0.351, hybridMrr: 0.565, denseP50Ms: 30.93, denseQps: 32.6 },
+  { dataset: 'NFCorpus (3,633×323)', precision: 'q4_k', weightsMb: 59.38, denseNdcg10: 0.327, hybridNdcg10: 0.352, hybridMrr: 0.566, denseP50Ms: 15.89, denseQps: 52.1 },
+  { dataset: 'NFCorpus (3,633×323)', precision: 'i4_packed', weightsMb: 55.59, denseNdcg10: 0.332, hybridNdcg10: 0.358, hybridMrr: 0.575, denseP50Ms: 30.78, denseQps: 32.4 },
+];
+
+export interface HeadToHeadBgeBaseRow {
+  readonly id: string;
+  readonly backend: string;
+  readonly coldS: number;
+  readonly shortVecPerSec: number;
+  readonly shortP50Ms: number;
+  readonly longVecPerSec: number;
+  readonly longP50Ms: number;
+  readonly isEmbedRoute: boolean;
+}
+
+export const HEAD_TO_HEAD_T4_BGE_BASE: readonly HeadToHeadBgeBaseRow[] = [
+  { id: 'bb-er-f16_hw', backend: 'EmbedRoute (f16_hw, Vulkan)', coldS: 3.67, shortVecPerSec: 433.2, shortP50Ms: 143.72, longVecPerSec: 14.5, longP50Ms: 4370.0, isEmbedRoute: true },
+  { id: 'bb-er-i8', backend: 'EmbedRoute (i8_packed, Vulkan)', coldS: 3.13, shortVecPerSec: 343.4, shortP50Ms: 184.37, longVecPerSec: 10.3, longP50Ms: 6202.78, isEmbedRoute: true },
+  { id: 'bb-er-f32', backend: 'EmbedRoute (f32, Vulkan)', coldS: 2.57, shortVecPerSec: 324.4, shortP50Ms: 194.01, longVecPerSec: 10.0, longP50Ms: 6364.78, isEmbedRoute: true },
+  { id: 'bb-er-i4', backend: 'EmbedRoute (i4_packed, Vulkan)', coldS: 2.56, shortVecPerSec: 328.9, shortP50Ms: 192.10, longVecPerSec: 10.1, longP50Ms: 6329.43, isEmbedRoute: true },
+  { id: 'bb-er-q4k', backend: 'EmbedRoute (q4_k, Vulkan)', coldS: 4.18, shortVecPerSec: 73.0, shortP50Ms: 875.12, longVecPerSec: 3.4, longP50Ms: 18994.18, isEmbedRoute: true },
+  { id: 'bb-inf', backend: 'Infinity (CUDA/PyTorch)', coldS: 39.64, shortVecPerSec: 419.8, shortP50Ms: 136.42, longVecPerSec: 39.9, longP50Ms: 1603.04, isEmbedRoute: false },
+  { id: 'bb-vllm', backend: 'vLLM (CUDA fp16)', coldS: 92.08, shortVecPerSec: 569.1, shortP50Ms: 109.77, longVecPerSec: 26.7, longP50Ms: 2459.22, isEmbedRoute: false },
+];

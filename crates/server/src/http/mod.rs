@@ -3,7 +3,7 @@ mod routes_api;
 mod studio;
 mod vision;
 
-use inference::{chat_completions, embeddings, rerank, route};
+use inference::{chat_completions, decisions, embeddings, rerank, route, tei_embed, tei_rerank};
 pub use routes_api::{
     ReplicateRoutesRequest, ReplicateRoutesResponse, RouteLogQuery, RouteLogResponse,
 };
@@ -468,8 +468,17 @@ pub fn build_http_router(state: AppState) -> Router {
             "/v1/rerank",
             post(rerank).layer(DefaultBodyLimit::max(max_body_bytes)),
         )
+        .route(
+            "/embed",
+            post(tei_embed).layer(DefaultBodyLimit::max(max_body_bytes)),
+        )
+        .route(
+            "/rerank",
+            post(tei_rerank).layer(DefaultBodyLimit::max(max_body_bytes)),
+        )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/route", post(route))
+        .route("/v1/decisions", post(decisions))
         .route("/v1/routes/reload", post(reload_routes))
         .route("/v1/routes/mutate", post(mutate_route))
         .route("/v1/routes/state", get(route_state))
@@ -678,7 +687,8 @@ async fn request_context_middleware(
         }
     }
 
-    if path.starts_with("/v1/") {
+    let is_api_route = path.starts_with("/v1/") || path == "/embed" || path == "/rerank";
+    if is_api_route {
         if let Some(tenant_registry) = &state.runtime.tenants {
             match tenant_registry.authenticate(auth_header.as_deref()) {
                 None => {
@@ -775,8 +785,7 @@ async fn request_context_middleware(
         }
     }
 
-    let is_compute_route =
-        path.starts_with("/v1/") && (!is_studio_route || is_studio_compute_route);
+    let is_compute_route = is_api_route && (!is_studio_route || is_studio_compute_route);
     if is_compute_route
         && let Some(limiter) = &state.runtime.rate_limiter
         && !limiter.allow()

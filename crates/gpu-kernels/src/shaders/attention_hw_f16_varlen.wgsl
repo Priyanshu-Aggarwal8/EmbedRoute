@@ -115,16 +115,29 @@ fn main(
         let tile_l = wg_red[0];
         let alpha = select(exp(running_m - m_new), 0.0, running_m < -1e20);
 
-        for (var d: u32 = tid; d < params.head_dim; d = d + WG_SIZE) {
-            var acc = wg_out[d] * alpha;
-            for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
-                let w = wg_scores[j];
-                if (w > 0.0) {
-                    let v_idx = (tile_start + j) * kv_stride + kv_head_offset + d;
-                    acc = acc + w * v[v_idx];
-                }
+        for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {
+            let chunk_d = min(TILE_D, params.head_dim - d_start);
+            let total_elems = tile_count * chunk_d;
+            for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
+                let tok = idx / chunk_d;
+                let dl = idx % chunk_d;
+                let v_tok = tile_start + tok;
+                wg_kv[tok * STRIDE_D + dl] = f16(v[v_tok * kv_stride + kv_head_offset + d_start + dl]);
             }
-            wg_out[d] = acc;
+            workgroupBarrier();
+
+            if (tid < chunk_d) {
+                let d = d_start + tid;
+                var acc = wg_out[d] * alpha;
+                for (var j: u32 = 0u; j < tile_count; j = j + 1u) {
+                    let w = wg_scores[j];
+                    if (w > 0.0) {
+                        acc = acc + w * f32(wg_kv[j * STRIDE_D + tid]);
+                    }
+                }
+                wg_out[d] = acc;
+            }
+            workgroupBarrier();
         }
 
         running_m = m_new;
