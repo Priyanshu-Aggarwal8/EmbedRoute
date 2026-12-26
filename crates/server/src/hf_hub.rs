@@ -1,22 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
 use crate::http::TaskLog;
-
-static TLS_INIT: OnceLock<()> = OnceLock::new();
-
-// ring compiles cleanly across Windows/Linux/macOS without CMake or NASM.
-#[allow(deprecated)]
-fn ensure_rustls_provider() {
-    TLS_INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -470,7 +460,7 @@ async fn execute_download(
         .await
         .map_err(|e| format!("failed to create {}: {e}", dest_dir.display()))?;
 
-    ensure_rustls_provider();
+    crate::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .user_agent(concat!("EmbedRoute/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))

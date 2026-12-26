@@ -16,14 +16,15 @@ fn resolve_batcher_queue_cap() -> usize {
         .unwrap_or(DEFAULT_BATCHER_QUEUE_CAP)
 }
 
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&'static str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
+struct GpuWorkerConfig<F> {
+    max_batch_items: usize,
+    max_batch_tokens: usize,
+    window: Duration,
+    stats: Arc<AtomicEmbedStats>,
+    healthy: Arc<AtomicBool>,
+    queue_depth: Arc<AtomicUsize>,
+    rx: mpsc::Receiver<BatchJob>,
+    dispatch_fn: F,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -117,16 +118,16 @@ impl TokenBatcher {
         let healthy = Arc::new(AtomicBool::new(true));
         let queue_depth = Arc::new(AtomicUsize::new(0));
         let rejected_total = Arc::new(AtomicU64::new(0));
-        let worker = Self::spawn_gpu_worker(
+        let worker = Self::spawn_gpu_worker(GpuWorkerConfig {
             max_batch_items,
             max_batch_tokens,
             window,
             stats,
-            healthy.clone(),
-            queue_depth.clone(),
+            healthy: healthy.clone(),
+            queue_depth: queue_depth.clone(),
             rx,
             dispatch_fn,
-        );
+        });
         Self {
             tx: Some(tx),
             raw_tx: None,
@@ -189,16 +190,16 @@ impl TokenBatcher {
         let healthy = Arc::new(AtomicBool::new(true));
         let queue_depth = Arc::new(AtomicUsize::new(0));
         let rejected_total = Arc::new(AtomicU64::new(0));
-        let worker = Self::spawn_gpu_worker(
+        let worker = Self::spawn_gpu_worker(GpuWorkerConfig {
             max_batch_items,
             max_batch_tokens,
             window,
             stats,
-            healthy.clone(),
-            queue_depth.clone(),
+            healthy: healthy.clone(),
+            queue_depth: queue_depth.clone(),
             rx,
             dispatch_fn,
-        );
+        });
         let (raw_tx, raw_rx) = mpsc::sync_channel::<RawBatchJob>(cap);
         let gpu_tx = tx.clone();
         let tok_healthy = healthy.clone();
@@ -214,7 +215,7 @@ impl TokenBatcher {
                 let tokens = match encoded {
                     Ok(t) => t,
                     Err(payload) => {
-                        let msg = panic_payload_message(payload);
+                        let msg = crate::panic_payload_message(&*payload, "unknown panic payload");
                         tracing::error!(error = %msg, "pre-tokenization worker panicked");
                         tok_healthy.store(false, Ordering::Release);
                         tok_depth.fetch_sub(1, Ordering::Relaxed);
@@ -255,20 +256,20 @@ impl TokenBatcher {
             .sum::<usize>()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_gpu_worker<F>(
-        max_batch_items: usize,
-        max_batch_tokens: usize,
-        window: Duration,
-        stats: Arc<AtomicEmbedStats>,
-        healthy: Arc<AtomicBool>,
-        queue_depth: Arc<AtomicUsize>,
-        rx: mpsc::Receiver<BatchJob>,
-        dispatch_fn: F,
-    ) -> JoinHandle<()>
+    fn spawn_gpu_worker<F>(cfg: GpuWorkerConfig<F>) -> JoinHandle<()>
     where
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
+        let GpuWorkerConfig {
+            max_batch_items,
+            max_batch_tokens,
+            window,
+            stats,
+            healthy,
+            queue_depth,
+            rx,
+            dispatch_fn,
+        } = cfg;
         let cap = max_batch_items.max(1);
         let tok_cap = max_batch_tokens.max(1);
         thread::spawn(move || {
@@ -348,7 +349,7 @@ impl TokenBatcher {
                 let res = match call_res {
                     Ok(inner) => inner,
                     Err(payload) => {
-                        let msg = panic_payload_message(payload);
+                        let msg = crate::panic_payload_message(&*payload, "unknown panic payload");
                         tracing::error!(error = %msg, "micro-batcher GPU worker panicked");
                         healthy.store(false, Ordering::Release);
                         Err(format!("gpu worker panicked: {msg}"))

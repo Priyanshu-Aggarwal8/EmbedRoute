@@ -1,5 +1,17 @@
 use super::*;
 
+fn embed_err_response(err: impl std::fmt::Display) -> (StatusCode, Json<ErrorBody>) {
+    let msg = err.to_string();
+    let status = if msg.contains("queue is full") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if msg.contains("unhealthy") || msg.contains("panicked") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(ErrorBody { error: msg }))
+}
+
 pub(super) async fn embeddings(
     State(state): State<AppState>,
     Json(req): Json<EmbeddingsRequest>,
@@ -61,17 +73,7 @@ pub(super) async fn embeddings(
         tokio::task::spawn_blocking(move || {
             let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
             let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-            let raw_vectors = embedder.embed_batch(&refs).map_err(|err| {
-                let msg = err.to_string();
-                let status = if msg.contains("queue is full") {
-                    StatusCode::TOO_MANY_REQUESTS
-                } else if msg.contains("unhealthy") || msg.contains("panicked") {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                (status, Json(ErrorBody { error: msg }))
-            })?;
+            let raw_vectors = embedder.embed_batch(&refs).map_err(embed_err_response)?;
             let vectors = apply_matryoshka(raw_vectors, dimensions, model_dim)
                 .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
             let items = vectors
@@ -298,17 +300,7 @@ pub(super) async fn tei_embed(
     let vectors = run_guarded(&state, async move {
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-            embedder.embed_batch(&refs).map_err(|err| {
-                let msg = err.to_string();
-                let status = if msg.contains("queue is full") {
-                    StatusCode::TOO_MANY_REQUESTS
-                } else if msg.contains("unhealthy") || msg.contains("panicked") {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                (status, Json(ErrorBody { error: msg }))
-            })
+            embedder.embed_batch(&refs).map_err(embed_err_response)
         })
         .await
         .map_err(|e| {

@@ -942,6 +942,23 @@ async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::to_value(body).unwrap_or_default())
 }
 
+pub(super) fn validate_model_paths(
+    runtime: &ServerRuntime,
+    model_path: &std::path::Path,
+    vocab_path: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    let map_err = |error: String| (StatusCode::FORBIDDEN, Json(ErrorBody { error }));
+    runtime.validate_model_path(model_path).map_err(map_err)?;
+    if let Some(vp) = vocab_path {
+        runtime.validate_model_path(vp).map_err(map_err)?;
+    }
+    if let Some(cp) = config_path {
+        runtime.validate_model_path(cp).map_err(map_err)?;
+    }
+    Ok(())
+}
+
 async fn load_model(
     State(state): State<AppState>,
     Json(spec): Json<ModelEntrySpec>,
@@ -955,22 +972,12 @@ async fn load_model(
             }),
         ));
     }
-    state
-        .runtime
-        .validate_model_path(&spec.model_path)
-        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    if let Some(vp) = &spec.vocab_path {
-        state
-            .runtime
-            .validate_model_path(vp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
-    if let Some(cp) = &spec.config_path {
-        state
-            .runtime
-            .validate_model_path(cp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
+    validate_model_paths(
+        &state.runtime,
+        &spec.model_path,
+        spec.vocab_path.as_deref(),
+        spec.config_path.as_deref(),
+    )?;
     let base_cfg = state.base_config.clone();
     let registry = state.registry.clone();
     let id_clone = spec.id.clone();

@@ -542,13 +542,7 @@ impl CausalScheduler {
                     }
                 }));
                 if let Err(payload) = run_res {
-                    let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic payload".to_string()
-                    };
+                    let msg = crate::panic_payload_message(&*payload, "unknown panic payload");
                     tracing::error!(error = %msg, "causal scheduler worker panicked");
                     worker_healthy.store(false, Ordering::Release);
                     let err_msg = format!("causal scheduler panicked: {msg}");
@@ -952,13 +946,10 @@ impl BertEmbedder {
                                         );
                                     }
                                     Err(payload) => {
-                                        let msg = payload
-                                            .downcast_ref::<&str>()
-                                            .copied()
-                                            .or_else(|| {
-                                                payload.downcast_ref::<String>().map(String::as_str)
-                                            })
-                                            .unwrap_or("wgpu buffer allocation panicked (likely out of VRAM)");
+                                        let msg = crate::panic_payload_message(
+                                            &*payload,
+                                            "wgpu buffer allocation panicked (likely out of VRAM)",
+                                        );
                                         tracing::warn!(
                                             model = %model_name,
                                             arch = arch,
@@ -1010,13 +1001,10 @@ impl BertEmbedder {
                                         );
                                     }
                                     Err(payload) => {
-                                        let msg = payload
-                                            .downcast_ref::<&str>()
-                                            .copied()
-                                            .or_else(|| {
-                                                payload.downcast_ref::<String>().map(String::as_str)
-                                            })
-                                            .unwrap_or("wgpu buffer allocation panicked (likely out of VRAM)");
+                                        let msg = crate::panic_payload_message(
+                                            &*payload,
+                                            "wgpu buffer allocation panicked (likely out of VRAM)",
+                                        );
                                         tracing::warn!(
                                             model = %model_name,
                                             arch = arch,

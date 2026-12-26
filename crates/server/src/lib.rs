@@ -235,10 +235,27 @@ static REPL_TLS_INIT: OnceLock<()> = OnceLock::new();
 
 // ring compiles cleanly across Windows/Linux/macOS without CMake or NASM.
 #[allow(deprecated)]
-pub fn build_replication_client() -> Result<reqwest::Client, ServerError> {
+pub(crate) fn ensure_rustls_provider() {
     REPL_TLS_INIT.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+pub(crate) fn panic_payload_message(
+    payload: &(dyn std::any::Any + Send),
+    fallback: &str,
+) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        fallback.to_string()
+    }
+}
+
+pub fn build_replication_client() -> Result<reqwest::Client, ServerError> {
+    ensure_rustls_provider();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))

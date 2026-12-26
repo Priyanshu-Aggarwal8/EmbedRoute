@@ -38,22 +38,12 @@ pub(super) async fn studio_bench(
     Json(req): Json<StudioBenchRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     let start = Instant::now();
-    state
-        .runtime
-        .validate_model_path(&req.model_path)
-        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    if let Some(vp) = &req.vocab_path {
-        state
-            .runtime
-            .validate_model_path(vp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
-    if let Some(cp) = &req.config_path {
-        state
-            .runtime
-            .validate_model_path(cp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
+    validate_model_paths(
+        &state.runtime,
+        &req.model_path,
+        req.vocab_path.as_deref(),
+        req.config_path.as_deref(),
+    )?;
     let model_name = req
         .model_path
         .parent()
@@ -175,22 +165,12 @@ pub(super) async fn studio_bench_retrieval(
     Json(req): Json<StudioRetrievalBenchRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     let start = Instant::now();
-    state
-        .runtime
-        .validate_model_path(&req.model_path)
-        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    if let Some(vp) = &req.vocab_path {
-        state
-            .runtime
-            .validate_model_path(vp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
-    if let Some(cp) = &req.config_path {
-        state
-            .runtime
-            .validate_model_path(cp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
+    validate_model_paths(
+        &state.runtime,
+        &req.model_path,
+        req.vocab_path.as_deref(),
+        req.config_path.as_deref(),
+    )?;
     let model_name = req
         .model_path
         .parent()
@@ -520,22 +500,12 @@ pub(super) async fn studio_verify(
     Json(req): Json<StudioVerifyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     let start = Instant::now();
-    state
-        .runtime
-        .validate_model_path(&req.model_path)
-        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    if let Some(vp) = &req.vocab_path {
-        state
-            .runtime
-            .validate_model_path(vp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
-    if let Some(cp) = &req.config_path {
-        state
-            .runtime
-            .validate_model_path(cp)
-            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
-    }
+    validate_model_paths(
+        &state.runtime,
+        &req.model_path,
+        req.vocab_path.as_deref(),
+        req.config_path.as_deref(),
+    )?;
     let precision_str = req.precision.unwrap_or_else(|| "f16".to_string());
     let prompt = req
         .prompt

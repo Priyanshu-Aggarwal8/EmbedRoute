@@ -194,7 +194,6 @@ export const RouteRecordSummarySchema = z.object({
   kind: z.enum(['active', 'tombstone']),
   utterance_count: z.number().nullable().optional(),
 });
-export type RouteRecordSummary = z.infer<typeof RouteRecordSummarySchema>;
 
 export const RouteStateSummarySchema = z.object({
   active_generation: z.number(),
@@ -226,7 +225,6 @@ export const BenchmarkRowSchema = z.object({
   speedup_vs_cpu: z.number().nullable().optional(),
   cosine_similarity: z.number().nullable().optional(),
 });
-export type BenchmarkRow = z.infer<typeof BenchmarkRowSchema>;
 
 export const BenchmarkReportSchema = z.object({
   model: z.string(),
@@ -252,7 +250,6 @@ export const RetrievalQualityMetricsSchema = z.object({
   ndcg_at_10: z.number(),
   mrr: z.number(),
 });
-export type RetrievalQualityMetrics = z.infer<typeof RetrievalQualityMetricsSchema>;
 
 export const RetrievalStageReportSchema = z.object({
   stage: z.string(),
@@ -261,7 +258,6 @@ export const RetrievalStageReportSchema = z.object({
   p50_ms: z.number(),
   p95_ms: z.number(),
 });
-export type RetrievalStageReport = z.infer<typeof RetrievalStageReportSchema>;
 
 export const RetrievalBenchmarkRowSchema = z.object({
   model: z.string(),
@@ -290,7 +286,6 @@ export const RetrievalBenchmarkRowSchema = z.object({
   rerank_top_k: z.number().nullable().optional(),
   stages: z.array(RetrievalStageReportSchema).optional().default([]),
 });
-export type RetrievalBenchmarkRow = z.infer<typeof RetrievalBenchmarkRowSchema>;
 
 export const RetrievalBenchmarkReportSchema = z.object({
   model: z.string(),
@@ -312,7 +307,6 @@ export const GpuAdapterEntrySchema = z.object({
   supports_shader_f16: z.boolean(),
   selector: z.string(),
 });
-export type GpuAdapterEntry = z.infer<typeof GpuAdapterEntrySchema>;
 
 export const NvidiaGpuSampleSchema = z.object({
   index: z.number(),
@@ -331,7 +325,6 @@ export const NvidiaGpuSampleSchema = z.object({
   clock_memory_mhz: z.number().nullable().optional(),
   pstate: z.string().nullable().optional(),
 });
-export type NvidiaGpuSample = z.infer<typeof NvidiaGpuSampleSchema>;
 
 export const NvidiaProcessSampleSchema = z.object({
   pid: z.number(),
@@ -339,7 +332,6 @@ export const NvidiaProcessSampleSchema = z.object({
   used_memory_mb: z.number().nullable().optional(),
   is_self: z.boolean(),
 });
-export type NvidiaProcessSample = z.infer<typeof NvidiaProcessSampleSchema>;
 
 export const NvidiaTelemetrySchema = z.object({
   gpus: z.array(NvidiaGpuSampleSchema),
@@ -418,7 +410,6 @@ export const RouteManifestSchema = z.object({
   threshold: z.number().optional(),
   routes: z.array(RouteManifestEntrySchema).optional().default([]),
 });
-export type RouteManifest = z.infer<typeof RouteManifestSchema>;
 
 export const SseChunkSchema = z.object({
   choices: z

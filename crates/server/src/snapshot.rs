@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::Duration;
 
 use embedroute_router::{RouterError, StateSnapshotBackend};
@@ -5,6 +6,49 @@ use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 
 use crate::build_replication_client;
+
+fn read_snapshot_bearer() -> Option<String> {
+    std::env::var("EMBEDROUTE_SNAPSHOT_BEARER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_snapshot_timeout() -> Duration {
+    let ms = std::env::var("EMBEDROUTE_SNAPSHOT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(15_000);
+    Duration::from_millis(ms)
+}
+
+fn apply_bearer(mut req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
+    if let Some(tok) = token {
+        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    req
+}
+
+fn run_snapshot_http<T, F, Fut>(thread_label: &'static str, op: F) -> Result<T, RouterError>
+where
+    T: Send + 'static,
+    F: FnOnce(reqwest::Client) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let client =
+        build_replication_client().map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(op(client))
+    })
+    .join()
+    .map_err(|_| RouterError::Io(std::io::Error::other(format!("{thread_label} panicked"))))?
+    .map_err(|e| RouterError::Io(std::io::Error::other(e)))
+}
 
 #[derive(Clone)]
 pub struct HttpSnapshotBackend {
@@ -19,19 +63,10 @@ impl HttpSnapshotBackend {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())?;
-        let bearer_token = std::env::var("EMBEDROUTE_SNAPSHOT_BEARER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let timeout_ms = std::env::var("EMBEDROUTE_SNAPSHOT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(15_000);
         Some(Self::new(
             url,
-            bearer_token,
-            Duration::from_millis(timeout_ms),
+            read_snapshot_bearer(),
+            read_snapshot_timeout(),
         ))
     }
 
@@ -46,77 +81,48 @@ impl HttpSnapshotBackend {
 
 impl StateSnapshotBackend for HttpSnapshotBackend {
     fn load(&self) -> Result<Option<Vec<u8>>, RouterError> {
-        let client =
-            build_replication_client().map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
         let url = self.url.clone();
         let token = self.bearer_token.clone();
         let timeout = self.timeout;
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let mut req = client.get(&url).timeout(timeout);
-                if let Some(tok) = token {
-                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("snapshot GET failed: {e}"))?;
-                if resp.status() == StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                if !resp.status().is_success() {
-                    return Err(format!("snapshot GET returned {}", resp.status()));
-                }
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("snapshot GET body failed: {e}"))?;
-                Ok(Some(bytes.to_vec()))
-            })
+        run_snapshot_http("snapshot http thread", move |client| async move {
+            let resp = apply_bearer(client.get(&url).timeout(timeout), token.as_deref())
+                .send()
+                .await
+                .map_err(|e| format!("snapshot GET failed: {e}"))?;
+            if resp.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                return Err(format!("snapshot GET returned {}", resp.status()));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("snapshot GET body failed: {e}"))?;
+            Ok(Some(bytes.to_vec()))
         })
-        .join()
-        .map_err(|_| RouterError::Io(std::io::Error::other("snapshot http thread panicked")))?
-        .map_err(|e| RouterError::Io(std::io::Error::other(e)))
     }
 
     fn store(&self, bytes: &[u8]) -> Result<(), RouterError> {
-        let client =
-            build_replication_client().map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
         let url = self.url.clone();
         let token = self.bearer_token.clone();
         let timeout = self.timeout;
         let payload = bytes.to_vec();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let mut req = client
-                    .put(&url)
-                    .timeout(timeout)
-                    .header(CONTENT_TYPE, "application/octet-stream")
-                    .body(payload);
-                if let Some(tok) = token {
-                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("snapshot PUT failed: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("snapshot PUT returned {}", resp.status()));
-                }
-                Ok(())
-            })
+        run_snapshot_http("snapshot http thread", move |client| async move {
+            let req = client
+                .put(&url)
+                .timeout(timeout)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(payload);
+            let resp = apply_bearer(req, token.as_deref())
+                .send()
+                .await
+                .map_err(|e| format!("snapshot PUT failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("snapshot PUT returned {}", resp.status()));
+            }
+            Ok(())
         })
-        .join()
-        .map_err(|_| RouterError::Io(std::io::Error::other("snapshot http thread panicked")))?
-        .map_err(|e| RouterError::Io(std::io::Error::other(e)))
     }
 }
 
@@ -201,20 +207,11 @@ impl EtcdSnapshotBackend {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/embedroute/routes.state.json".to_string());
-        let bearer_token = std::env::var("EMBEDROUTE_SNAPSHOT_BEARER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let timeout_ms = std::env::var("EMBEDROUTE_SNAPSHOT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(15_000);
         Some(Self::new(
             endpoint,
             key,
-            bearer_token,
-            Duration::from_millis(timeout_ms),
+            read_snapshot_bearer(),
+            read_snapshot_timeout(),
         ))
     }
 
@@ -235,91 +232,63 @@ impl EtcdSnapshotBackend {
 
 impl StateSnapshotBackend for EtcdSnapshotBackend {
     fn load(&self) -> Result<Option<Vec<u8>>, RouterError> {
-        let client =
-            build_replication_client().map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
         let url = format!("{}/v3/kv/range", self.endpoint);
         let key_b64 = b64_encode(self.key.as_bytes());
         let token = self.bearer_token.clone();
         let timeout = self.timeout;
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let mut req = client
-                    .post(&url)
-                    .timeout(timeout)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(serde_json::json!({ "key": key_b64 }).to_string());
-                if let Some(tok) = token {
-                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("etcd range failed: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("etcd range returned {}", resp.status()));
-                }
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("etcd range body failed: {e}"))?;
-                let json: serde_json::Value = serde_json::from_slice(&body)
-                    .map_err(|e| format!("etcd range JSON failed: {e}"))?;
-                let Some(val_b64) = json
-                    .get("kvs")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|kv| kv.get("value"))
-                    .and_then(|v| v.as_str())
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(b64_decode(val_b64)?))
-            })
+        run_snapshot_http("snapshot etcd thread", move |client| async move {
+            let req = client
+                .post(&url)
+                .timeout(timeout)
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({ "key": key_b64 }).to_string());
+            let resp = apply_bearer(req, token.as_deref())
+                .send()
+                .await
+                .map_err(|e| format!("etcd range failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("etcd range returned {}", resp.status()));
+            }
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("etcd range body failed: {e}"))?;
+            let json: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|e| format!("etcd range JSON failed: {e}"))?;
+            let Some(val_b64) = json
+                .get("kvs")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|kv| kv.get("value"))
+                .and_then(|v| v.as_str())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(b64_decode(val_b64)?))
         })
-        .join()
-        .map_err(|_| RouterError::Io(std::io::Error::other("snapshot etcd thread panicked")))?
-        .map_err(|e| RouterError::Io(std::io::Error::other(e)))
     }
 
     fn store(&self, bytes: &[u8]) -> Result<(), RouterError> {
-        let client =
-            build_replication_client().map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
         let url = format!("{}/v3/kv/put", self.endpoint);
         let key_b64 = b64_encode(self.key.as_bytes());
         let val_b64 = b64_encode(bytes);
         let token = self.bearer_token.clone();
         let timeout = self.timeout;
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let mut req = client
-                    .post(&url)
-                    .timeout(timeout)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(serde_json::json!({ "key": key_b64, "value": val_b64 }).to_string());
-                if let Some(tok) = token {
-                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("etcd put failed: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("etcd put returned {}", resp.status()));
-                }
-                Ok(())
-            })
+        run_snapshot_http("snapshot etcd thread", move |client| async move {
+            let req = client
+                .post(&url)
+                .timeout(timeout)
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({ "key": key_b64, "value": val_b64 }).to_string());
+            let resp = apply_bearer(req, token.as_deref())
+                .send()
+                .await
+                .map_err(|e| format!("etcd put failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("etcd put returned {}", resp.status()));
+            }
+            Ok(())
         })
-        .join()
-        .map_err(|_| RouterError::Io(std::io::Error::other("snapshot etcd thread panicked")))?
-        .map_err(|e| RouterError::Io(std::io::Error::other(e)))
     }
 }
 
@@ -338,19 +307,10 @@ pub fn snapshot_backend_from_env() -> Option<Box<dyn StateSnapshotBackend>> {
     if let Ok(s3_url) = std::env::var("EMBEDROUTE_SNAPSHOT_S3_URL")
         && !s3_url.trim().is_empty()
     {
-        let token = std::env::var("EMBEDROUTE_SNAPSHOT_BEARER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let timeout_ms = std::env::var("EMBEDROUTE_SNAPSHOT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(15_000);
         return Some(Box::new(HttpSnapshotBackend::new(
             s3_url.trim().to_string(),
-            token,
-            Duration::from_millis(timeout_ms),
+            read_snapshot_bearer(),
+            read_snapshot_timeout(),
         )));
     }
     HttpSnapshotBackend::from_env().map(|b| Box::new(b) as Box<dyn StateSnapshotBackend>)

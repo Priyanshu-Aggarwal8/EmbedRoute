@@ -169,7 +169,7 @@ function SidebarContent({
                 <span style={{ color: 'var(--md-sys-color-primary)' }}>Route</span>
               </span>
               <Badge tone="ok" className="shrink-0 px-1.5 py-0 text-[9.5px]">
-                v7.0
+                v7.2.1
               </Badge>
             </Link>
             {canCollapse && (
@@ -704,7 +704,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
             >
               <span className="flex items-center gap-2">
                 <span className="font-bold" style={{ color: 'var(--md-sys-color-primary)' }}>
-                  EMBEDROUTE v7.0
+                  EMBEDROUTE v7.2.1
                 </span>
                 <span className="opacity-50">//</span>
                 <span>SPIR-V · METAL · DX12 · ZERO CUDA</span>

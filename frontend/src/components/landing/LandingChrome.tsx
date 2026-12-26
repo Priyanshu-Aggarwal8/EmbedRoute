@@ -334,14 +334,14 @@ export function LandingNotchedFooter({
                   </Link>
                 </Magnet>
                 <Link
-                  to="/pipeline"
+                  to="/benchmarks"
                   style={{
                     borderColor: 'var(--md-sys-color-outline-variant)',
                     color: 'var(--md-sys-color-on-surface)',
                   }}
                   className="inline-flex min-h-11 items-center rounded-full border px-5 py-2.5 font-mono text-xs font-semibold tracking-wider uppercase"
                 >
-                  Open Pipeline Studio
+                  Explore Benchmarks
                 </Link>
               </div>
             </div>
@@ -377,7 +377,7 @@ export function LandingNotchedFooter({
         className="mt-4 flex w-full flex-wrap items-center justify-between gap-2 px-2 font-mono text-[11px]"
         style={{ color: 'var(--md-sys-color-on-primary-container)' }}
       >
-        <span>EMBEDROUTE v7.0 // OPEN-SOURCE RUST + WGPU</span>
+        <span>EMBEDROUTE v7.2.1 // OPEN-SOURCE RUST + WGPU</span>
         <span>SPIR-V · METAL · DX12</span>
       </div>
     </footer>
