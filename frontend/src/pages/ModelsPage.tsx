@@ -143,16 +143,16 @@ export function ModelsPage() {
         }
       />
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
-        <MagicBentoCard className="p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">Configure & Quantize Checkpoint</h2>
+      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
+        <MagicBentoCard className="min-w-0 p-6">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Configure &amp; Quantize Checkpoint</h2>
             <Button size="sm" variant="outlined" onClick={() => void refreshAll()}>
               Scan Disk
             </Button>
           </div>
 
-          <div className="space-y-4">
+          <div className="space-y-5">
             <div>
               <label
                 htmlFor="disk-checkpoint-select"
@@ -165,7 +165,7 @@ export function ModelsPage() {
                 id="disk-checkpoint-select"
                 value={selectedModelPath}
                 onChange={(e) => handleSelectDisk(e.target.value)}
-                className="m3-input px-3 py-2 font-mono text-xs"
+                className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
               >
                 {textModelsOnDisk.length === 0 ? (
                   <option value="">No local text checkpoints found</option>
@@ -201,7 +201,7 @@ export function ModelsPage() {
                 value={selectedModelPath}
                 onChange={(e) => setSelectedModelPath(e.target.value)}
                 placeholder="D:\EmbedRoute\models\...\model.safetensors"
-                className="m3-input px-3 py-2 font-mono text-xs"
+                className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
               />
             </div>
 
@@ -219,7 +219,7 @@ export function ModelsPage() {
                   value={modelAlias}
                   onChange={(e) => setModelAlias(e.target.value)}
                   placeholder="bge-small-f16"
-                  className="m3-input px-3 py-2 font-mono text-xs"
+                  className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
                 />
               </div>
               <div>
@@ -249,7 +249,7 @@ export function ModelsPage() {
               >
                 Target Quantization / Storage Precision
               </div>
-              <PrecisionPicker value={quant} onChange={setQuant} />
+              <PrecisionPicker value={quant} onChange={setQuant} compact />
               <div
                 className="mt-3 rounded-xl p-3"
                 style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
@@ -266,8 +266,8 @@ export function ModelsPage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2.5 pt-2">
-              <Magnet strength={0.12} className="min-w-[10.5rem] flex-1">
+            <div className="flex flex-wrap gap-3 pt-1">
+              <Magnet strength={0.12} className="min-w-[11rem] flex-1">
                 <Button
                   variant="primary"
                   onClick={handleLoadAndQuantize}
@@ -278,7 +278,7 @@ export function ModelsPage() {
                   <span>{loadingModel ? 'Quantizing & Loading...' : 'Quantize & Load'}</span>
                 </Button>
               </Magnet>
-              <Button variant="tonal" onClick={handleVerify} disabled={verifying} className="min-w-[10.5rem] flex-1">
+              <Button variant="tonal" onClick={handleVerify} disabled={verifying} className="min-w-[11rem] flex-1">
                 {verifying ? <M3CircularProgress /> : <VerifyIcon className="h-4 w-4" />}
                 <span>{verifying ? 'Verifying Parity...' : 'Verify GPU Parity'}</span>
               </Button>
@@ -342,8 +342,8 @@ export function ModelsPage() {
           )}
         </MagicBentoCard>
 
-        <MagicBentoCard className="p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <MagicBentoCard className="min-w-0 p-6">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ModelsIcon className="h-4 w-4" style={{ color: 'var(--md-sys-color-primary)' }} />
               <h2 className="text-sm font-semibold">Loaded GPU Registry</h2>

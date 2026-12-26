@@ -156,8 +156,8 @@ export function OpsPage() {
         </MagicBentoCard>
       </section>
 
-      <MagicBentoCard className="p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <MagicBentoCard className="p-6">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <ClusterIcon className="h-5 w-5" style={{ color: 'var(--md-sys-color-primary)' }} />
             <h2 className="text-sm font-semibold">Upstream vLLM Gateway Circuit Breakers</h2>

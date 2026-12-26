@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { createImageEmbedding, loadVisionModel } from '@/api/client';
-import { MagicBentoCard, Magnet, TiltedCard } from '@/components/motion/ReactBits';
+import { MagicBentoCard, Magnet } from '@/components/motion/ReactBits';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { ImageUploadIcon, VisionIcon } from '@/components/ui/Icons';
+import { CloseIcon, ImageUploadIcon, VisionIcon } from '@/components/ui/Icons';
 import {
   Badge,
   Button,
@@ -34,10 +34,21 @@ export function VisionPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [loadingModel, setLoadingModel] = useState(false);
   const [embedding, setEmbedding] = useState(false);
   const [output, setOutput] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedFile) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(selectedFile);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [selectedFile]);
 
   const handleLoadVision = async () => {
     if (!visionModelPath.trim()) {
@@ -126,23 +137,25 @@ export function VisionPage() {
   };
 
   return (
-    <div>
+    <div className="min-w-0">
       <PageHeader
         eyebrow="Multimodal Encoders"
-        title="Vision Lab (ViT / CLIP / SigLIP)"
-        description="Load vision SafeTensors checkpoints, inspect RGB tensor normalization, and compute image embeddings."
+        title="Vision Lab"
+        description="Load ViT, CLIP, or SigLIP SafeTensors checkpoints, inspect RGB tensor normalization, and compute image embeddings."
         actions={
           <Link to="/hub">
-            <Button variant="tonal">Download Vision Presets</Button>
+            <Button variant="tonal">Browse Vision Presets</Button>
           </Link>
         }
       />
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <MagicBentoCard className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
+      <div className="grid items-start gap-6 lg:grid-cols-2">
+        <MagicBentoCard className="min-w-0 space-y-5 p-6">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">1. Load Vision Checkpoint</h2>
-            <Badge>{visionModels.length} loaded</Badge>
+            <Badge tone={visionModels.length > 0 ? 'ok' : 'neutral'}>
+              {visionModels.length} loaded
+            </Badge>
           </div>
 
           {visionCheckpoints.length > 0 && (
@@ -152,7 +165,7 @@ export function VisionPage() {
                 className="mb-1.5 block text-xs font-medium"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
-                Discovered Vision Checkpoints (models/)
+                Discovered Checkpoints (models/)
               </label>
               <select
                 id="vision-disk-select"
@@ -163,7 +176,7 @@ export function VisionPage() {
                   const found = visionCheckpoints.find((m) => m.model_path === path);
                   if (found) setVisionModelId(found.name);
                 }}
-                className="m3-input px-3 py-2 font-mono text-xs"
+                className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
               >
                 {visionCheckpoints.map((m) => (
                   <option key={m.model_path} value={m.model_path}>
@@ -174,61 +187,70 @@ export function VisionPage() {
             </div>
           )}
 
-          <div>
-            <label
-              htmlFor="vision-path-input"
-              className="mb-1.5 block text-xs font-medium"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
-              Vision Model File (.safetensors + sibling config.json)
-            </label>
-            <input
-              id="vision-path-input"
-              value={visionModelPath}
-              onChange={(e) => setVisionModelPath(e.target.value)}
-              placeholder="models\vit-base-patch16-224\model.safetensors"
-              className="m3-input px-3 py-2 font-mono text-xs"
-            />
-          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_12rem]">
+            <div>
+              <label
+                htmlFor="vision-path-input"
+                className="mb-1.5 block text-xs font-medium"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                Model File (.safetensors)
+              </label>
+              <input
+                id="vision-path-input"
+                value={visionModelPath}
+                onChange={(e) => setVisionModelPath(e.target.value)}
+                placeholder="models/vit-base-patch16-224/model.safetensors"
+                className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
+              />
+            </div>
 
-          <div>
-            <label
-              htmlFor="vision-id-input"
-              className="mb-1.5 block text-xs font-medium"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
-              Vision Model ID
-            </label>
-            <input
-              id="vision-id-input"
-              value={visionModelId}
-              onChange={(e) => setVisionModelId(e.target.value)}
-              className="m3-input px-3 py-2 font-mono text-xs"
-            />
+            <div>
+              <label
+                htmlFor="vision-id-input"
+                className="mb-1.5 block text-xs font-medium"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                Registry ID
+              </label>
+              <input
+                id="vision-id-input"
+                value={visionModelId}
+                onChange={(e) => setVisionModelId(e.target.value)}
+                className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
+              />
+            </div>
           </div>
 
           <div>
             <div
-              className="mb-1.5 text-xs font-medium"
+              className="mb-2 text-xs font-medium"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Precision
+              Target Precision
             </div>
-            <PrecisionPicker value={quant} onChange={setQuant} />
+            <PrecisionPicker value={quant} onChange={setQuant} compact />
           </div>
 
-          <Button variant="primary" className="w-full" onClick={handleLoadVision} disabled={loadingModel}>
-            {loadingModel ? <M3CircularProgress /> : <VisionIcon className="h-4 w-4" />}
-            <span>{loadingModel ? 'Loading Vision Model...' : 'Load Vision Model'}</span>
-          </Button>
+          <div className="pt-1">
+            <Button
+              variant="primary"
+              className="w-full"
+              onClick={handleLoadVision}
+              disabled={loadingModel}
+            >
+              {loadingModel ? <M3CircularProgress /> : <VisionIcon className="h-4 w-4" />}
+              <span>{loadingModel ? 'Loading Vision Model...' : 'Load Vision Model'}</span>
+            </Button>
+          </div>
 
           {visionModels.length > 0 && (
             <div
-              className="space-y-2 border-t pt-3"
-              style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+              className="space-y-2.5 border-t pt-4"
+              style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent)' }}
             >
               <div
-                className="text-xs font-medium"
+                className="font-mono text-[10.5px] font-semibold tracking-wider uppercase"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
                 Active Vision Registry
@@ -237,14 +259,14 @@ export function VisionPage() {
                 <div
                   key={vm.id}
                   style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl p-3 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs"
                 >
                   <span className="font-mono font-semibold">{vm.id}</span>
                   <div className="flex flex-wrap gap-1.5">
                     <Badge>{vm.arch}</Badge>
                     <Badge tone="warn">{vm.precision}</Badge>
                     <Badge>
-                      {vm.image_size}x{vm.image_size} · {vm.output_dim}d
+                      {vm.image_size}×{vm.image_size} · {vm.output_dim}d
                     </Badge>
                   </div>
                 </div>
@@ -253,8 +275,20 @@ export function VisionPage() {
           )}
         </MagicBentoCard>
 
-        <TiltedCard className="space-y-4 p-5" maxTilt={4}>
-          <h2 className="text-sm font-semibold">2. Compute Image Embedding</h2>
+        <MagicBentoCard className="min-w-0 space-y-5 p-6">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">2. Compute Image Embedding</h2>
+            {selectedFile && (
+              <Button
+                size="sm"
+                variant="text"
+                onClick={() => setSelectedFile(null)}
+              >
+                <CloseIcon className="h-3.5 w-3.5" />
+                Clear
+              </Button>
+            )}
+          </div>
 
           <div
             onDragOver={(e) => {
@@ -272,10 +306,10 @@ export function VisionPage() {
               backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
               borderColor: dragOver
                 ? 'var(--md-sys-color-primary)'
-                : 'var(--md-sys-color-outline-variant)',
+                : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 70%, transparent)',
             }}
             className={cn(
-              'flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-5 text-center transition-colors',
+              'flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 text-center transition-colors',
               dragOver && 'opacity-90',
             )}
           >
@@ -287,53 +321,74 @@ export function VisionPage() {
               className="visually-hidden"
               onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
             />
-            <ImageUploadIcon className="mb-2 h-6 w-6" style={{ color: 'var(--md-sys-color-primary)' }} />
-            <div className="text-xs font-medium">
-              {selectedFile ? selectedFile.name : 'Drop PNG / JPG / WebP image here'}
+            {previewUrl ? (
+              <img
+                src={previewUrl}
+                alt={selectedFile?.name ?? 'Selected image preview'}
+                className="mb-3 h-28 w-28 rounded-2xl object-cover shadow-sm"
+              />
+            ) : (
+              <ImageUploadIcon
+                className="mb-2.5 h-7 w-7"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+              />
+            )}
+            <div className="text-xs font-semibold">
+              {selectedFile ? selectedFile.name : 'Drop PNG, JPG, or WebP image here'}
             </div>
-            <p className="mt-1 text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-              Or run directly with a synthetic test gradient if no file is attached.
-            </p>
-            <Button
-              size="sm"
-              variant="outlined"
-              className="mt-3"
-              onClick={() => fileInputRef.current?.click()}
+            <p
+              className="mt-1 text-[11px]"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              Choose Image File
-            </Button>
+              Leave empty to run with a synthetic test gradient.
+            </p>
+            <div className="mt-4">
+              <Button
+                size="sm"
+                variant="outlined"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                Choose Image File
+              </Button>
+            </div>
           </div>
 
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-            <canvas
-              ref={canvasRef}
-              width={224}
-              height={224}
-              style={{
-                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
-                borderColor: 'var(--md-sys-color-outline-variant)',
-              }}
-              className="h-24 w-24 shrink-0 rounded-2xl border object-contain"
-            />
-            <div className="flex-1 space-y-2.5 text-xs" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-              <p>
-                Resizes image client-side and sends normalized{' '}
-                <code className="font-mono">CHW [-1, 1]</code> floats to{' '}
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <canvas
+                ref={canvasRef}
+                width={224}
+                height={224}
+                style={{
+                  backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                  borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
+                }}
+                className="h-16 w-16 shrink-0 rounded-xl border object-contain"
+              />
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                Normalized client-side to <code className="font-mono">CHW [-1, 1]</code> and sent to{' '}
                 <code className="font-mono">POST /v1/embeddings/image</code>.
               </p>
-              <Magnet strength={0.14}>
-                <Button variant="primary" onClick={handleEmbedImage} disabled={embedding}>
-                  {embedding ? <M3CircularProgress /> : <ImageUploadIcon className="h-4 w-4" />}
-                  <span>{embedding ? 'Embedding...' : 'Run Image Embedding'}</span>
-                </Button>
-              </Magnet>
             </div>
+
+            <Magnet strength={0.14} className="shrink-0">
+              <Button variant="primary" onClick={handleEmbedImage} disabled={embedding}>
+                {embedding ? <M3CircularProgress /> : <ImageUploadIcon className="h-4 w-4" />}
+                <span>{embedding ? 'Embedding...' : 'Embed Image'}</span>
+              </Button>
+            </Magnet>
           </div>
 
           {output ? (
             <pre
-              className="overflow-x-auto rounded-xl p-3 font-mono text-xs"
-              style={{ backgroundColor: 'var(--md-sys-color-surface-container-lowest)' }}
+              className="overflow-x-auto rounded-xl border p-4 font-mono text-xs leading-relaxed"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)',
+              }}
             >
               {output}
             </pre>
@@ -341,10 +396,10 @@ export function VisionPage() {
             <EmptyState
               icon={VisionIcon}
               title="Awaiting Vision Inference"
-              description="Load vit-base or siglip-base on the left, then embed an image or synthetic gradient."
+              description="Load a vision checkpoint on the left, then embed an image or test gradient."
             />
           )}
-        </TiltedCard>
+        </MagicBentoCard>
       </div>
     </div>
   );

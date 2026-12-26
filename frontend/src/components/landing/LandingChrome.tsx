@@ -11,13 +11,12 @@ import type { ThemeMode } from '@/theme/m3Theme';
 
 const OVERLAY_LINKS: readonly { readonly label: string; readonly to: string; readonly tag: string }[] = [
   { label: 'SHOWCASE', to: '/', tag: '00' },
-  { label: 'CONSOLE', to: '/dashboard', tag: '01' },
-  { label: 'PIPELINE STUDIO', to: '/pipeline', tag: '02' },
-  { label: 'MODEL HUB', to: '/hub', tag: '03' },
-  { label: 'QUANTIZATION', to: '/models', tag: '04' },
-  { label: 'VISION LAB', to: '/vision', tag: '05' },
-  { label: 'BENCHMARKS', to: '/benchmarks', tag: '06' },
-  { label: 'GATEWAY & HA', to: '/ops', tag: '07' },
+  { label: 'PIPELINE STUDIO', to: '/pipeline', tag: '01' },
+  { label: 'MODEL HUB', to: '/hub', tag: '02' },
+  { label: 'QUANTIZATION', to: '/models', tag: '03' },
+  { label: 'VISION LAB', to: '/vision', tag: '04' },
+  { label: 'BENCHMARKS', to: '/benchmarks', tag: '05' },
+  { label: 'GATEWAY & HA', to: '/ops', tag: '06' },
 ];
 
 export function LandingTopBar({
@@ -106,7 +105,7 @@ export function LandingTopBar({
 
           <Magnet strength={0.18}>
             <Link
-              to="/dashboard"
+              to="/pipeline"
               style={{
                 backgroundColor: 'var(--md-sys-color-primary)',
                 color: 'var(--md-sys-color-on-primary)',
@@ -287,7 +286,7 @@ export function LandingNotchedFooter({
               </div>
               <ul className="space-y-1.5 text-sm font-bold tracking-tight uppercase">
                 <li>
-                  <Link to="/dashboard" className="hover:underline">Console Overview</Link>
+                  <Link to="/pipeline" className="hover:underline">Pipeline Studio</Link>
                 </li>
                 <li>
                   <Link to="/hub" className="hover:underline">Model Hub</Link>
@@ -323,7 +322,7 @@ export function LandingNotchedFooter({
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                 <Magnet>
                   <Link
-                    to="/dashboard"
+                    to="/pipeline"
                     style={{
                       backgroundColor: 'var(--md-sys-color-primary)',
                       color: 'var(--md-sys-color-on-primary)',

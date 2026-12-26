@@ -319,13 +319,18 @@ export function precisionVramRatio(p: PrecisionChoice): number {
 export function PrecisionPicker({
   value,
   onChange,
+  compact = false,
 }: {
   readonly value: PrecisionChoice;
   readonly onChange: (p: PrecisionChoice) => void;
+  readonly compact?: boolean;
 }) {
   return (
     <div
-      className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-6"
+      className={cn(
+        'grid gap-2',
+        compact ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-6',
+      )}
       role="radiogroup"
       aria-label="Target weight precision"
     >
@@ -349,11 +354,11 @@ export function PrecisionPicker({
                 ? 'var(--md-sys-color-primary)'
                 : 'color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent)',
             }}
-            className="m3-interactive chamfer-corner-sm min-h-12 cursor-pointer rounded-xl border px-1.5 py-1.5 text-center transition-colors"
+            className="m3-interactive chamfer-corner-sm min-h-12 cursor-pointer rounded-xl border px-2.5 py-2 text-center transition-colors"
           >
             <md-ripple />
             <span className="block font-mono text-xs font-bold">{item.id}</span>
-            <span className="block font-mono text-[9.5px] opacity-80">{item.sub}</span>
+            <span className="block font-mono text-[10px] opacity-80">{item.sub}</span>
           </button>
         );
       })}

@@ -111,8 +111,8 @@ export function HubPage() {
         }
       />
 
-      <MagicBentoCard className="mb-6 p-5">
-        <form onSubmit={handleCustomSubmit} className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_auto]">
+      <MagicBentoCard className="mb-6 p-6">
+        <form onSubmit={handleCustomSubmit} className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_auto]">
           <div className="min-w-0">
             <label
               htmlFor="custom-hf-repo"
@@ -126,7 +126,7 @@ export function HubPage() {
               value={customRepo}
               onChange={(e) => setCustomRepo(e.target.value)}
               placeholder="e.g. intfloat/e5-small-v2 or BAAI/bge-m3"
-              className="m3-input px-3.5 py-2 font-mono text-xs"
+              className="m3-input w-full px-3.5 py-2.5 font-mono text-xs"
             />
           </div>
           <div className="flex items-end">
@@ -221,7 +221,7 @@ export function HubPage() {
                 </div>
 
                 <div
-                  className="mt-4 border-t pt-3 pr-5"
+                  className="mt-5 border-t pt-4"
                   style={{ borderColor: 'color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent)' }}
                 >
                   {isActive && job ? (

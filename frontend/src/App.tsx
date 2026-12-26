@@ -6,9 +6,6 @@ import { StudioProvider } from '@/context/StudioContext';
 const LandingPage = lazy(() =>
   import('@/pages/LandingPage').then((m) => ({ default: m.LandingPage })),
 );
-const OverviewPage = lazy(() =>
-  import('@/pages/OverviewPage').then((m) => ({ default: m.OverviewPage })),
-);
 const HubPage = lazy(() => import('@/pages/HubPage').then((m) => ({ default: m.HubPage })));
 const ModelsPage = lazy(() =>
   import('@/pages/ModelsPage').then((m) => ({ default: m.ModelsPage })),
@@ -42,7 +39,7 @@ function ConsoleRoutes() {
     <AppShell>
       <Suspense fallback={<RouteFallback />}>
         <Routes>
-          <Route path="/dashboard" element={<OverviewPage />} />
+          <Route path="/dashboard" element={<Navigate to="/pipeline" replace />} />
           <Route path="/hub" element={<HubPage />} />
           <Route path="/models" element={<ModelsPage />} />
           <Route path="/pipeline" element={<PipelinePage />} />

@@ -6,7 +6,6 @@ import {
   BenchmarksIcon,
   CloseIcon,
   ClusterIcon,
-  DashboardIcon,
   DarkModeIcon,
   HubIcon,
   LayersIcon,
@@ -61,7 +60,6 @@ export function CommandPalette({
     const go = (path: string) => closeAnd(() => navigate(path));
     return [
       { id: 'showcase', title: 'Interactive Showcase', subtitle: 'Full-bleed WGSL X-Ray landing page', group: 'Navigate', icon: ArrowForwardIcon, run: () => go('/') },
-      { id: 'overview', title: 'Console Overview', subtitle: 'Metrics dashboard & verification pipeline', group: 'Navigate', icon: DashboardIcon, run: () => go('/dashboard') },
       { id: 'pipeline', title: 'Pipeline Studio', subtitle: 'Unified live inference, routing, model dispatch & generation', group: 'Navigate', icon: LayersIcon, run: () => go('/pipeline') },
       { id: 'hub', title: 'HuggingFace Model Hub', subtitle: 'Download SafeTensors presets in 1 click', group: 'Navigate', icon: HubIcon, run: () => go('/hub') },
       { id: 'models', title: 'Models & Quantization', subtitle: 'Pack weights f16/i8/i4 and run CPU parity', group: 'Navigate', icon: ModelsIcon, run: () => go('/models') },

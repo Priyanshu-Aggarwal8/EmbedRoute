@@ -27,7 +27,7 @@ export function BenchmarkOverviewTab({
             className="flex items-center justify-between gap-2 font-mono text-[10px] font-semibold tracking-wider uppercase"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            <span>Tesla T4 (Vulkan)</span>
+            <span className="whitespace-nowrap">T4 · Vulkan</span>
             <Badge tone="ok">+39% vs vLLM</Badge>
           </div>
           <div

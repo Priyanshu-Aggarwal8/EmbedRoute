@@ -233,7 +233,7 @@ export function LandingPage() {
                     <span className="opacity-70">{row.coldStartS.toFixed(2)}s cold</span>
                   </div>
                   <div className="mt-1 font-mono text-base font-black tabular-nums">
-                    {row.vecPerSec.toFixed(1)} vec/s
+                    {row.vecPerSec.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} vec/s
                   </div>
                   <div className="font-mono text-[10px] opacity-75">
                     p50 {row.p50Ms.toFixed(2)} ms · p99 {row.p99Ms.toFixed(2)} ms
@@ -297,7 +297,7 @@ export function LandingPage() {
                 </div>
 
                 <Link
-                  to="/dashboard"
+                  to="/pipeline"
                   className="inline-flex items-center gap-1 font-mono font-semibold hover:underline"
                   style={{ color: 'var(--md-sys-color-primary)' }}
                 >
@@ -641,7 +641,7 @@ export function LandingPage() {
               <BenchmarksIcon className="h-3.5 w-3.5" />
               <span>Benchmarks</span>
             </Link>
-            <Link to="/dashboard" className="inline-flex items-center gap-1 hover:underline" style={{ color: 'var(--md-sys-color-primary)' }}>
+            <Link to="/pipeline" className="inline-flex items-center gap-1 hover:underline" style={{ color: 'var(--md-sys-color-primary)' }}>
               <VerifyIcon className="h-3.5 w-3.5" />
               <span>Console</span>
             </Link>

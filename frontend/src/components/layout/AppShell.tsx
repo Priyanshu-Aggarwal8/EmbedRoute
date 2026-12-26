@@ -11,7 +11,6 @@ import {
   BoltIcon,
   CloseIcon,
   ClusterIcon,
-  DashboardIcon,
   HubIcon,
   KeyIcon,
   LayersIcon,
@@ -37,7 +36,6 @@ const NAV_GROUPS: readonly { readonly heading: string; readonly items: readonly 
   {
     heading: 'Workspace',
     items: [
-      { to: '/dashboard', label: 'Overview', icon: DashboardIcon, end: true },
       { to: '/pipeline', label: 'Pipeline Studio', icon: LayersIcon },
       { to: '/', label: 'Showcase Home', icon: ArrowOutwardIcon, end: true },
     ],
@@ -61,7 +59,6 @@ const NAV_GROUPS: readonly { readonly heading: string; readonly items: readonly 
 ];
 
 const ROUTE_TITLES: readonly { readonly prefix: string; readonly title: string }[] = [
-  { prefix: '/dashboard', title: 'Console Overview' },
   { prefix: '/hub', title: 'Model Hub' },
   { prefix: '/models', title: 'Models & Quantization' },
   { prefix: '/pipeline', title: 'Pipeline Studio' },
@@ -69,7 +66,7 @@ const ROUTE_TITLES: readonly { readonly prefix: string; readonly title: string }
   { prefix: '/benchmarks', title: 'Hardware Benchmarks' },
   { prefix: '/ops', title: 'Gateway & HA' },
   { prefix: '/activity', title: 'Telemetry & API' },
-  { prefix: '/', title: 'Overview' },
+  { prefix: '/', title: 'Showcase' },
 ];
 
 const SIDEBAR_STORAGE_KEY = 'er-sidebar-collapsed-v1';
