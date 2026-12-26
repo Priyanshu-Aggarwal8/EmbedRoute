@@ -1,9 +1,8 @@
 enable f16;
 
 const WG_SIZE: u32 = 64u;
-const TILE_K: u32 = 32u;
-const TILE_D: u32 = 64u;
-const STRIDE_D: u32 = 65u;
+const TILE_D: u32 = 32u;
+const STRIDE_D: u32 = 33u;
 
 struct Params {
     total_tokens: u32,
@@ -25,11 +24,10 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> out: array<f32>;
 
 var<workgroup> wg_q: array<f16, 256>;
-var<workgroup> wg_scores: array<f32, 32>;
+var<workgroup> wg_scores: array<f32, 64>;
 var<workgroup> wg_red: array<f32, 64>;
 var<workgroup> wg_out: array<f32, 256>;
-// 32 * 65 * 2B = 4160B (smaller than 64*33*2B=4224B for high SM occupancy on Turing/T4/MX450).
-var<workgroup> wg_kv: array<f16, 2080>;
+var<workgroup> wg_kv: array<f16, 2112>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -39,8 +37,6 @@ fn main(
     let qi = wid.x;
     let h = wid.y;
     let tid = lid.x;
-    let k_local = tid >> 1u;
-    let d_half = (tid & 1u) * 32u;
     let head_offset = h * params.head_dim;
     let kv_heads = select(params.num_heads, params.num_kv_heads, params.num_kv_heads > 0u);
     let kv_stride = select(params.hidden_size, params.kv_hidden, params.kv_hidden > 0u);
@@ -61,72 +57,38 @@ fn main(
     var running_l: f32 = 0.0;
     workgroupBarrier();
 
-    for (var tile_start: u32 = k_start; tile_start < eff_end; tile_start = tile_start + TILE_K) {
-        let tile_count = min(TILE_K, eff_end - tile_start);
-        let key_valid = k_local < tile_count;
-        var dot_acc: f32 = 0.0;
+    for (var tile_start: u32 = k_start; tile_start < eff_end; tile_start = tile_start + WG_SIZE) {
+        let tile_count = min(WG_SIZE, eff_end - tile_start);
+        let ki = tile_start + tid;
+        let key_valid = ki < eff_end;
+        var dot: f32 = 0.0;
 
         for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {
             let chunk_d = min(TILE_D, params.head_dim - d_start);
-            if (chunk_d == TILE_D) {
-                let col_base = kv_head_offset + d_start + tid;
-                for (var tok: u32 = 0u; tok < tile_count; tok = tok + 1u) {
-                    wg_kv[tok * STRIDE_D + tid] = f16(k[(tile_start + tok) * kv_stride + col_base]);
-                }
-            } else {
-                let total_elems = tile_count * chunk_d;
-                for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
-                    let tok = idx / chunk_d;
-                    let dl = idx % chunk_d;
-                    wg_kv[tok * STRIDE_D + dl] = f16(k[(tile_start + tok) * kv_stride + kv_head_offset + d_start + dl]);
-                }
+            let total_elems = tile_count * chunk_d;
+            for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
+                let tok = idx / chunk_d;
+                let dl = idx % chunk_d;
+                let k_tok = tile_start + tok;
+                wg_kv[tok * STRIDE_D + dl] = f16(k[k_tok * kv_stride + kv_head_offset + d_start + dl]);
             }
             workgroupBarrier();
 
-            var part: f32 = 0.0;
             if (key_valid) {
-                let row_off = k_local * STRIDE_D;
-                let end_d = min(d_half + 32u, chunk_d);
-                if (end_d == d_half + 32u) {
-                    var sum_h: f16 = 0.0h;
-                    for (var dl: u32 = d_half; dl < d_half + 32u; dl = dl + 4u) {
-                        let qv = vec4<f16>(
-                            wg_q[d_start + dl],
-                            wg_q[d_start + dl + 1u],
-                            wg_q[d_start + dl + 2u],
-                            wg_q[d_start + dl + 3u],
-                        );
-                        let kv = vec4<f16>(
-                            wg_kv[row_off + dl],
-                            wg_kv[row_off + dl + 1u],
-                            wg_kv[row_off + dl + 2u],
-                            wg_kv[row_off + dl + 3u],
-                        );
-                        sum_h = sum_h + dot(qv, kv);
-                    }
-                    part = f32(sum_h);
-                } else {
-                    for (var dl: u32 = d_half; dl < end_d; dl = dl + 1u) {
-                        part = part + f32(wg_q[d_start + dl]) * f32(wg_kv[row_off + dl]);
-                    }
+                let row_off = tid * STRIDE_D;
+                for (var dl: u32 = 0u; dl < chunk_d; dl = dl + 1u) {
+                    dot = dot + f32(wg_q[d_start + dl]) * f32(wg_kv[row_off + dl]);
                 }
-            }
-            wg_red[tid] = part;
-            workgroupBarrier();
-            if (tid < TILE_K) {
-                dot_acc = dot_acc + wg_red[tid * 2u] + wg_red[tid * 2u + 1u];
             }
             workgroupBarrier();
         }
 
-        if (tid < TILE_K) {
-            let score = select(-1e30, dot_acc * scale, tid < tile_count);
-            wg_scores[tid] = score;
-            wg_red[tid] = score;
-        }
+        let score = select(-1e30, dot * scale, key_valid);
+        wg_scores[tid] = score;
+        wg_red[tid] = score;
         workgroupBarrier();
 
-        for (var stride: u32 = TILE_K / 2u; stride > 0u; stride = stride / 2u) {
+        for (var stride: u32 = WG_SIZE / 2u; stride > 0u; stride = stride / 2u) {
             if (tid < stride) {
                 wg_red[tid] = max(wg_red[tid], wg_red[tid + stride]);
             }
@@ -136,17 +98,15 @@ fn main(
         let m_new = max(running_m, tile_max);
         workgroupBarrier();
 
-        if (tid < TILE_K) {
-            var p: f32 = 0.0;
-            if (tid < tile_count) {
-                p = exp(wg_scores[tid] - m_new);
-            }
-            wg_scores[tid] = p;
-            wg_red[tid] = p;
+        var p: f32 = 0.0;
+        if (key_valid) {
+            p = exp(score - m_new);
         }
+        wg_scores[tid] = p;
+        wg_red[tid] = p;
         workgroupBarrier();
 
-        for (var stride: u32 = TILE_K / 2u; stride > 0u; stride = stride / 2u) {
+        for (var stride: u32 = WG_SIZE / 2u; stride > 0u; stride = stride / 2u) {
             if (tid < stride) {
                 wg_red[tid] = wg_red[tid] + wg_red[tid + stride];
             }
@@ -157,18 +117,12 @@ fn main(
 
         for (var d_start: u32 = 0u; d_start < params.head_dim; d_start = d_start + TILE_D) {
             let chunk_d = min(TILE_D, params.head_dim - d_start);
-            if (chunk_d == TILE_D) {
-                let col_base = kv_head_offset + d_start + tid;
-                for (var tok: u32 = 0u; tok < tile_count; tok = tok + 1u) {
-                    wg_kv[tok * STRIDE_D + tid] = f16(v[(tile_start + tok) * kv_stride + col_base]);
-                }
-            } else {
-                let total_elems = tile_count * chunk_d;
-                for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
-                    let tok = idx / chunk_d;
-                    let dl = idx % chunk_d;
-                    wg_kv[tok * STRIDE_D + dl] = f16(v[(tile_start + tok) * kv_stride + kv_head_offset + d_start + dl]);
-                }
+            let total_elems = tile_count * chunk_d;
+            for (var idx: u32 = tid; idx < total_elems; idx = idx + WG_SIZE) {
+                let tok = idx / chunk_d;
+                let dl = idx % chunk_d;
+                let v_tok = tile_start + tok;
+                wg_kv[tok * STRIDE_D + dl] = f16(v[v_tok * kv_stride + kv_head_offset + d_start + dl]);
             }
             workgroupBarrier();
 
@@ -188,6 +142,7 @@ fn main(
 
         running_m = m_new;
         running_l = running_l * alpha + tile_l;
+        workgroupBarrier();
     }
 
     let inv_l = select(1.0 / running_l, 0.0, running_l <= 0.0);
