@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use embedroute_core::CoreError;
 
@@ -34,6 +35,8 @@ pub struct GpuContext {
     pub pipeline_cache: Option<wgpu::PipelineCache>,
     pub pipeline_cache_path: Option<PathBuf>,
     pub pipeline_cache_status: &'static str,
+    healthy: Arc<AtomicBool>,
+    gpu_errors_total: Arc<AtomicU64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -400,6 +403,44 @@ impl GpuContext {
             })
             .await?;
 
+        let healthy = Arc::new(AtomicBool::new(true));
+        let gpu_errors_total = Arc::new(AtomicU64::new(0));
+        {
+            let err_counter = gpu_errors_total.clone();
+            let err_adapter = adapter_info.name.clone();
+            let err_backend = adapter_info.backend;
+            device.on_uncaptured_error(Arc::new(move |err| {
+                let count = err_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::error!(
+                    adapter = %err_adapter,
+                    backend = ?err_backend,
+                    gpu_errors_total = count,
+                    error = %err,
+                    "wgpu uncaptured GPU error"
+                );
+            }));
+        }
+        {
+            let healthy_flag = healthy.clone();
+            let err_counter = gpu_errors_total.clone();
+            let lost_adapter = adapter_info.name.clone();
+            let lost_backend = adapter_info.backend;
+            device.set_device_lost_callback(move |reason, message| {
+                if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    healthy_flag.store(false, Ordering::Release);
+                    let count = err_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::error!(
+                        adapter = %lost_adapter,
+                        backend = ?lost_backend,
+                        reason = ?reason,
+                        gpu_errors_total = count,
+                        message = %message,
+                        "wgpu device lost; marking GPU context unhealthy"
+                    );
+                }
+            });
+        }
+
         // EMBEDROUTE_PIPELINE_CACHE_DIR defaults to a per-user cache directory when unset.
         // Set it to empty, "off", "none", "disabled", or "0" to disable caching explicitly.
         let cache_dir = resolve_pipeline_cache_dir();
@@ -455,7 +496,22 @@ impl GpuContext {
             pipeline_cache,
             pipeline_cache_path,
             pipeline_cache_status,
+            healthy,
+            gpu_errors_total,
         })
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
+    pub fn gpu_errors_total(&self) -> u64 {
+        self.gpu_errors_total.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_unhealthy(&self) {
+        self.healthy.store(false, Ordering::Release);
+        self.gpu_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn flush_pipeline_cache(&self) -> Result<(), GpuError> {

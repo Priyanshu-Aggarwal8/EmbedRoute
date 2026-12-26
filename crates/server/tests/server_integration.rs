@@ -3340,3 +3340,120 @@ async fn multi_tenant_registry_and_ha_lease_guard_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase1_security_guards_studio_metrics_body_limit_and_path_traversal() {
+    let dir = std::env::temp_dir().join(format!("embedroute_phase1_guards_{}", std::process::id()));
+    let models_dir = dir.join("models");
+    let outside_dir = dir.join("outside");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_model = outside_dir.join("evil.safetensors");
+    std::fs::write(&outside_model, b"dummy").unwrap();
+
+    let (router, embedder) = test_components();
+    let runtime = ServerRuntime {
+        api_key: Some(Arc::from("client-key")),
+        admin_key: Some(Arc::from("admin-key")),
+        enable_studio: false,
+        metrics_protect: true,
+        max_body_bytes: 1024,
+        allowed_model_roots: Arc::new(vec![std::fs::canonicalize(&models_dir).unwrap()]),
+        ..Default::default()
+    };
+    let app = build_http_router(AppState::new(router, embedder).with_runtime(runtime));
+
+    // Studio routes return 403 when enable_studio is false.
+    let studio_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/studio/catalog")
+                .header("authorization", "Bearer admin-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(studio_res.status(), StatusCode::FORBIDDEN);
+
+    // /metrics requires bearer auth when metrics_protect is true.
+    let metrics_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let metrics_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", "Bearer admin-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_auth.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        axum::body::to_bytes(metrics_auth.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_body.contains("embedroute_gpu_healthy 1"));
+    assert!(metrics_body.contains("embedroute_gpu_errors_total 0"));
+    assert!(metrics_body.contains("embedroute_batcher_queue_depth 0"));
+    assert!(metrics_body.contains("embedroute_batcher_rejected_total 0"));
+
+    // /v1/models/load rejects paths outside allowed_model_roots.
+    let traversal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/models/load")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer admin-key")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "escape",
+                        "model_path": outside_model
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+    // /v1/embeddings enforces max_body_bytes.
+    let big_input = "a".repeat(2048);
+    let too_large = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer client-key")
+                .body(Body::from(
+                    serde_json::json!({ "input": big_input }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

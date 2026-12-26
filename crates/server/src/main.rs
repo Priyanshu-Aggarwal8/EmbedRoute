@@ -102,12 +102,18 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .and_then(|v| v.parse::<f32>().ok()),
         route_index_path: std::env::var_os("EMBEDROUTE_ROUTE_INDEX").map(PathBuf::from),
         route_state_path: std::env::var_os("EMBEDROUTE_ROUTE_STATE_PATH").map(PathBuf::from),
-        max_inflight: std::env::var("EMBEDROUTE_MAX_INFLIGHT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok()),
-        request_timeout_ms: std::env::var("EMBEDROUTE_REQUEST_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok()),
+        max_inflight: Some(
+            std::env::var("EMBEDROUTE_MAX_INFLIGHT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(256),
+        ),
+        request_timeout_ms: Some(
+            std::env::var("EMBEDROUTE_REQUEST_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(30_000),
+        ),
         api_key: std::env::var("EMBEDROUTE_API_KEY").ok(),
         admin_key: std::env::var("EMBEDROUTE_ADMIN_KEY").ok(),
         ivf_clusters: std::env::var("EMBEDROUTE_IVF_CLUSTERS")
@@ -130,6 +136,24 @@ fn load_config_from_env(require_routes: bool) -> Result<Option<ServerConfig>, St
             .ok()
             .and_then(|v| v.parse::<f64>().ok()),
         cors_origins: std::env::var("EMBEDROUTE_CORS_ORIGINS").ok(),
+        enable_studio: std::env::var("EMBEDROUTE_ENABLE_STUDIO")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            }),
+        metrics_protect: std::env::var("EMBEDROUTE_METRICS_PROTECT")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            }),
+        max_body_mb: std::env::var("EMBEDROUTE_MAX_BODY_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        models_dir: std::env::var_os("EMBEDROUTE_MODELS_DIR").map(PathBuf::from),
     }))
 }
 
@@ -314,7 +338,8 @@ fn run_bench_matrix(cfg: &ServerConfig, iters: usize) -> Result<(), String> {
         .collect::<Vec<_>>();
     let report = run_benchmark_matrix(Some(cfg), &spec, &precisions, &[1, 8, 32], iters, true)
         .map_err(|e| e.to_string())?;
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{json}");
     println!("\n{}", report.markdown);
     Ok(())
 }
@@ -430,7 +455,8 @@ fn run_bench_retrieval(cfg: &ServerConfig, args: BenchRetrievalArgs) -> Result<(
         rerank_top_k,
     )
     .map_err(|e| e.to_string())?;
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{json}");
     println!("\n{}", report.markdown);
     Ok(())
 }
@@ -551,8 +577,14 @@ async fn main() {
         }
     }
 
-    let http_addr: SocketAddr = cfg.http_addr.parse().expect("valid HTTP address");
-    let grpc_addr: SocketAddr = cfg.grpc_addr.parse().expect("valid gRPC address");
+    let http_addr: SocketAddr = cfg.http_addr.parse().unwrap_or_else(|e| {
+        tracing::error!(addr = %cfg.http_addr, error = %e, "invalid EMBEDROUTE_HTTP_ADDR");
+        std::process::exit(1);
+    });
+    let grpc_addr: SocketAddr = cfg.grpc_addr.parse().unwrap_or_else(|e| {
+        tracing::error!(addr = %cfg.grpc_addr, error = %e, "invalid EMBEDROUTE_GRPC_ADDR");
+        std::process::exit(1);
+    });
     let runtime = ServerRuntime::from_config(&cfg);
     let registry = ModelRegistry::with_capacity(embedder.clone(), cfg.max_loaded_models);
     if let Some(models_path) = &cfg.models_config_path {

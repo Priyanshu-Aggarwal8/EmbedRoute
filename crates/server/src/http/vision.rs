@@ -29,6 +29,16 @@ pub(super) async fn load_vision_model(
             }),
         ));
     }
+    state
+        .runtime
+        .validate_model_path(&spec.model_path)
+        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
+    if let Some(cp) = &spec.config_path {
+        state
+            .runtime
+            .validate_model_path(cp)
+            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
+    }
     let registry = state.vision_registry.clone();
     let id = spec.id.clone();
     let (arch, prec, img_size, patch_size, dim) = tokio::task::spawn_blocking(move || {

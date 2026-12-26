@@ -1,9 +1,30 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use embedroute_core::{TokenBatch, Tokenizer};
+
+pub const DEFAULT_BATCHER_QUEUE_CAP: usize = 256;
+
+fn resolve_batcher_queue_cap() -> usize {
+    std::env::var("EMBEDROUTE_BATCHER_QUEUE_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_BATCHER_QUEUE_CAP)
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BatcherStats {
@@ -50,8 +71,11 @@ struct RawBatchJob {
 }
 
 pub struct TokenBatcher {
-    tx: Option<mpsc::Sender<BatchJob>>,
-    raw_tx: Option<mpsc::Sender<RawBatchJob>>,
+    tx: Option<mpsc::SyncSender<BatchJob>>,
+    raw_tx: Option<mpsc::SyncSender<RawBatchJob>>,
+    healthy: Arc<AtomicBool>,
+    queue_depth: Arc<AtomicUsize>,
+    rejected_total: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
     tok_worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -67,18 +91,48 @@ impl TokenBatcher {
     where
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<BatchJob>();
+        Self::with_token_budget_and_queue_cap(
+            max_batch_items,
+            max_batch_tokens,
+            resolve_batcher_queue_cap(),
+            window,
+            stats,
+            dispatch_fn,
+        )
+    }
+
+    pub fn with_token_budget_and_queue_cap<F>(
+        max_batch_items: usize,
+        max_batch_tokens: usize,
+        queue_cap: usize,
+        window: Duration,
+        stats: Arc<AtomicEmbedStats>,
+        dispatch_fn: F,
+    ) -> Self
+    where
+        F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
+    {
+        let cap = queue_cap.max(1);
+        let (tx, rx) = mpsc::sync_channel::<BatchJob>(cap);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let queue_depth = Arc::new(AtomicUsize::new(0));
+        let rejected_total = Arc::new(AtomicU64::new(0));
         let worker = Self::spawn_gpu_worker(
             max_batch_items,
             max_batch_tokens,
             window,
             stats,
+            healthy.clone(),
+            queue_depth.clone(),
             rx,
             dispatch_fn,
         );
         Self {
             tx: Some(tx),
             raw_tx: None,
+            healthy,
+            queue_depth,
+            rejected_total,
             worker: Mutex::new(Some(worker)),
             tok_worker: Mutex::new(None),
         }
@@ -130,31 +184,55 @@ impl TokenBatcher {
     where
         F: Fn(&[(&[u32], &[u32])]) -> Result<Vec<Vec<f32>>, String> + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<BatchJob>();
+        let cap = resolve_batcher_queue_cap();
+        let (tx, rx) = mpsc::sync_channel::<BatchJob>(cap);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let queue_depth = Arc::new(AtomicUsize::new(0));
+        let rejected_total = Arc::new(AtomicU64::new(0));
         let worker = Self::spawn_gpu_worker(
             max_batch_items,
             max_batch_tokens,
             window,
             stats,
+            healthy.clone(),
+            queue_depth.clone(),
             rx,
             dispatch_fn,
         );
-        let (raw_tx, raw_rx) = mpsc::channel::<RawBatchJob>();
+        let (raw_tx, raw_rx) = mpsc::sync_channel::<RawBatchJob>(cap);
         let gpu_tx = tx.clone();
+        let tok_healthy = healthy.clone();
+        let tok_depth = queue_depth.clone();
         let tok_worker = thread::spawn(move || {
             while let Ok(raw) = raw_rx.recv() {
-                let tokens: Vec<TokenBatch> = raw
-                    .texts
-                    .iter()
-                    .map(|t| tokenizer.encode(t, max_seq_len))
-                    .collect();
-                if gpu_tx
-                    .send(BatchJob {
-                        tokens,
-                        reply: raw.reply,
-                    })
-                    .is_err()
-                {
+                let encoded = catch_unwind(AssertUnwindSafe(|| {
+                    raw.texts
+                        .iter()
+                        .map(|t| tokenizer.encode(t, max_seq_len))
+                        .collect::<Vec<TokenBatch>>()
+                }));
+                let tokens = match encoded {
+                    Ok(t) => t,
+                    Err(payload) => {
+                        let msg = panic_payload_message(payload);
+                        tracing::error!(error = %msg, "pre-tokenization worker panicked");
+                        tok_healthy.store(false, Ordering::Release);
+                        tok_depth.fetch_sub(1, Ordering::Relaxed);
+                        let _ = raw
+                            .reply
+                            .send(Err(format!("pre-tokenization worker panicked: {msg}")));
+                        break;
+                    }
+                };
+                if let Err(err) = gpu_tx.send(BatchJob {
+                    tokens,
+                    reply: raw.reply,
+                }) {
+                    tok_depth.fetch_sub(1, Ordering::Relaxed);
+                    let _ = err
+                        .0
+                        .reply
+                        .send(Err("micro-batcher GPU worker stopped".to_string()));
                     break;
                 }
             }
@@ -162,6 +240,9 @@ impl TokenBatcher {
         Self {
             tx: Some(tx),
             raw_tx: Some(raw_tx),
+            healthy,
+            queue_depth,
+            rejected_total,
             worker: Mutex::new(Some(worker)),
             tok_worker: Mutex::new(Some(tok_worker)),
         }
@@ -174,11 +255,14 @@ impl TokenBatcher {
             .sum::<usize>()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_gpu_worker<F>(
         max_batch_items: usize,
         max_batch_tokens: usize,
         window: Duration,
         stats: Arc<AtomicEmbedStats>,
+        healthy: Arc<AtomicBool>,
+        queue_depth: Arc<AtomicUsize>,
         rx: mpsc::Receiver<BatchJob>,
         dispatch_fn: F,
     ) -> JoinHandle<()>
@@ -259,21 +343,30 @@ impl TokenBatcher {
                     .collect();
 
                 let start = Instant::now();
-                let res = dispatch_fn(&slices);
+                let call_res = catch_unwind(AssertUnwindSafe(|| dispatch_fn(&slices)));
+                let panicked = call_res.is_err();
+                let res = match call_res {
+                    Ok(inner) => inner,
+                    Err(payload) => {
+                        let msg = panic_payload_message(payload);
+                        tracing::error!(error = %msg, "micro-batcher GPU worker panicked");
+                        healthy.store(false, Ordering::Release);
+                        Err(format!("gpu worker panicked: {msg}"))
+                    }
+                };
                 if let Ok(ref vecs) = res {
                     stats.record(vecs.len(), start.elapsed());
                 }
 
+                let group_len = group.len();
+                queue_depth.fetch_sub(group_len, Ordering::Relaxed);
                 match res {
                     Ok(mut vecs) => {
-                        let mut offset = 0_usize;
                         for job in group {
                             let count = job.tokens.len();
                             let chunk = vecs.drain(..count.min(vecs.len())).collect::<Vec<_>>();
-                            offset += chunk.len();
                             let _ = job.reply.send(Ok(chunk));
                         }
-                        let _ = offset;
                     }
                     Err(err) => {
                         for job in group {
@@ -281,21 +374,62 @@ impl TokenBatcher {
                         }
                     }
                 }
+                if panicked {
+                    if let Some(job) = deferred.take() {
+                        queue_depth.fetch_sub(1, Ordering::Relaxed);
+                        let _ = job
+                            .reply
+                            .send(Err("gpu worker panicked and stopped".to_string()));
+                    }
+                    while let Ok(job) = rx.try_recv() {
+                        queue_depth.fetch_sub(1, Ordering::Relaxed);
+                        let _ = job
+                            .reply
+                            .send(Err("gpu worker panicked and stopped".to_string()));
+                    }
+                    break;
+                }
             }
         })
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.queue_depth.load(Ordering::Relaxed)
+    }
+
+    pub fn rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
     }
 
     pub fn submit_texts(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
         let Some(raw_tx) = &self.raw_tx else {
             return Err("pipelined pre-tokenizer is not enabled".to_string());
         };
+        if !self.is_healthy() {
+            return Err("micro-batcher worker is unhealthy".to_string());
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        raw_tx
-            .send(RawBatchJob {
-                texts,
-                reply: reply_tx,
-            })
-            .map_err(|_| "pre-tokenization worker stopped".to_string())?;
+        self.queue_depth.fetch_add(1, Ordering::Relaxed);
+        match raw_tx.try_send(RawBatchJob {
+            texts,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err("micro-batcher queue is full".to_string());
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                self.healthy.store(false, Ordering::Release);
+                return Err("pre-tokenization worker stopped".to_string());
+            }
+        }
         reply_rx
             .recv()
             .map_err(|_| "micro-batcher reply channel closed".to_string())?
@@ -309,12 +443,27 @@ impl TokenBatcher {
         let Some(tx) = &self.tx else {
             return Err("micro-batcher is shutting down".to_string());
         };
+        if !self.is_healthy() {
+            return Err("micro-batcher worker is unhealthy".to_string());
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(BatchJob {
+        self.queue_depth.fetch_add(1, Ordering::Relaxed);
+        match tx.try_send(BatchJob {
             tokens,
             reply: reply_tx,
-        })
-        .map_err(|_| "micro-batcher worker stopped".to_string())?;
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err("micro-batcher queue is full".to_string());
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                self.healthy.store(false, Ordering::Release);
+                return Err("micro-batcher worker stopped".to_string());
+            }
+        }
         reply_rx
             .recv()
             .map_err(|_| "micro-batcher reply channel closed".to_string())?
@@ -444,5 +593,105 @@ mod tests {
         assert_eq!(h1.join().unwrap(), vec![vec![3.0]]);
         assert_eq!(h2.join().unwrap(), vec![vec![4.0]]);
         assert_eq!(stats.snapshot().batches_total, 2);
+        assert_eq!(batcher.queue_depth(), 0);
+        assert_eq!(batcher.rejected_total(), 0);
+        assert!(batcher.is_healthy());
+    }
+
+    #[test]
+    fn bounded_batcher_rejects_when_queue_full() {
+        let stats = Arc::new(AtomicEmbedStats::default());
+        let (block_tx, block_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let block_rx = Mutex::new(block_rx);
+
+        let batcher = Arc::new(TokenBatcher::with_token_budget_and_queue_cap(
+            1,
+            usize::MAX,
+            1,
+            Duration::from_millis(0),
+            stats,
+            move |_| {
+                if let Ok(mut g) = entered_tx.lock()
+                    && let Some(tx) = g.take()
+                {
+                    let _ = tx.send(());
+                }
+                if let Ok(rx) = block_rx.lock() {
+                    let _ = rx.recv();
+                }
+                Ok(vec![vec![1.0]])
+            },
+        ));
+
+        let b1 = batcher.clone();
+        let h1 = thread::spawn(move || {
+            b1.submit(vec![TokenBatch {
+                input_ids: vec![1],
+                attention_mask: vec![1],
+            }])
+        });
+        entered_rx.recv().unwrap();
+
+        let b2 = batcher.clone();
+        let h2 = thread::spawn(move || {
+            b2.submit(vec![TokenBatch {
+                input_ids: vec![2],
+                attention_mask: vec![1],
+            }])
+        });
+        // Wait until h2 has filled the 1-slot bounded queue.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while batcher.queue_depth() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(batcher.queue_depth() >= 2);
+
+        let err = batcher
+            .submit(vec![TokenBatch {
+                input_ids: vec![3],
+                attention_mask: vec![1],
+            }])
+            .unwrap_err();
+        assert!(err.contains("queue is full"), "unexpected error: {err}");
+        assert_eq!(batcher.rejected_total(), 1);
+
+        let _ = block_tx.send(());
+        let _ = block_tx.send(());
+        assert!(h1.join().unwrap().is_ok());
+        assert!(h2.join().unwrap().is_ok());
+        assert_eq!(batcher.queue_depth(), 0);
+    }
+
+    #[test]
+    fn batcher_catches_worker_panic_and_marks_unhealthy() {
+        let stats = Arc::new(AtomicEmbedStats::default());
+        let batcher = TokenBatcher::with_token_budget_and_queue_cap(
+            4,
+            usize::MAX,
+            4,
+            Duration::from_millis(0),
+            stats,
+            |_| panic!("simulated gpu panic"),
+        );
+        let err = batcher
+            .submit(vec![TokenBatch {
+                input_ids: vec![1, 2],
+                attention_mask: vec![1, 1],
+            }])
+            .unwrap_err();
+        assert!(err.contains("panicked"), "unexpected error: {err}");
+        assert!(!batcher.is_healthy());
+        let err2 = batcher
+            .submit(vec![TokenBatch {
+                input_ids: vec![1, 2],
+                attention_mask: vec![1, 1],
+            }])
+            .unwrap_err();
+        assert!(
+            err2.contains("unhealthy") || err2.contains("stopped"),
+            "unexpected second error: {err2}"
+        );
     }
 }

@@ -454,15 +454,10 @@ pub fn evaluate_retrieval_corpus(
     )
 }
 
-pub fn evaluate_retrieval_corpus_with_reranker(
+pub fn embed_corpus_matrix(
     embedder: &dyn TextEmbedder,
     corpus: &RetrievalCorpus,
-    mode: RetrievalMode,
-    iters: usize,
-    reranker: Option<&dyn RetrievalReranker>,
-    rerank_strategy: RetrievalRerankStrategy,
-    rerank_top_k: usize,
-) -> Result<RetrievalEvalOutput, RouterError> {
+) -> Result<Vec<f32>, RouterError> {
     if corpus.documents.is_empty() {
         return Err(RouterError::EmptyRoutes);
     }
@@ -473,17 +468,6 @@ pub fn evaluate_retrieval_corpus_with_reranker(
             actual: 0,
         });
     }
-    let active_reranker = match rerank_strategy {
-        RetrievalRerankStrategy::None => None,
-        RetrievalRerankStrategy::CrossEncoder | RetrievalRerankStrategy::MaxSim => {
-            Some(reranker.ok_or_else(|| {
-                RouterError::EmbedFailed(format!(
-                    "reranker is required when rerank_strategy is '{}'",
-                    rerank_strategy.as_str()
-                ))
-            })?)
-        }
-    };
     let doc_refs: Vec<&str> = corpus.documents.iter().map(|d| d.text.as_str()).collect();
     let doc_vecs = embedder.embed_batch(&doc_refs)?;
     if doc_vecs.len() != corpus.documents.len() {
@@ -504,7 +488,73 @@ pub fn evaluate_retrieval_corpus_with_reranker(
         let norm = l2_normalize_cpu(&raw);
         doc_matrix.extend_from_slice(&norm);
     }
+    Ok(doc_matrix)
+}
+
+pub fn evaluate_retrieval_corpus_with_reranker(
+    embedder: &dyn TextEmbedder,
+    corpus: &RetrievalCorpus,
+    mode: RetrievalMode,
+    iters: usize,
+    reranker: Option<&dyn RetrievalReranker>,
+    rerank_strategy: RetrievalRerankStrategy,
+    rerank_top_k: usize,
+) -> Result<RetrievalEvalOutput, RouterError> {
+    let doc_matrix = embed_corpus_matrix(embedder, corpus)?;
+    evaluate_retrieval_corpus_with_matrix(
+        embedder,
+        corpus,
+        &doc_matrix,
+        mode,
+        iters,
+        reranker,
+        rerank_strategy,
+        rerank_top_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_retrieval_corpus_with_matrix(
+    embedder: &dyn TextEmbedder,
+    corpus: &RetrievalCorpus,
+    doc_matrix: &[f32],
+    mode: RetrievalMode,
+    iters: usize,
+    reranker: Option<&dyn RetrievalReranker>,
+    rerank_strategy: RetrievalRerankStrategy,
+    rerank_top_k: usize,
+) -> Result<RetrievalEvalOutput, RouterError> {
+    if corpus.documents.is_empty() {
+        return Err(RouterError::EmptyRoutes);
+    }
+    let dim = embedder.dim();
+    if dim == 0 {
+        return Err(RouterError::EmbeddingDimMismatch {
+            expected: 1,
+            actual: 0,
+        });
+    }
     let num_docs = corpus.documents.len();
+    let expected_len = num_docs.checked_mul(dim).ok_or_else(|| {
+        RouterError::EmbedFailed("document matrix dimensions overflow".to_string())
+    })?;
+    if doc_matrix.len() != expected_len {
+        return Err(RouterError::EmbeddingDimMismatch {
+            expected: expected_len,
+            actual: doc_matrix.len(),
+        });
+    }
+    let active_reranker = match rerank_strategy {
+        RetrievalRerankStrategy::None => None,
+        RetrievalRerankStrategy::CrossEncoder | RetrievalRerankStrategy::MaxSim => {
+            Some(reranker.ok_or_else(|| {
+                RouterError::EmbedFailed(format!(
+                    "reranker is required when rerank_strategy is '{}'",
+                    rerank_strategy.as_str()
+                ))
+            })?)
+        }
+    };
     let effective_rerank_top_k = rerank_top_k.clamp(1, num_docs);
 
     let (ivf_cfg, hybrid_alpha) = match mode {
@@ -519,7 +569,7 @@ pub fn evaluate_retrieval_corpus_with_reranker(
     };
 
     let ivf = ivf_cfg.and_then(|(clusters, nprobe)| {
-        IvfIndex::build(&doc_matrix, num_docs, dim, clusters, nprobe)
+        IvfIndex::build(doc_matrix, num_docs, dim, clusters, nprobe)
     });
     let sparse = (hybrid_alpha > 0.0).then(|| {
         let fake_routes: Vec<RouteDefinition> = corpus
@@ -534,7 +584,7 @@ pub fn evaluate_retrieval_corpus_with_reranker(
         SparseIndex::from_routes(&fake_routes)
     });
 
-    let mut index_bytes = doc_matrix.len() * std::mem::size_of::<f32>();
+    let mut index_bytes = std::mem::size_of_val(doc_matrix);
     if let Some(ivf_idx) = &ivf {
         index_bytes += ivf_idx.centroids.len() * std::mem::size_of::<f32>();
         index_bytes += ivf_idx
@@ -554,7 +604,7 @@ pub fn evaluate_retrieval_corpus_with_reranker(
         }
         let q_vec = l2_normalize_cpu(&raw_q);
         let dense_scores = if let Some(ivf_idx) = &ivf {
-            ivf_idx.score_query(&doc_matrix, num_docs, dim, &q_vec)
+            ivf_idx.score_query(doc_matrix, num_docs, dim, &q_vec)
         } else {
             let mut scores = Vec::with_capacity(num_docs);
             for i in 0..num_docs {
@@ -1058,5 +1108,60 @@ mod tests {
         assert_eq!(out.stages[1].delta_vs_first_stage.ndcg_at_10, 0.0);
         assert_eq!(out.stages[1].delta_vs_first_stage.mrr, 0.0);
         assert!((out.stages[1].quality.mrr - (1.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shared_doc_matrix_matches_single_mode_eval_and_avoids_reembedding() {
+        struct CountingEmbedder(std::sync::atomic::AtomicUsize);
+        impl TextEmbedder for CountingEmbedder {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TestEmbedder.embed(text)
+            }
+        }
+
+        let corpus = default_retrieval_corpus();
+        let embedder = CountingEmbedder(std::sync::atomic::AtomicUsize::new(0));
+        let matrix = embed_corpus_matrix(&embedder, &corpus).unwrap();
+        let after_docs = embedder.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_docs, corpus.documents.len());
+
+        let dense_shared = evaluate_retrieval_corpus_with_matrix(
+            &embedder,
+            &corpus,
+            &matrix,
+            RetrievalMode::Dense,
+            1,
+            None,
+            RetrievalRerankStrategy::None,
+            0,
+        )
+        .unwrap();
+        let hybrid_shared = evaluate_retrieval_corpus_with_matrix(
+            &embedder,
+            &corpus,
+            &matrix,
+            RetrievalMode::Hybrid { alpha: 0.35 },
+            1,
+            None,
+            RetrievalRerankStrategy::None,
+            0,
+        )
+        .unwrap();
+        let total_calls = embedder.0.load(std::sync::atomic::Ordering::Relaxed);
+        let expected_calls = corpus.documents.len() + 2 * (1 + corpus.queries.len());
+        assert_eq!(total_calls, expected_calls);
+
+        let dense_ref =
+            evaluate_retrieval_corpus(&TestEmbedder, &corpus, RetrievalMode::Dense, 1).unwrap();
+        assert_eq!(
+            dense_shared.quality.ndcg_at_10,
+            dense_ref.quality.ndcg_at_10
+        );
+        assert_eq!(dense_shared.quality.mrr, dense_ref.quality.mrr);
+        assert!(hybrid_shared.quality.ndcg_at_10 > 0.0);
     }
 }

@@ -28,8 +28,8 @@ use embedroute_core::{
 use embedroute_gpu::WeightPrecision;
 use embedroute_router::RouterError;
 pub use embedroute_router::eval::{
-    RetrievalRerankStrategy, RetrievalReranker, RetrievalStageReport,
-    evaluate_retrieval_corpus_with_reranker,
+    RetrievalRerankStrategy, RetrievalReranker, RetrievalStageReport, embed_corpus_matrix,
+    evaluate_retrieval_corpus_with_matrix, evaluate_retrieval_corpus_with_reranker,
 };
 pub use embedroute_router::{
     Generation, MutationOutcome, RetrievalCorpus, RetrievalMode, RetrievalQualityMetrics,
@@ -406,7 +406,9 @@ pub fn spawn_replication_loop(
     })
 }
 
-#[derive(Clone, Default)]
+pub const DEFAULT_MAX_BODY_MB: usize = 8;
+
+#[derive(Clone)]
 pub struct ServerRuntime {
     pub request_timeout: Option<Duration>,
     pub inflight: Option<Arc<Semaphore>>,
@@ -421,6 +423,59 @@ pub struct ServerRuntime {
     pub ha_lease: Option<Arc<ha::LeaseElector>>,
     pub metrics: Arc<metrics::GatewayMetrics>,
     pub redact_pii: bool,
+    pub enable_studio: bool,
+    pub metrics_protect: bool,
+    pub max_body_bytes: usize,
+    pub allowed_model_roots: Arc<Vec<PathBuf>>,
+}
+
+impl Default for ServerRuntime {
+    fn default() -> Self {
+        Self {
+            request_timeout: None,
+            inflight: None,
+            api_key: None,
+            admin_key: None,
+            rate_limiter: None,
+            cors_origins: None,
+            replication: None,
+            replication_lag_generations: Arc::new(AtomicU64::new(0)),
+            gateway: None,
+            tenants: None,
+            ha_lease: None,
+            metrics: Arc::new(metrics::GatewayMetrics::default()),
+            redact_pii: false,
+            enable_studio: true,
+            metrics_protect: false,
+            max_body_bytes: DEFAULT_MAX_BODY_MB * 1024 * 1024,
+            allowed_model_roots: Arc::new(Vec::new()),
+        }
+    }
+}
+
+fn collect_allowed_model_roots(cfg: &ServerConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_dir = |p: &std::path::Path| {
+        if let Ok(canon) = std::fs::canonicalize(p)
+            && canon.is_dir()
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    };
+    if let Some(dir) = &cfg.models_dir {
+        push_dir(dir);
+    }
+    if let Some(env_dir) = std::env::var_os("EMBEDROUTE_MODELS_DIR") {
+        push_dir(std::path::Path::new(&env_dir));
+    }
+    push_dir(std::path::Path::new("models"));
+    if let Some(parent) = cfg.model_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        push_dir(parent);
+    }
+    roots
 }
 
 impl ServerRuntime {
@@ -469,6 +524,15 @@ impl ServerRuntime {
             .is_some_and(|v| {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
+        let auth_enabled = api_key.is_some() || admin_key.is_some() || tenants.is_some();
+        let enable_studio = cfg.enable_studio.unwrap_or(!auth_enabled);
+        let metrics_protect = cfg.metrics_protect.unwrap_or(false);
+        let max_body_bytes = cfg
+            .max_body_mb
+            .filter(|&mb| mb > 0)
+            .unwrap_or(DEFAULT_MAX_BODY_MB)
+            .saturating_mul(1024 * 1024);
+        let allowed_model_roots = Arc::new(collect_allowed_model_roots(cfg));
         Self {
             request_timeout: cfg
                 .request_timeout_ms
@@ -497,6 +561,34 @@ impl ServerRuntime {
             ha_lease,
             metrics: Arc::new(metrics::GatewayMetrics::default()),
             redact_pii,
+            enable_studio,
+            metrics_protect,
+            max_body_bytes,
+            allowed_model_roots,
+        }
+    }
+
+    pub fn validate_model_path(&self, raw: &std::path::Path) -> Result<PathBuf, String> {
+        if self.allowed_model_roots.is_empty() {
+            return Ok(raw.to_path_buf());
+        }
+        let canon = std::fs::canonicalize(raw).map_err(|_| {
+            format!(
+                "model path '{}' does not exist or is unreadable",
+                raw.display()
+            )
+        })?;
+        if self
+            .allowed_model_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+        {
+            Ok(canon)
+        } else {
+            Err(format!(
+                "path '{}' is outside allowed model directories (configure EMBEDROUTE_MODELS_DIR)",
+                raw.display()
+            ))
         }
     }
 
@@ -610,6 +702,14 @@ pub struct ServerConfig {
     pub rate_limit_rps: Option<f64>,
     #[serde(default)]
     pub cors_origins: Option<String>,
+    #[serde(default)]
+    pub enable_studio: Option<bool>,
+    #[serde(default)]
+    pub metrics_protect: Option<bool>,
+    #[serde(default)]
+    pub max_body_mb: Option<usize>,
+    #[serde(default)]
+    pub models_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -945,6 +1045,10 @@ pub fn build_embedder_from_spec(
         hybrid_alpha: base.and_then(|b| b.hybrid_alpha),
         rate_limit_rps: None,
         cors_origins: None,
+        enable_studio: None,
+        metrics_protect: None,
+        max_body_mb: None,
+        models_dir: None,
     };
     Ok(Arc::new(build_embedder_from_config_with_adapter(
         &entry_cfg,
@@ -1408,10 +1512,12 @@ pub fn run_retrieval_benchmark(
                 .map(|r| r as &dyn RetrievalReranker),
             RetrievalRerankStrategy::CrossEncoder => Some(&*cpu_emb as &dyn RetrievalReranker),
         };
+        let cpu_doc_matrix = embed_corpus_matrix(&*cpu_emb, corpus)?;
         for &mode in modes {
-            let out = evaluate_retrieval_corpus_with_reranker(
+            let out = evaluate_retrieval_corpus_with_matrix(
                 &*cpu_emb,
                 corpus,
+                &cpu_doc_matrix,
                 mode,
                 iters.min(5),
                 cpu_reranker,
@@ -1471,10 +1577,12 @@ pub fn run_retrieval_benchmark(
                 .map(|r| r as &dyn RetrievalReranker),
             RetrievalRerankStrategy::CrossEncoder => Some(&*emb as &dyn RetrievalReranker),
         };
+        let emb_doc_matrix = embed_corpus_matrix(&*emb, corpus)?;
         for &mode in modes {
-            let out = evaluate_retrieval_corpus_with_reranker(
+            let out = evaluate_retrieval_corpus_with_matrix(
                 &*emb,
                 corpus,
+                &emb_doc_matrix,
                 mode,
                 iters,
                 emb_reranker,

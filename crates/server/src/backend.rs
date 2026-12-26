@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -277,8 +278,20 @@ impl RunningChatSlot {
 struct CausalScheduler {
     ctx: Arc<GpuContext>,
     decoder: Arc<GpuCausalDecoder>,
-    tx: mpsc::Sender<ScheduledChatJob>,
+    tx: mpsc::SyncSender<ScheduledChatJob>,
+    healthy: Arc<AtomicBool>,
+    queue_depth: Arc<AtomicUsize>,
+    rejected_total: Arc<AtomicU64>,
     preemptions_total: Arc<AtomicU64>,
+}
+
+fn resolve_scheduler_queue_cap() -> usize {
+    std::env::var("EMBEDROUTE_SCHEDULER_QUEUE_CAP")
+        .ok()
+        .or_else(|| std::env::var("EMBEDROUTE_BATCHER_QUEUE_CAP").ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(crate::batcher::DEFAULT_BATCHER_QUEUE_CAP)
 }
 
 impl CausalScheduler {
@@ -287,9 +300,15 @@ impl CausalScheduler {
     }
 
     fn from_shared(ctx: Arc<GpuContext>, decoder: Arc<GpuCausalDecoder>) -> Self {
-        let (tx, rx) = mpsc::channel::<ScheduledChatJob>();
+        let queue_cap = resolve_scheduler_queue_cap();
+        let (tx, rx) = mpsc::sync_channel::<ScheduledChatJob>(queue_cap);
         let worker_ctx = ctx.clone();
         let worker_dec = decoder.clone();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let worker_healthy = healthy.clone();
+        let queue_depth = Arc::new(AtomicUsize::new(0));
+        let worker_depth = queue_depth.clone();
+        let rejected_total = Arc::new(AtomicU64::new(0));
         let preemptions_total = Arc::new(AtomicU64::new(0));
         let worker_preemptions = preemptions_total.clone();
         let max_ctx = decoder.max_context_len().unwrap_or(1);
@@ -310,87 +329,186 @@ impl CausalScheduler {
                 let mut running: Vec<RunningChatSlot> = Vec::new();
                 let mut channel_open = true;
 
-                while channel_open
-                    || !waiting.is_empty()
-                    || !prefill_queue.is_empty()
-                    || !running.is_empty()
-                {
-                    if waiting.is_empty() && prefill_queue.is_empty() && running.is_empty() {
-                        match rx.recv() {
-                            Ok(job) => waiting.push_back(job),
-                            Err(_) => break,
+                let run_res = catch_unwind(AssertUnwindSafe(|| {
+                    while channel_open
+                        || !waiting.is_empty()
+                        || !prefill_queue.is_empty()
+                        || !running.is_empty()
+                    {
+                        if waiting.is_empty() && prefill_queue.is_empty() && running.is_empty() {
+                            match rx.recv() {
+                                Ok(job) => {
+                                    worker_depth.fetch_sub(1, Ordering::Relaxed);
+                                    waiting.push_back(job);
+                                }
+                                Err(_) => break,
+                            }
                         }
-                    }
-                    if channel_open {
-                        loop {
-                            match rx.try_recv() {
-                                Ok(job) => waiting.push_back(job),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    channel_open = false;
-                                    break;
+                        if channel_open {
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(job) => {
+                                        worker_depth.fetch_sub(1, Ordering::Relaxed);
+                                        waiting.push_back(job);
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        channel_open = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    while running.len() + prefill_queue.len() < max_batch {
-                        let Some(job) = waiting.pop_front() else {
-                            break;
-                        };
-                        let sample_mode = sample_mode_for(
-                            job.sampling,
-                            job.json_mask.as_ref(),
-                            job.vocab_pieces.as_deref().map(Vec::as_slice),
-                            job.eos_token_id,
-                            &job.prompt_ids,
-                            vocab_size,
-                            job.prior_emitted,
-                        );
-                        match worker_dec.begin_prefill_chunk_for_scheduler(&job.prompt_ids) {
-                            Ok(state) => {
-                                prefill_queue.push_back(PendingPrefill {
-                                    state,
-                                    job,
-                                    sample_mode,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = job.token_tx.send(Err(err.to_string()));
+                        while running.len() + prefill_queue.len() < max_batch {
+                            let Some(job) = waiting.pop_front() else {
+                                break;
+                            };
+                            let sample_mode = sample_mode_for(
+                                job.sampling,
+                                job.json_mask.as_ref(),
+                                job.vocab_pieces.as_deref().map(Vec::as_slice),
+                                job.eos_token_id,
+                                &job.prompt_ids,
+                                vocab_size,
+                                job.prior_emitted,
+                            );
+                            match worker_dec.begin_prefill_chunk_for_scheduler(&job.prompt_ids) {
+                                Ok(state) => {
+                                    prefill_queue.push_back(PendingPrefill {
+                                        state,
+                                        job,
+                                        sample_mode,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = job.token_tx.send(Err(err.to_string()));
+                                }
                             }
                         }
-                    }
 
-                    if let Some(mut pending) = prefill_queue.pop_front() {
-                        match worker_dec.step_prefill_chunk_for_scheduler(
-                            &worker_ctx,
-                            &mut pending.state,
-                            prefill_chunk_tokens,
-                            pending.sample_mode.clone(),
-                        ) {
-                            Ok(None) => {
-                                prefill_queue.push_back(pending);
+                        if let Some(mut pending) = prefill_queue.pop_front() {
+                            match worker_dec.step_prefill_chunk_for_scheduler(
+                                &worker_ctx,
+                                &mut pending.state,
+                                prefill_chunk_tokens,
+                                pending.sample_mode.clone(),
+                            ) {
+                                Ok(None) => {
+                                    prefill_queue.push_back(pending);
+                                }
+                                Ok(Some(row_out)) => {
+                                    let initial_seen = pending.job.prompt_ids;
+                                    let mut r = RunningChatSlot {
+                                        slot: pending.state.slot,
+                                        sampling: pending.job.sampling,
+                                        eos_token_id: pending.job.eos_token_id,
+                                        vocab_pieces: pending.job.vocab_pieces,
+                                        json_mask: pending.job.json_mask,
+                                        token_tx: pending.job.token_tx,
+                                        seen_tokens: initial_seen,
+                                        emitted: pending.job.prior_emitted,
+                                        preemptions: pending.job.preemptions,
+                                    };
+                                    let tok = r.select_from_output(&row_out);
+                                    let hit_eos = Some(tok) == r.eos_token_id;
+                                    let at_cap = r.slot.cur_len >= max_ctx;
+                                    if hit_eos || at_cap || r.sampling.max_tokens == 0 {
+                                        let _ = r.token_tx.send(Ok(None));
+                                        let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                    } else {
+                                        r.seen_tokens.push(tok);
+                                        r.emitted += 1;
+                                        let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
+                                        if !client_open
+                                            || r.emitted >= r.sampling.max_tokens
+                                            || r.slot.cur_len + 1 >= max_ctx
+                                        {
+                                            let _ = r.token_tx.send(Ok(None));
+                                            let _ =
+                                                worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                        } else {
+                                            r.slot.next_token_pending = Some(tok);
+                                            running.push(r);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = pending.job.token_tx.send(Err(err.to_string()));
+                                    let _ = worker_dec
+                                        .finish_slot_for_scheduler(pending.state.slot, false);
+                                }
                             }
-                            Ok(Some(row_out)) => {
-                                let initial_seen = pending.job.prompt_ids;
-                                let mut r = RunningChatSlot {
-                                    slot: pending.state.slot,
-                                    sampling: pending.job.sampling,
-                                    eos_token_id: pending.job.eos_token_id,
-                                    vocab_pieces: pending.job.vocab_pieces,
-                                    json_mask: pending.job.json_mask,
-                                    token_tx: pending.job.token_tx,
-                                    seen_tokens: initial_seen,
-                                    emitted: pending.job.prior_emitted,
-                                    preemptions: pending.job.preemptions,
-                                };
-                                let tok = r.select_from_output(&row_out);
-                                let hit_eos = Some(tok) == r.eos_token_id;
-                                let at_cap = r.slot.cur_len >= max_ctx;
-                                if hit_eos || at_cap || r.sampling.max_tokens == 0 {
-                                    let _ = r.token_tx.send(Ok(None));
-                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                } else {
+                        }
+
+                        if running.is_empty() {
+                            continue;
+                        }
+
+                        let sample_modes: Vec<RowSampleMode> = running
+                            .iter()
+                            .map(|r| {
+                                sample_mode_for(
+                                    r.sampling,
+                                    r.json_mask.as_ref(),
+                                    r.vocab_pieces.as_deref().map(Vec::as_slice),
+                                    r.eos_token_id,
+                                    &r.seen_tokens,
+                                    vocab_size,
+                                    r.emitted,
+                                )
+                            })
+                            .collect();
+                        let mut slots: Vec<DecodeActiveSlot> =
+                            running.iter().map(|r| r.slot.clone()).collect();
+                        match worker_dec.step_batch_isolated_for_scheduler(
+                            &worker_ctx,
+                            &mut slots,
+                            &sample_modes,
+                        ) {
+                            Ok(outcome) => {
+                                let mut active: Vec<Option<RunningChatSlot>> =
+                                    running.drain(..).map(Some).collect();
+                                for (failed_idx, failure) in outcome.failed {
+                                    let Some(bad) = active[failed_idx].take() else {
+                                        continue;
+                                    };
+                                    match failure {
+                                        BatchSlotFailure::OutOfPages(_)
+                                            if bad.preemptions < MAX_SLOT_PREEMPTIONS =>
+                                        {
+                                            worker_preemptions.fetch_add(1, Ordering::Relaxed);
+                                            waiting.push_back(ScheduledChatJob {
+                                                prompt_ids: bad.seen_tokens,
+                                                sampling: bad.sampling,
+                                                eos_token_id: bad.eos_token_id,
+                                                vocab_pieces: bad.vocab_pieces,
+                                                json_mask: bad.json_mask,
+                                                token_tx: bad.token_tx,
+                                                prior_emitted: bad.emitted,
+                                                preemptions: bad.preemptions + 1,
+                                            });
+                                        }
+                                        BatchSlotFailure::OutOfPages(msg)
+                                        | BatchSlotFailure::Fatal(msg) => {
+                                            let _ = bad.token_tx.send(Err(msg));
+                                        }
+                                    }
+                                }
+                                let mut next_running = Vec::with_capacity(outcome.outputs.len());
+                                for (idx, row_out) in outcome.outputs {
+                                    let Some(mut r) = active[idx].take() else {
+                                        continue;
+                                    };
+                                    r.slot = slots[idx].clone();
+                                    let tok = r.select_from_output(&row_out);
+                                    let hit_eos =
+                                        Some(tok) == r.eos_token_id || r.slot.cur_len >= max_ctx;
+                                    if hit_eos {
+                                        let _ = r.token_tx.send(Ok(None));
+                                        let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
+                                        continue;
+                                    }
                                     r.seen_tokens.push(tok);
                                     r.emitted += 1;
                                     let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
@@ -400,118 +518,55 @@ impl CausalScheduler {
                                     {
                                         let _ = r.token_tx.send(Ok(None));
                                         let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                    } else {
-                                        r.slot.next_token_pending = Some(tok);
-                                        running.push(r);
+                                        continue;
                                     }
+                                    r.slot.next_token_pending = Some(tok);
+                                    next_running.push(r);
                                 }
+                                running = next_running;
                             }
                             Err(err) => {
-                                let _ = pending.job.token_tx.send(Err(err.to_string()));
-                                let _ =
-                                    worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
+                                let msg = err.to_string();
+                                for (r, slot) in running.drain(..).zip(slots) {
+                                    let _ = r.token_tx.send(Err(msg.clone()));
+                                    let _ = worker_dec.finish_slot_for_scheduler(slot, false);
+                                }
                             }
                         }
                     }
-
-                    if running.is_empty() {
-                        continue;
+                    for pending in prefill_queue.drain(..) {
+                        let _ = worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
                     }
-
-                    let sample_modes: Vec<RowSampleMode> = running
-                        .iter()
-                        .map(|r| {
-                            sample_mode_for(
-                                r.sampling,
-                                r.json_mask.as_ref(),
-                                r.vocab_pieces.as_deref().map(Vec::as_slice),
-                                r.eos_token_id,
-                                &r.seen_tokens,
-                                vocab_size,
-                                r.emitted,
-                            )
-                        })
-                        .collect();
-                    let mut slots: Vec<DecodeActiveSlot> =
-                        running.iter().map(|r| r.slot.clone()).collect();
-                    match worker_dec.step_batch_isolated_for_scheduler(
-                        &worker_ctx,
-                        &mut slots,
-                        &sample_modes,
-                    ) {
-                        Ok(outcome) => {
-                            let mut active: Vec<Option<RunningChatSlot>> =
-                                running.drain(..).map(Some).collect();
-                            for (failed_idx, failure) in outcome.failed {
-                                let Some(bad) = active[failed_idx].take() else {
-                                    continue;
-                                };
-                                match failure {
-                                    BatchSlotFailure::OutOfPages(_)
-                                        if bad.preemptions < MAX_SLOT_PREEMPTIONS =>
-                                    {
-                                        worker_preemptions.fetch_add(1, Ordering::Relaxed);
-                                        waiting.push_back(ScheduledChatJob {
-                                            prompt_ids: bad.seen_tokens,
-                                            sampling: bad.sampling,
-                                            eos_token_id: bad.eos_token_id,
-                                            vocab_pieces: bad.vocab_pieces,
-                                            json_mask: bad.json_mask,
-                                            token_tx: bad.token_tx,
-                                            prior_emitted: bad.emitted,
-                                            preemptions: bad.preemptions + 1,
-                                        });
-                                    }
-                                    BatchSlotFailure::OutOfPages(msg)
-                                    | BatchSlotFailure::Fatal(msg) => {
-                                        let _ = bad.token_tx.send(Err(msg));
-                                    }
-                                }
-                            }
-                            let mut next_running = Vec::with_capacity(outcome.outputs.len());
-                            for (idx, row_out) in outcome.outputs {
-                                let Some(mut r) = active[idx].take() else {
-                                    continue;
-                                };
-                                r.slot = slots[idx].clone();
-                                let tok = r.select_from_output(&row_out);
-                                let hit_eos =
-                                    Some(tok) == r.eos_token_id || r.slot.cur_len >= max_ctx;
-                                if hit_eos {
-                                    let _ = r.token_tx.send(Ok(None));
-                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                    continue;
-                                }
-                                r.seen_tokens.push(tok);
-                                r.emitted += 1;
-                                let client_open = r.token_tx.send(Ok(Some(tok))).is_ok();
-                                if !client_open
-                                    || r.emitted >= r.sampling.max_tokens
-                                    || r.slot.cur_len + 1 >= max_ctx
-                                {
-                                    let _ = r.token_tx.send(Ok(None));
-                                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, true);
-                                    continue;
-                                }
-                                r.slot.next_token_pending = Some(tok);
-                                next_running.push(r);
-                            }
-                            running = next_running;
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            for (r, slot) in running.drain(..).zip(slots) {
-                                let _ = r.token_tx.send(Err(msg.clone()));
-                                let _ = worker_dec.finish_slot_for_scheduler(slot, false);
-                            }
-                        }
+                    for r in running.drain(..) {
+                        let _ = worker_dec.finish_slot_for_scheduler(r.slot, false);
                     }
-                }
-                for pending in prefill_queue {
-                    let _ = worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
-                }
-                for r in running {
-                    let _ = worker_dec.finish_slot_for_scheduler(r.slot, false);
+                }));
+                if let Err(payload) = run_res {
+                    let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    tracing::error!(error = %msg, "causal scheduler worker panicked");
+                    worker_healthy.store(false, Ordering::Release);
+                    let err_msg = format!("causal scheduler panicked: {msg}");
+                    for job in waiting.drain(..) {
+                        let _ = job.token_tx.send(Err(err_msg.clone()));
+                    }
+                    for pending in prefill_queue.drain(..) {
+                        let _ = pending.job.token_tx.send(Err(err_msg.clone()));
+                        let _ = worker_dec.finish_slot_for_scheduler(pending.state.slot, false);
+                    }
+                    for r in running.drain(..) {
+                        let _ = r.token_tx.send(Err(err_msg.clone()));
+                        let _ = worker_dec.finish_slot_for_scheduler(r.slot, false);
+                    }
+                    while let Ok(job) = rx.try_recv() {
+                        worker_depth.fetch_sub(1, Ordering::Relaxed);
+                        let _ = job.token_tx.send(Err(err_msg.clone()));
+                    }
                 }
             });
 
@@ -519,8 +574,15 @@ impl CausalScheduler {
             ctx,
             decoder,
             tx,
+            healthy,
+            queue_depth,
+            rejected_total,
             preemptions_total,
         }
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire) && self.ctx.is_healthy()
     }
 }
 
@@ -977,6 +1039,44 @@ impl BertEmbedder {
 
     pub fn stats(&self) -> BatcherStats {
         self.stats.snapshot()
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        let gpu_ok = self.gpu_context().is_none_or(|c| c.is_healthy());
+        let batcher_ok = self.batcher.as_ref().is_none_or(TokenBatcher::is_healthy);
+        let sched_ok = self.decoder.as_deref().is_none_or(|d| match d {
+            CausalEngine::Gpu(s) => s.is_healthy(),
+            CausalEngine::Speculative(inner) => inner.1.is_healthy(),
+            CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => true,
+        });
+        gpu_ok && batcher_ok && sched_ok
+    }
+
+    pub fn gpu_errors_total(&self) -> u64 {
+        self.gpu_context().map_or(0, |c| c.gpu_errors_total())
+    }
+
+    pub fn batcher_queue_depth(&self) -> usize {
+        let emb_depth = self.batcher.as_ref().map_or(0, TokenBatcher::queue_depth);
+        let sched_depth = self.decoder.as_deref().map_or(0, |d| match d {
+            CausalEngine::Gpu(s) => s.queue_depth.load(Ordering::Relaxed),
+            CausalEngine::Speculative(inner) => inner.1.queue_depth.load(Ordering::Relaxed),
+            CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => 0,
+        });
+        emb_depth + sched_depth
+    }
+
+    pub fn batcher_rejected_total(&self) -> u64 {
+        let emb_rej = self
+            .batcher
+            .as_ref()
+            .map_or(0, TokenBatcher::rejected_total);
+        let sched_rej = self.decoder.as_deref().map_or(0, |d| match d {
+            CausalEngine::Gpu(s) => s.rejected_total.load(Ordering::Relaxed),
+            CausalEngine::Speculative(inner) => inner.1.rejected_total.load(Ordering::Relaxed),
+            CausalEngine::Cpu(_) | CausalEngine::Pipeline(_) => 0,
+        });
+        emb_rej + sched_rej
     }
 
     pub fn gpu_context(&self) -> Option<&Arc<GpuContext>> {
@@ -1491,20 +1591,39 @@ impl BertEmbedder {
                              json_mask: Option<JsonMaskState>,
                              emit: &mut dyn FnMut(u32) -> bool|
          -> Result<(), RouterError> {
+            if !sched.is_healthy() {
+                return Err(RouterError::EmbedFailed(
+                    "causal scheduler is unhealthy".to_string(),
+                ));
+            }
             let (token_tx, token_rx) = mpsc::channel();
-            sched
-                .tx
-                .send(ScheduledChatJob {
-                    prompt_ids,
-                    sampling,
-                    eos_token_id: eos,
-                    vocab_pieces,
-                    json_mask,
-                    token_tx,
-                    prior_emitted: 0,
-                    preemptions: 0,
-                })
-                .map_err(|_| RouterError::EmbedFailed("causal scheduler stopped".to_string()))?;
+            sched.queue_depth.fetch_add(1, Ordering::Relaxed);
+            match sched.tx.try_send(ScheduledChatJob {
+                prompt_ids,
+                sampling,
+                eos_token_id: eos,
+                vocab_pieces,
+                json_mask,
+                token_tx,
+                prior_emitted: 0,
+                preemptions: 0,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    sched.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    sched.rejected_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(RouterError::EmbedFailed(
+                        "causal scheduler queue is full".to_string(),
+                    ));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    sched.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    sched.healthy.store(false, Ordering::Release);
+                    return Err(RouterError::EmbedFailed(
+                        "causal scheduler stopped".to_string(),
+                    ));
+                }
+            }
             while let Ok(msg) = token_rx.recv() {
                 match msg {
                     Ok(Some(id)) => {

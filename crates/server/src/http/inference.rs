@@ -62,12 +62,15 @@ pub(super) async fn embeddings(
             let tokens: usize = inputs.iter().map(|t| embedder.count_tokens(t)).sum();
             let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
             let raw_vectors = embedder.embed_batch(&refs).map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: err.to_string(),
-                    }),
-                )
+                let msg = err.to_string();
+                let status = if msg.contains("queue is full") {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else if msg.contains("unhealthy") || msg.contains("panicked") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (status, Json(ErrorBody { error: msg }))
             })?;
             let vectors = apply_matryoshka(raw_vectors, dimensions, model_dim)
                 .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;

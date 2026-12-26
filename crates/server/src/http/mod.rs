@@ -432,6 +432,7 @@ pub(super) struct ErrorBody {
 }
 
 pub fn build_http_router(state: AppState) -> Router {
+    let max_body_bytes = state.runtime.max_body_bytes.max(1024);
     Router::new()
         .route("/", get(studio_ui))
         .route("/assets/{*path}", get(studio_asset))
@@ -453,14 +454,20 @@ pub fn build_http_router(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/{id}", delete(unload_model))
-        .route("/v1/embeddings", post(embeddings))
+        .route(
+            "/v1/embeddings",
+            post(embeddings).layer(DefaultBodyLimit::max(max_body_bytes)),
+        )
         .route(
             "/v1/embeddings/image",
             post(image_embeddings).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/v1/vision/models", get(vision_models))
         .route("/v1/vision/load", post(load_vision_model))
-        .route("/v1/rerank", post(rerank))
+        .route(
+            "/v1/rerank",
+            post(rerank).layer(DefaultBodyLimit::max(max_body_bytes)),
+        )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/route", post(route))
         .route("/v1/routes/reload", post(reload_routes))
@@ -598,6 +605,24 @@ async fn request_context_middleware(
 
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    let is_studio_route = path.starts_with("/v1/studio/");
+    if is_studio_route && !state.runtime.enable_studio {
+        let mut res = (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "studio endpoints are disabled (set EMBEDROUTE_ENABLE_STUDIO=true)"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+        attach_audit_and_cors(&mut res, &state, &req_id);
+        return res;
+    }
+
+    let is_studio_compute_route = matches!(
+        path.as_str(),
+        "/v1/studio/bench" | "/v1/studio/bench-retrieval" | "/v1/studio/verify"
+    ) || (method == "POST" && path == "/v1/studio/downloads");
     let is_admin_route = matches!(
         path.as_str(),
         "/v1/routes/mutate"
@@ -607,7 +632,12 @@ async fn request_context_middleware(
             | "/v1/models/load"
             | "/v1/vision/load"
             | "/v1/gateway/upstreams"
-    ) || (method == "DELETE" && path.starts_with("/v1/models/"));
+            | "/v1/studio/bench"
+            | "/v1/studio/bench-retrieval"
+            | "/v1/studio/verify"
+    ) || (method == "DELETE" && path.starts_with("/v1/models/"))
+        || (method == "POST" && path == "/v1/studio/downloads")
+        || (method == "DELETE" && path.starts_with("/v1/studio/downloads/"));
 
     let mut req = req;
     let auth_header = req
@@ -620,6 +650,33 @@ async fn request_context_middleware(
         .get("x-tenant-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+
+    if path == "/metrics" && state.runtime.metrics_protect {
+        let authorized = if let Some(tenant_registry) = &state.runtime.tenants {
+            matches!(
+                tenant_registry.authenticate(auth_header.as_deref()),
+                Some((ctx, _)) if ctx.is_admin
+            )
+        } else {
+            let required_key = state
+                .runtime
+                .admin_key
+                .as_deref()
+                .or(state.runtime.api_key.as_deref());
+            required_key.is_some() && verify_bearer(required_key, auth_header.as_deref())
+        };
+        if !authorized {
+            let mut res = (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    error: "unauthorized".to_string(),
+                }),
+            )
+                .into_response();
+            attach_audit_and_cors(&mut res, &state, &req_id);
+            return res;
+        }
+    }
 
     if path.starts_with("/v1/") {
         if let Some(tenant_registry) = &state.runtime.tenants {
@@ -659,7 +716,7 @@ async fn request_context_middleware(
                         attach_audit_and_cors(&mut res, &state, &req_id);
                         return res;
                     }
-                    if !allowed && !path.starts_with("/v1/studio/") {
+                    if !allowed && (!is_studio_route || is_studio_compute_route) {
                         state
                             .runtime
                             .metrics
@@ -718,7 +775,8 @@ async fn request_context_middleware(
         }
     }
 
-    let is_compute_route = path.starts_with("/v1/") && !path.starts_with("/v1/studio/");
+    let is_compute_route =
+        path.starts_with("/v1/") && (!is_studio_route || is_studio_compute_route);
     if is_compute_route
         && let Some(limiter) = &state.runtime.rate_limiter
         && !limiter.allow()
@@ -829,6 +887,15 @@ where
 }
 
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if !state.embedder.is_healthy() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "unhealthy",
+                "error": "gpu context or inference worker is unhealthy",
+            })),
+        );
+    }
     match state.router.current() {
         Ok(rt) => (
             StatusCode::OK,
@@ -878,6 +945,22 @@ async fn load_model(
                 error: "model id must be non-empty".to_string(),
             }),
         ));
+    }
+    state
+        .runtime
+        .validate_model_path(&spec.model_path)
+        .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
+    if let Some(vp) = &spec.vocab_path {
+        state
+            .runtime
+            .validate_model_path(vp)
+            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
+    }
+    if let Some(cp) = &spec.config_path {
+        state
+            .runtime
+            .validate_model_path(cp)
+            .map_err(|error| (StatusCode::FORBIDDEN, Json(ErrorBody { error })))?;
     }
     let base_cfg = state.base_config.clone();
     let registry = state.registry.clone();
@@ -982,6 +1065,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .map_or((0, 0, 0, 0), |(s, p)| {
             (s.used_pages, s.total_pages, s.cached_prefixes, p)
         });
+    let gpu_healthy = usize::from(state.embedder.is_healthy());
+    let gpu_errors_total = state.embedder.gpu_errors_total();
+    let batcher_queue_depth = state.embedder.batcher_queue_depth();
+    let batcher_rejected_total = state.embedder.batcher_rejected_total();
     let body = format!(
         "# TYPE embedroute_router_requests_total counter\n\
          embedroute_router_requests_total {}\n\
@@ -1022,7 +1109,15 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          # TYPE embedroute_kv_cached_prefixes gauge\n\
          embedroute_kv_cached_prefixes {}\n\
          # TYPE embedroute_kv_preemptions_total counter\n\
-         embedroute_kv_preemptions_total {}\n",
+         embedroute_kv_preemptions_total {}\n\
+         # TYPE embedroute_gpu_healthy gauge\n\
+         embedroute_gpu_healthy {}\n\
+         # TYPE embedroute_gpu_errors_total counter\n\
+         embedroute_gpu_errors_total {}\n\
+         # TYPE embedroute_batcher_queue_depth gauge\n\
+         embedroute_batcher_queue_depth {}\n\
+         # TYPE embedroute_batcher_rejected_total counter\n\
+         embedroute_batcher_rejected_total {}\n",
         r.total_requests,
         r.l1_hits,
         r.l1_5_hits,
@@ -1043,6 +1138,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         kv_total,
         kv_prefixes,
         kv_preemptions,
+        gpu_healthy,
+        gpu_errors_total,
+        batcher_queue_depth,
+        batcher_rejected_total,
     );
     let extra = state.runtime.metrics.render_prometheus();
     (
@@ -1054,16 +1153,22 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let healthy = state.embedder.is_healthy();
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let body = HealthResponse {
-        status: "ok",
+        status: if healthy { "ok" } else { "unhealthy" },
         backend: state.embedder.backend_kind(),
         arch: state.embedder.arch_kind(),
         precision: state.embedder.precision_kind(),
         adapter: state.embedder.adapter_name(),
         model: state.embedder.model_name(),
     };
-    Json(serde_json::to_value(body).unwrap_or_default())
+    (status, Json(serde_json::to_value(body).unwrap_or_default()))
 }
 
 #[derive(Clone, Default)]

@@ -15,6 +15,10 @@ pub enum GpuError {
     MapRange(#[from] wgpu::MapRangeError),
     #[error("buffer mapping callback dropped before completing")]
     MappingChannelClosed,
+    #[error("gpu device lost or unhealthy")]
+    DeviceLost,
+    #[error("gpu readback timed out after {0:?}")]
+    ReadbackTimeout(std::time::Duration),
     #[error("buffer length {0} exceeds u32 GPU dispatch bounds")]
     LengthOverflow(usize),
     #[error("scratch lock poisoned")]

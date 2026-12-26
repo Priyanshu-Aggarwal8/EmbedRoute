@@ -1,4 +1,5 @@
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 use bytemuck::Pod;
 use wgpu::util::DeviceExt;
@@ -81,23 +82,73 @@ pub fn staging_read_buffer(ctx: &GpuContext, label: &str, byte_len: u64) -> wgpu
     })
 }
 
+const DEFAULT_READBACK_TIMEOUT_MS: u64 = 30_000;
+
+fn readback_timeout() -> Option<Duration> {
+    static TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
+    *TIMEOUT.get_or_init(
+        || match std::env::var("EMBEDROUTE_GPU_READBACK_TIMEOUT_MS") {
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(0) => None,
+                Ok(ms) => Some(Duration::from_millis(ms)),
+                Err(_) => Some(Duration::from_millis(DEFAULT_READBACK_TIMEOUT_MS)),
+            },
+            Err(_) => Some(Duration::from_millis(DEFAULT_READBACK_TIMEOUT_MS)),
+        },
+    )
+}
+
 pub fn map_readback_pod_range<T: Pod>(
     ctx: &GpuContext,
     staging: &wgpu::Buffer,
     byte_len: u64,
 ) -> Result<Vec<T>, GpuError> {
+    if !ctx.is_healthy() {
+        return Err(GpuError::DeviceLost);
+    }
     let slice = staging.slice(..byte_len);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
 
-    ctx.device.poll(wgpu::PollType::Wait {
+    let timeout = readback_timeout();
+    let poll_res = ctx.device.poll(wgpu::PollType::Wait {
         submission_index: None,
-        timeout: None,
-    })?;
+        timeout,
+    });
+    match poll_res {
+        Ok(_) => {}
+        Err(wgpu::PollError::Timeout) => {
+            ctx.mark_unhealthy();
+            return Err(GpuError::ReadbackTimeout(timeout.unwrap_or_else(|| {
+                Duration::from_millis(DEFAULT_READBACK_TIMEOUT_MS)
+            })));
+        }
+        Err(err) => {
+            ctx.mark_unhealthy();
+            return Err(GpuError::Poll(err));
+        }
+    }
 
-    rx.recv().map_err(|_| GpuError::MappingChannelClosed)??;
+    let map_res = match timeout {
+        Some(dur) => match rx.recv_timeout(dur) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                ctx.mark_unhealthy();
+                return Err(GpuError::ReadbackTimeout(dur));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                ctx.mark_unhealthy();
+                return Err(GpuError::MappingChannelClosed);
+            }
+        },
+        None => rx.recv().map_err(|_| {
+            ctx.mark_unhealthy();
+            GpuError::MappingChannelClosed
+        })?,
+    };
+    map_res?;
 
     let mapped = slice.get_mapped_range()?;
     let result = bytemuck::cast_slice(&mapped).to_vec();
