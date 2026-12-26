@@ -49,6 +49,8 @@
   - Added `attention_fa2_d64.wgsl` and `attention_fa2_d32.wgsl` (`37` `naga`-validated shaders) wired across BERT, Nomic, ModernBERT, Decoder, and Pipeline shards (`3.39×` faster isolated `d64` attention, `2.18×` faster E2E `bge-small` long prompts on MX450 Vulkan).
   - Re-captured Colab Tesla T4 `BAAI/bge-base-en-v1.5` (`68b5b21`, `120 OK / 0 Err`): `f16_hw` long-prompt `14.5` → **`20.9 vec/s` (`+44.1%`)** and `q4_k` `BM=4, BN=64` **`216.7` / `7.5 vec/s` (`2.97×` / `2.21×`)**.
   - Added `EMBEDROUTE_PRECISION` support to `real_qwen2_gqa_causal_decode_matches_cpu_golden` and verified `f16_packed`/`f16_hw` exact 4/4 greedy token parity on 2 GB MX450.
+- **`v7.2.1` (Causal Single-Allocation, Sibling Model Containment & OOM Safety):**
+  - Included the `models/` root in `collect_allowed_model_roots`, eliminated duplicate `GpuModernBertModel` allocation on causal decoders (~50% VRAM saved), added `wgpu::ErrorScopeGuard` OOM/validation checks returning `GpuError::Allocation`, honored `max_seq_len` in `GpuCausalDecoder`, and fixed `/v1/studio/verify` to compare causal next-token logits (`42/42` live HTTP checks passing).
 
 ## Deferred & Future Enhancements (`v7.x` & Ecosystem)
 - **Automated `crates.io` Trusted Publishing (OIDC):** Enable Trusted Publishing on `crates.io` settings to switch from `.env.local` tokens to `.github/workflows/publish-crates.yml`.

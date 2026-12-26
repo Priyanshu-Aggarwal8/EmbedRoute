@@ -18,7 +18,7 @@ Run `BERT`, `RoBERTa`, `Nomic`, and `ModernBERT` embeddings, semantic routing, a
 
 ---
 
-> **Project status:** `main` is at `7.2.0` (latest tagged release: `v7.2.0`). `v7.2.0` adds FlashAttention-2 `d32`/`d64` WGSL kernels (`2.18×` long-prompt E2E on MX450 Vulkan, `+44.1%` long-prompt `f16_hw` and `2.97×`/`2.21×` `q4_k` on Tesla T4), unblocks `Qwen2.5-0.5B-Instruct` on 2 GB GPUs, and stabilizes the core embedding & semantic routing stack.
+> **Project status:** `main` is at `7.2.1` (latest tagged release: `v7.2.1`). `v7.2.1` cuts causal decoder VRAM in half, fixes sibling model `403`s and async OOM buffer validation, and fixes causal `/v1/studio/verify` on top of `v7.2.0`'s FlashAttention-2 `d32`/`d64` kernels.
 
 ### Head-to-Head on Google Colab Tesla T4 (`BAAI/bge-small-en-v1.5` & `bge-base-en-v1.5`)
 

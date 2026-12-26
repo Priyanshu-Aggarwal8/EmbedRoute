@@ -2,6 +2,12 @@
 
 All notable releases of **EmbedRoute** are documented here.
 
+## [7.2.1] - 2026-12-26
+- **Sibling Model `403` Fix (`crates/server/src/lib.rs`):** Included `cfg.model_path`'s `models/` grandparent directory in `collect_allowed_model_roots` (matching `AppState::with_base_config`), fixing `403` rejections when loading/verifying sibling models advertised by `/v1/studio/catalog` while keeping arbitrary host paths blocked.
+- **Single-Allocation Causal Decoder (`crates/server/src/backend.rs`):** Stopped allocating a duplicate `GpuModernBertModel` alongside `GpuCausalDecoder` for `is_causal` models (`qwen2`, `llama`, `mistral`, `smollm2`), cutting causal VRAM usage roughly in half, wrapping GPU init in `catch_unwind` for graceful OOM fallback, and wiring `gpu_context()`, `weight_bytes()`, and `memory_breakdown()` to the decoder.
+- **OOM Error-Scope Validation & `max_seq_len` Cap (`crates/gpu-kernels/src/{decoder.rs,error.rs}`, `crates/server/src/backend.rs`):** Added `wgpu::ErrorScopeGuard` (`OutOfMemory` + `Validation`) checks in `GpuCausalDecoder::from_weights_full` returning `GpuError::Allocation` so poisoned buffers can never silently emit token `0` (`'!!!!!!!!'`), and honored `max_seq_len` when `EMBEDROUTE_MAX_CONTEXT` is unset.
+- **Causal `/v1/studio/verify` (`crates/server/src/http/studio.rs`):** Added `BertEmbedder::next_token_logits` so causal models verify next-token logits with normalized cosine similarity instead of running as a `ModernBert` encoder (`Qwen2.5-0.5B-Instruct` `i8` verified live on 2 GB MX450: `cos=0.990204`, `1.61s` chat; `q4_k` `1.18s` chat; `42/42` HTTP checks passing).
+
 ## [7.2.0] - 2026-12-26
 - **FlashAttention-2 `d32` / `d64` WGSL Kernels (`37` `naga`-validated shaders, `f8fa219`, `68b5b21`):** Added `attention_fa2_d64.wgsl` (`16×32×64`, `8 KiB` shared memory) and `attention_fa2_d32.wgsl` (`16×32×32`, `6 KiB` shared memory) with `16×` K/V reuse, pure-register `vec4<f32>`/`vec2<f32>` output accumulators, and 4-barrier row-wise online-softmax reductions, wired across BERT, Nomic, ModernBERT, Causal Decoder, and Pipeline Shards via shared `select_varlen_attention_shader_for` / `varlen_attention_workgroups` helpers. Reverted fallback `attention_hw_f16_varlen.wgsl` to the faster `TILE_K=64, TILE_D=32` baseline.
 - **Verified Long-Prompt & `Q4_K` Speedups (`BENCHMARKS.md §4.3–§4.4`):**
