@@ -640,7 +640,37 @@ Honest takeaways from the `768`-dim sweep:
 
 - **Cold start stays `10.8×–36×` faster:** `embedroute-f16_hw` starts in `3.67s` (`i4` in `2.56s`) vs `39.64s` for Infinity and `92.08s` for vLLM.
 - **Short-prompt regime (`bge-base`, `--prompt-repeat 1`):** `embedroute-f16_hw` (`433.2 vec/s`) still edges out Infinity (`419.8 vec/s`, lower p95/p99), while CUDA vLLM leads by `~31%` (`569.1 vec/s`).
-- **Compute-bound long-prompt regime (`bge-base`, `--prompt-repeat 20`):** Infinity (`39.9 vec/s`) and vLLM (`26.7 vec/s`) are `2.75×` and `1.84×` faster than `embedroute-f16_hw` (`14.5 vec/s`). Portable WGSL currently lacks Tensor Core MMA / FlashAttention-2 tiling, so long-sequence `768`-dim GEMM/attention is compute-bound — optimizing `matmul_bias_hw_f16.wgsl` and `matmul_bias_q4_k.wgsl` (which currently uses 1 column/thread without 2D register tiling, hence `73.0` / `3.4 vec/s`) is the top kernel performance priority.
+- **Compute-bound long-prompt regime (`bge-base`, `--prompt-repeat 20`):** Infinity (`39.9 vec/s`) and vLLM (`26.7 vec/s`) are `2.75×` and `1.84×` faster than `embedroute-f16_hw` (`14.5 vec/s`). Portable WGSL currently lacks Tensor Core MMA, and the `v7.1.0` `f16_hw` attention kernel was the dominant bottleneck (`64%` of wall time at `seq=512`). See §4.3 for the FlashAttention-2 `d32`/`d64` follow-up (`MX450 Vulkan`).
+
+### 4.3 FlashAttention-2 `d32`/`d64` Long-Prompt Optimization (`MX450 Vulkan`, post-`v7.1.0`)
+
+Profiling `bge-small-en-v1.5` (`bs=8, seq=512`, `m=4096`, `12` layers) on `NVIDIA GeForce MX450 (Vulkan)` isolated `attention_hw_f16_varlen.wgsl` at `869.88 ms` (`64.4%` of total) vs `271.07 ms` for `matmul_bias_hw_f16.wgsl` (`4×HH + HI + IH`). Adding `16×32` FlashAttention-2 WGSL kernels (`attention_fa2_d64.wgsl` & `attention_fa2_d32.wgsl`, `16×` K/V reuse, register `vec4<f32>`/`vec2<f32>` output accumulators, 4-barrier row reductions):
+
+- **Isolated 12-layer attention (`bs=8, seq=512`, `head_dim=64`, MX450 Vulkan):**
+  - `attention_varlen.wgsl` (`f32`): `1,471.43 ms`
+  - `attention_hw_f16_varlen.wgsl` (`v7.1.0`): `869.88 ms`
+  - **`attention_fa2_d64.wgsl`:** **`256.34 ms`** (**`3.39×`** faster than `f16_hw`, **`5.74×`** faster than `f32`, `max_abs_diff = 0.000006`)
+- **End-to-end HTTP `/v1/embeddings` (`bge-small-en-v1.5`, `f16_hw`, `head_dim=32`, MX450 Vulkan):**
+
+| Workload | `v7.1.0` p50 (vec/s) | `FA2 d32` p50 (vec/s) | Speedup |
+| --- | ---: | ---: | ---: |
+| `short_bs64` (`35` tok/seq, `bs=64`) | `248.4 ms` (`257.7`) | **`224.1 ms` (`285.6`)** | **`1.11×`** |
+| `long260_bs16` (`464` tok/seq, `bs=16`) | `2,321.6 ms` (`6.9`) | **`1,087.8 ms` (`14.7`)** | **`2.13×`** |
+| `long450_bs8` (`512` tok/seq, `bs=8`) | `1,377.3 ms` (`5.8`) | **`631.9 ms` (`12.7`)** | **`2.18×`** |
+
+*(Parity improved vs CPU golden: `bge-small` `f16_hw` `cos = 0.9999993` / `max_abs_diff = 5.81e-4`; `nomic-embed-text-v1.5` `f16_hw` `cos = 0.9999980` / `max_abs_diff = 2.28e-4`. Tesla T4 `bge-base` re-capture pending next Colab run.)*
+
+### 4.4 Real `Qwen2.5-0.5B-Instruct` Parity on 2 GB `MX450` (Vulkan, `--release`)
+
+`real_qwen2_gqa_causal_decode_matches_cpu_golden` now honors `EMBEDROUTE_PRECISION` (defaulting to `F32`, which OOMs at layer 10 on 2 GB VRAM). Measured on `NVIDIA GeForce MX450 (Vulkan)` against prompt `"The capital of France is"` (`151,936`-vocab logits, `24` GQA layers, `head_dim=64`, `FA2 d64` active for `f16_hw`):
+
+| Precision | Logits `max_abs_diff` | Logits Cosine | CPU Top-1 | GPU Top-1 | 4-Token Greedy Match |
+| --- | ---: | ---: | --- | --- | --- |
+| `f16_packed` | **`0.000155`** | **`1.000000`** | `(271, 16.76)` | `(271, 16.76)` | Exact (`4/4`: `[271, 785, 6722, 315]`) |
+| `f16_hw` (`FA2 d64`) | `0.128828` | **`0.999966`** | `(271, 16.76)` | `(271, 16.76)` | Exact (`4/4`: `[271, 785, 6722, 315]`) |
+| `i8_packed` | `2.707313` | `0.981589` | `(271, 16.76)` | `(198, 16.55)` | `[198, 785, 6722, 315]` |
+| `q4_k` | `7.504916` | `0.825346` | `(271, 16.76)` | `(198, 14.62)` | `[198, 785, 6722, 315]` |
+| `i4_packed` | `10.081794` | `0.691539` | `(271, 16.76)` | `(198, 14.76)` | `[198, 785, 6722, 315]` |
 
 ## 5. Pending Bare-Metal Vendor Captures
 

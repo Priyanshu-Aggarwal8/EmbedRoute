@@ -669,10 +669,30 @@ fn real_qwen2_gqa_causal_decode_matches_cpu_golden() {
     let weights = ModernBertWeights::from_safetensors_file(&model_path, cfg).expect("load weights");
     let tokenizer = AnyTokenizer::from_file(&tok_path).expect("load tokenizer");
 
+    let precision = match std::env::var("EMBEDROUTE_PRECISION")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "f32" => WeightPrecision::F32,
+        "f16" | "f16_packed" => WeightPrecision::F16Packed,
+        "f16_hw" | "hw_f16" | "f16_auto" => WeightPrecision::F16Auto,
+        "i8" | "i8_packed" => WeightPrecision::I8Packed,
+        "i4" | "i4_packed" => WeightPrecision::I4Packed,
+        "q4_k" | "q4k" => WeightPrecision::Q4K,
+        other => panic!("unsupported EMBEDROUTE_PRECISION='{other}'"),
+    };
+    let tol = match precision {
+        WeightPrecision::F32 => 1e-2,
+        WeightPrecision::F16Packed | WeightPrecision::F16Auto => 0.15,
+        WeightPrecision::I8Packed => 4.0,
+        WeightPrecision::I4Packed | WeightPrecision::Q4K => 15.0,
+    };
+
     let ctx = GpuContext::new().expect("gpu adapter");
-    let decoder =
-        GpuCausalDecoder::from_weights_with_context(&ctx, &weights, WeightPrecision::F32, 512)
-            .expect("gpu causal decoder");
+    let decoder = GpuCausalDecoder::from_weights_with_context(&ctx, &weights, precision, 512)
+        .expect("gpu causal decoder");
 
     let batch = tokenizer.encode("The capital of France is", 128);
     let cpu_logits = weights.next_token_logits_cpu(&batch.input_ids).unwrap();
@@ -680,7 +700,27 @@ fn real_qwen2_gqa_causal_decode_matches_cpu_golden() {
         .next_token_logits_gpu(&ctx, &batch.input_ids)
         .unwrap();
     let diff = max_abs_diff(&cpu_logits, &gpu_logits).unwrap();
-    assert!(diff <= 1e-2, "qwen2 logits max_abs_diff={diff}");
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in cpu_logits.iter().zip(gpu_logits.iter()) {
+        let (af, bf) = (*a as f64, *b as f64);
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    let cosine = dot / (na.sqrt() * nb.sqrt());
+    let argmax = |xs: &[f32]| {
+        xs.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, v)| (i, *v))
+            .unwrap()
+    };
+    let cpu_top = argmax(&cpu_logits);
+    let gpu_top = argmax(&gpu_logits);
+    eprintln!(
+        "qwen2 precision={precision:?} logits max_abs_diff={diff:.6} cosine={cosine:.6} cpu_top={cpu_top:?} gpu_top={gpu_top:?}"
+    );
+    assert!(diff <= tol, "qwen2 logits max_abs_diff={diff} > tol={tol}");
 
     let sampling = SamplingParams {
         max_tokens: 4,
@@ -693,5 +733,17 @@ fn real_qwen2_gqa_causal_decode_matches_cpu_golden() {
     let cpu_ids = weights
         .generate_cpu(&batch.input_ids, sampling, None)
         .unwrap();
-    assert_eq!(cpu_ids, gpu_ids);
+    eprintln!(
+        "qwen2 precision={precision:?} cpu_ids={cpu_ids:?} cpu_text={:?} gpu_ids={gpu_ids:?} gpu_text={:?}",
+        tokenizer.decode(&cpu_ids),
+        tokenizer.decode(&gpu_ids)
+    );
+    if matches!(
+        precision,
+        WeightPrecision::F32 | WeightPrecision::F16Packed | WeightPrecision::F16Auto
+    ) {
+        assert_eq!(cpu_ids, gpu_ids);
+    } else {
+        assert_eq!(gpu_ids.len(), cpu_ids.len());
+    }
 }

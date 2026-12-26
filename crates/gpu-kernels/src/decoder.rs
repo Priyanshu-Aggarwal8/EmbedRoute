@@ -8,7 +8,8 @@ use embedroute_core::{
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, U32PairParams, WeightPrecision, concat_qkv_weights,
-    select_matmul_shader, select_varlen_attention_shader, upload_linear_and_bias,
+    select_matmul_shader, select_varlen_attention_shader_for, upload_linear_and_bias,
+    varlen_attention_workgroups,
 };
 use crate::kernels::argmax::{ArgmaxParams, RowMaskedConfig, RowSampleConfig, SampleMaskedParams};
 use crate::kernels::attention::AttentionParams;
@@ -28,6 +29,7 @@ struct DecoderKernels {
     matmul_bias: CompiledKernel,
     split_qkv_rope: CompiledKernel,
     attention_varlen: CompiledKernel,
+    use_fa2_d64: bool,
     reshape_and_cache: CompiledKernel,
     attention_paged: CompiledKernel,
     attention_paged_splitk: Option<CompiledKernel>,
@@ -39,7 +41,12 @@ struct DecoderKernels {
 }
 
 impl DecoderKernels {
-    fn new(ctx: &GpuContext, precision: WeightPrecision, kv_precision: KvCachePrecision) -> Self {
+    fn new(
+        ctx: &GpuContext,
+        precision: WeightPrecision,
+        kv_precision: KvCachePrecision,
+        head_dim: usize,
+    ) -> Self {
         let (reshape_shader, paged_shader) = match kv_precision {
             KvCachePrecision::F32 => (
                 wgpu::include_wgsl!("shaders/reshape_and_cache.wgsl"),
@@ -76,11 +83,13 @@ impl DecoderKernels {
                 "dec-split-qkv-rope",
                 wgpu::include_wgsl!("shaders/split_qkv_rope_varlen.wgsl"),
             ),
-            attention_varlen: CompiledKernel::new(
-                ctx,
-                "dec-attn-varlen",
-                select_varlen_attention_shader(ctx, precision),
-            ),
+            attention_varlen: {
+                let (attn_shader, _) = select_varlen_attention_shader_for(ctx, precision, head_dim);
+                CompiledKernel::new(ctx, "dec-attn-varlen", attn_shader)
+            },
+            use_fa2_d64: precision == WeightPrecision::F16Auto
+                && ctx.supports_shader_f16
+                && matches!(head_dim, 32 | 64),
             reshape_and_cache: CompiledKernel::new(ctx, "dec-reshape-and-cache", reshape_shader),
             attention_paged: CompiledKernel::new(ctx, "dec-attn-paged", paged_shader),
             attention_paged_splitk: (kv_precision == KvCachePrecision::F32).then(|| {
@@ -1002,7 +1011,8 @@ impl GpuCausalDecoder {
             .into());
         }
 
-        let kernels = DecoderKernels::new(ctx, precision, kv_precision);
+        let head_dim = weights.config.hidden_size / weights.config.num_attention_heads;
+        let kernels = DecoderKernels::new(ctx, precision, kv_precision, head_dim);
         let h = weights.config.hidden_size;
         let word_embeddings =
             buffer::storage_read_f32(ctx, "dec-word-emb", weights.word_embeddings.as_slice());
@@ -2311,7 +2321,7 @@ impl GpuCausalDecoder {
                     encoder,
                     "dec-attn-varlen",
                     &bgs.attn_varlen,
-                    [num_tokens, heads, 1],
+                    varlen_attention_workgroups(self.kernels.use_fa2_d64, num_tokens, heads),
                 );
             } else if use_splitk
                 && let (Some(sk_k), Some(sk_r), Some(sk_bg), Some(skr_bg)) = (

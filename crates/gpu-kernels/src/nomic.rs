@@ -6,7 +6,7 @@ use embedroute_core::{CoreError, NomicConfig, NomicWeights, PoolingStrategy};
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, PoolParams, U32PairParams, WeightPrecision,
     concat_qkv_weights, pack_varlen_batch, run_chunked_batch, select_matmul_shader,
-    select_varlen_attention_shader, upload_linear_and_bias,
+    select_varlen_attention_shader_for, upload_linear_and_bias, varlen_attention_workgroups,
 };
 use crate::{
     GpuContext, GpuError, GpuMemoryBreakdown, buffer, dispatch::CompiledKernel,
@@ -35,14 +35,16 @@ struct NomicKernelCache {
     matmul_bias: CompiledKernel,
     split_qkv_rope: CompiledKernel,
     attention: CompiledKernel,
+    use_fa2_d64: bool,
     swiglu: CompiledKernel,
     pool_l2: CompiledKernel,
 }
 
 impl NomicKernelCache {
-    fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
+    fn new(ctx: &GpuContext, precision: WeightPrecision, head_dim: usize) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
-        let attn_shader = select_varlen_attention_shader(ctx, precision);
+        let (attn_shader, use_fa2_d64) =
+            select_varlen_attention_shader_for(ctx, precision, head_dim);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
@@ -66,6 +68,7 @@ impl NomicKernelCache {
                 wgpu::include_wgsl!("shaders/split_qkv_rope_varlen.wgsl"),
             ),
             attention: CompiledKernel::new(ctx, "nomic-attn-varlen", attn_shader),
+            use_fa2_d64,
             swiglu: CompiledKernel::new(
                 ctx,
                 "nomic-swiglu",
@@ -453,7 +456,8 @@ impl GpuNomicModel {
             .into());
         }
 
-        let kernels = NomicKernelCache::new(ctx, precision);
+        let head_dim = weights.config.hidden_size / weights.config.num_attention_heads;
+        let kernels = NomicKernelCache::new(ctx, precision, head_dim);
         let mut total_bytes = 0_usize;
         let word_embeddings =
             buffer::storage_read_f32(ctx, "nomic-word", weights.word_embeddings.as_slice());
@@ -838,7 +842,7 @@ impl GpuNomicModel {
                 &mut encoder,
                 "attn",
                 &bgs.attn,
-                [total_tokens, heads, 1],
+                varlen_attention_workgroups(self.kernels.use_fa2_d64, total_tokens, heads),
             );
             self.kernels
                 .matmul_bias

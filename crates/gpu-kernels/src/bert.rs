@@ -294,6 +294,34 @@ pub(crate) fn select_varlen_attention_shader(
     }
 }
 
+pub(crate) fn select_varlen_attention_shader_for(
+    ctx: &GpuContext,
+    precision: WeightPrecision,
+    head_dim: usize,
+) -> (wgpu::ShaderModuleDescriptor<'static>, bool) {
+    if precision == WeightPrecision::F16Auto && ctx.supports_shader_f16 {
+        match head_dim {
+            64 => return (wgpu::include_wgsl!("shaders/attention_fa2_d64.wgsl"), true),
+            32 => return (wgpu::include_wgsl!("shaders/attention_fa2_d32.wgsl"), true),
+            _ => {}
+        }
+    }
+    (select_varlen_attention_shader(ctx, precision), false)
+}
+
+pub(crate) fn varlen_attention_workgroups(
+    use_fa2_d64: bool,
+    total_tokens: u32,
+    num_heads: u32,
+) -> [u32; 3] {
+    let x = if use_fa2_d64 {
+        total_tokens.div_ceil(16)
+    } else {
+        total_tokens
+    };
+    [x, num_heads, 1]
+}
+
 pub(crate) fn concat_qkv_weights(
     w_q: &Tensor,
     w_k: &Tensor,
@@ -336,14 +364,16 @@ struct KernelCache {
     res_layer_norm: CompiledKernel,
     matmul_bias: CompiledKernel,
     attention: CompiledKernel,
+    use_fa2_d64: bool,
     gelu: CompiledKernel,
     pool_l2: CompiledKernel,
 }
 
 impl KernelCache {
-    fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
+    fn new(ctx: &GpuContext, precision: WeightPrecision, head_dim: usize) -> Self {
         let matmul_shader = select_matmul_shader(ctx, precision);
-        let attn_shader = select_varlen_attention_shader(ctx, precision);
+        let (attn_shader, use_fa2_d64) =
+            select_varlen_attention_shader_for(ctx, precision, head_dim);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
@@ -362,6 +392,7 @@ impl KernelCache {
             ),
             matmul_bias: CompiledKernel::new(ctx, "matmul-bias", matmul_shader),
             attention: CompiledKernel::new(ctx, "attention-varlen", attn_shader),
+            use_fa2_d64,
             gelu: CompiledKernel::new(ctx, "gelu", wgpu::include_wgsl!("shaders/gelu.wgsl")),
             pool_l2: CompiledKernel::new(
                 ctx,
@@ -705,7 +736,8 @@ impl GpuBertModel {
             .into());
         }
 
-        let kernels = KernelCache::new(ctx, precision);
+        let head_dim = weights.config.hidden_size / weights.config.num_attention_heads;
+        let kernels = KernelCache::new(ctx, precision, head_dim);
         let mut total_bytes = 0_usize;
 
         let word_embeddings =
@@ -1077,7 +1109,7 @@ impl GpuBertModel {
                 &mut encoder,
                 "attn",
                 &bgs.attn,
-                [total_tokens, heads, 1],
+                varlen_attention_workgroups(self.kernels.use_fa2_d64, total_tokens, heads),
             );
             self.kernels
                 .matmul_bias

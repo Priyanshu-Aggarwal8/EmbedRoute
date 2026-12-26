@@ -8,7 +8,8 @@ use embedroute_core::{
 
 use crate::bert::{
     LayerNormParams, MAX_WG_1D, MatmulParams, U32PairParams, WeightPrecision, concat_qkv_weights,
-    select_matmul_shader, select_varlen_attention_shader, upload_linear_and_bias,
+    select_matmul_shader, select_varlen_attention_shader_for, upload_linear_and_bias,
+    varlen_attention_workgroups,
 };
 use crate::kernels::attention::AttentionParams;
 use crate::modernbert::{GpuModernLayerWeights, RopeParams};
@@ -23,11 +24,14 @@ struct ShardKernels {
     matmul_bias: CompiledKernel,
     split_qkv_rope: CompiledKernel,
     attention_varlen: CompiledKernel,
+    use_fa2_d64: bool,
     swiglu: CompiledKernel,
 }
 
 impl ShardKernels {
-    fn new(ctx: &GpuContext, precision: WeightPrecision) -> Self {
+    fn new(ctx: &GpuContext, precision: WeightPrecision, head_dim: usize) -> Self {
+        let (attn_shader, use_fa2_d64) =
+            select_varlen_attention_shader_for(ctx, precision, head_dim);
         Self {
             embed_lookup: CompiledKernel::new(
                 ctx,
@@ -50,11 +54,8 @@ impl ShardKernels {
                 "pipe-split-rope",
                 wgpu::include_wgsl!("shaders/split_qkv_rope_varlen.wgsl"),
             ),
-            attention_varlen: CompiledKernel::new(
-                ctx,
-                "pipe-attn",
-                select_varlen_attention_shader(ctx, precision),
-            ),
+            attention_varlen: CompiledKernel::new(ctx, "pipe-attn", attn_shader),
+            use_fa2_d64,
             swiglu: CompiledKernel::new(
                 ctx,
                 "pipe-swiglu",
@@ -127,7 +128,8 @@ impl PipelineCausalDecoder {
             let is_first = idx == 0;
             let is_last = idx + 1 == active_shards;
 
-            let kernels = ShardKernels::new(ctx, precision);
+            let head_dim = weights.config.hidden_size / weights.config.num_attention_heads;
+            let kernels = ShardKernels::new(ctx, precision, head_dim);
             let h = weights.config.hidden_size;
             let (word_embeddings, zero_type_embeddings) = if is_first {
                 (
@@ -522,7 +524,7 @@ impl PipelineCausalDecoder {
                     &seq_idx_buf,
                     &attn_buf,
                 ],
-                [seq_len, heads, 1],
+                varlen_attention_workgroups(shard.kernels.use_fa2_d64, seq_len, heads),
             );
             shard.kernels.matmul_bias.encode(
                 ctx,
