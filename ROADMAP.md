@@ -45,6 +45,10 @@
   - GPU `DeviceLost`/readback timeout handling (`EMBEDROUTE_GPU_READBACK_TIMEOUT_MS`), bounded batcher/scheduler queues (`429`/`503`), panic isolation, auth/rate-limit/body-size hardening, canonical `EMBEDROUTE_MODELS_DIR` path containment, Prometheus GPU/queue gauges, and shared `doc_matrix` retrieval evaluation.
   - Fixed Windows DX12 `FXC /O3` miscompilation in `matmul_bias_q4_k.wgsl` (with permanent regression tests), added `BM=4, BN=64` 4× weight-reuse tiling + cooperative `V` tiling in `attention_hw_f16_varlen.wgsl`, and published full BEIR `SciFact`/`NFCorpus` (`MX450 Vulkan`) and Colab Tesla T4 `bge-base-en-v1.5` head-to-head results in `BENCHMARKS.md`.
   - Streaming `embed-batch` CLI (with UTF-8 BOM stripping), TEI drop-in aliases (`POST /embed`, `POST /rerank`), `POST /v1/decisions`, persistent ColBERT `EMRTIDX4` index, `EtcdSnapshotBackend` (`EMBEDROUTE_SNAPSHOT_ETCD_URL`) + `EMBEDROUTE_SNAPSHOT_S3_URL`, zero-dependency Python/TS clients (`examples/clients/`), updated Studio benchmarks UI, and `crates.io`/`docs.rs` `7.1.0` + multi-arch GHCR release.
+- **`v7.2.0` (FlashAttention-2 `d32`/`d64` Kernels, T4 Re-Capture & `Qwen2.5-0.5B` 2 GB Parity):**
+  - Added `attention_fa2_d64.wgsl` and `attention_fa2_d32.wgsl` (`37` `naga`-validated shaders) wired across BERT, Nomic, ModernBERT, Decoder, and Pipeline shards (`3.39×` faster isolated `d64` attention, `2.18×` faster E2E `bge-small` long prompts on MX450 Vulkan).
+  - Re-captured Colab Tesla T4 `BAAI/bge-base-en-v1.5` (`68b5b21`, `120 OK / 0 Err`): `f16_hw` long-prompt `14.5` → **`20.9 vec/s` (`+44.1%`)** and `q4_k` `BM=4, BN=64` **`216.7` / `7.5 vec/s` (`2.97×` / `2.21×`)**.
+  - Added `EMBEDROUTE_PRECISION` support to `real_qwen2_gqa_causal_decode_matches_cpu_golden` and verified `f16_packed`/`f16_hw` exact 4/4 greedy token parity on 2 GB MX450.
 
 ## Deferred & Future Enhancements (`v7.x` & Ecosystem)
 - **Automated `crates.io` Trusted Publishing (OIDC):** Enable Trusted Publishing on `crates.io` settings to switch from `.env.local` tokens to `.github/workflows/publish-crates.yml`.

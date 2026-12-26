@@ -18,31 +18,33 @@ Run `BERT`, `RoBERTa`, `Nomic`, and `ModernBERT` embeddings, semantic routing, a
 
 ---
 
-> **Project status:** `main` is at `7.0.0` (latest tagged release: `v7.0.0`). After a rapid initial buildout from `v0.1.0` to `v7.0.0`, the API is stabilizing on `v7.x` with focus on the core embedding and semantic routing path, cross-GPU captures, and head-to-head benchmarks against TEI, Infinity, and vLLM.
+> **Project status:** `main` is at `7.2.0` (latest tagged release: `v7.2.0`). `v7.2.0` adds FlashAttention-2 `d32`/`d64` WGSL kernels (`2.18×` long-prompt E2E on MX450 Vulkan, `+44.1%` long-prompt `f16_hw` and `2.97×`/`2.21×` `q4_k` on Tesla T4), unblocks `Qwen2.5-0.5B-Instruct` on 2 GB GPUs, and stabilizes the core embedding & semantic routing stack.
 
 ### Head-to-Head on Google Colab Tesla T4 (`BAAI/bge-small-en-v1.5` & `bge-base-en-v1.5`)
 
-Same checkpoint, same HTTP workload (`batch_size=8`, `requests=120`, `concurrency=8`, `POST /v1/embeddings`), run sequentially on one T4 (`15,360 MiB`, driver `580.82.07`). [Reproduce in Colab](examples/benchmarks/colab_t4_vs_backends.ipynb)
+Same checkpoint, same HTTP workload (`batch_size=8`, `requests=120`, `concurrency=8`, `POST /v1/embeddings`), run sequentially on a T4 (`15,360 MiB`, driver `580.82.07`). [Reproduce in Colab](examples/benchmarks/colab_t4_vs_backends.ipynb)
 
 | Model / Regime | Backend | Cold start | Throughput | p50 | p99 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `bge-small` (384d, short) | **EmbedRoute (`f16_hw`, Vulkan, zero CUDA)** | **`1.05 s`** | **`1,199.2 vec/s`** (`149.9 req/s`) | **`46.66 ms`** | **`87.19 ms`** |
 | `bge-small` (384d, short) | vLLM (`--runner pooling`, CUDA `fp16`) | `89.62 s` | `861.6 vec/s` (`107.7 req/s`) | `71.63 ms` | `105.45 ms` |
 | `bge-small` (384d, short) | Infinity (`v2 --url-prefix /v1`, CUDA) | `15.22 s` cached (`34.05 s` cold) | `461.9 vec/s` (`57.7 req/s`) | `128.14 ms` | `193.55 ms` |
-| `bge-base` (768d, short, `seq=512`) | **EmbedRoute (`f16_hw`, Vulkan)** | **`3.67 s`** | `433.2 vec/s` (`54.1 req/s`) | `143.72 ms` | `185.65 ms` |
+| `bge-base` (768d, short, `seq=512`) | **EmbedRoute (`f16_hw` FA2, Vulkan)** | **`3.10 s`** | `432.8 vec/s` (`54.1 req/s`) | `142.40 ms` | `180.23 ms` |
+| `bge-base` (768d, short, `seq=512`) | **EmbedRoute (`q4_k` `BM=4`, Vulkan)** | **`3.59 s`** | `216.7 vec/s` (`27.1 req/s`) | `292.28 ms` | `321.88 ms` |
 | `bge-base` (768d, short, `seq=512`) | Infinity (`v2 --url-prefix /v1`, CUDA) | `39.64 s` | `419.8 vec/s` (`52.5 req/s`) | `136.42 ms` | `200.72 ms` |
 | `bge-base` (768d, short, `seq=512`) | vLLM (`--runner pooling`, CUDA `fp16`) | `92.08 s` | **`569.1 vec/s`** (`71.1 req/s`) | **`109.77 ms`** | **`157.40 ms`** |
-| `bge-base` (768d, ~256–320 tok) | EmbedRoute (`f16_hw`, Vulkan) | **`3.67 s`** | `14.5 vec/s` (`1.8 req/s`) | `4,370.00 ms` | `4,683.44 ms` |
+| `bge-base` (768d, ~256–320 tok) | **EmbedRoute (`f16_hw` FA2, Vulkan)** | **`3.10 s`** | `20.9 vec/s` (`2.6 req/s`) | `3,057.17 ms` | `3,148.85 ms` |
+| `bge-base` (768d, ~256–320 tok) | **EmbedRoute (`q4_k` `BM=4`, Vulkan)** | **`3.59 s`** | `7.5 vec/s` (`0.9 req/s`) | `8,580.97 ms` | `8,749.14 ms` |
 | `bge-base` (768d, ~256–320 tok) | Infinity (`v2 --url-prefix /v1`, CUDA) | `39.64 s` | **`39.9 vec/s`** (`5.0 req/s`) | **`1,603.04 ms`** | **`1,648.26 ms`** |
 | `bge-base` (768d, ~256–320 tok) | vLLM (`--runner pooling`, CUDA `fp16`) | `92.08 s` | `26.7 vec/s` (`3.3 req/s`) | `2,459.22 ms` | `2,513.82 ms` |
 
-*On `bge-small`, EmbedRoute delivers `+39.2%` throughput, `34.9%` lower p50, and `85×` faster cold start than vLLM (CUDA); on `bge-base` short prompts it edges out Infinity with `10.8×–25×` faster cold start. On compute-bound `768`-dim long sequences (~256–320 tok), CUDA cuBLAS/FlashAttention leads by `1.84×–2.75×` (portable WGSL lacks cooperative-matrix Tensor Core MMA — tracked as our top kernel roadmap item). Full tables & caveats (TEI pending Docker host) in [BENCHMARKS.md §4](BENCHMARKS.md#4-head-to-head-external-backend-comparison-google-colab-tesla-t4).*
+*On `bge-small`, EmbedRoute delivers `+39.2%` throughput, `34.9%` lower p50, and `85×` faster cold start than vLLM (CUDA). On `bge-base` short prompts, `f16_hw` (`FA2 d64`) edges out Infinity with `12.8×–29.7×` faster cold start; on long prompts (~256–320 tok), `FA2 d64` lifted `f16_hw` by **`+44.1%`** (`14.5` → `20.9 vec/s`, narrowing the vLLM gap to `1.28×` and Infinity to `1.91×`), while `BM=4` tiling lifted `q4_k` by **`2.97×` short / `2.21×` long** (`73.0` → `216.7` / `3.4` → `7.5 vec/s`). Full tables & caveats (TEI pending Docker host) in [BENCHMARKS.md §4](BENCHMARKS.md#4-head-to-head-external-backend-comparison-google-colab-tesla-t4).*
 
 ## Why EmbedRoute?
 
 Serving small embedding models and intent routing in production usually pulls in multi-GB CUDA containers, C++ tokenizer FFI, and a separate routing service. EmbedRoute puts tokenization, quantized `wgpu` inference, L1/L1.5 caching, and IVF/BM25 route lookup into **one static Rust binary**.
 
-- **Any GPU, zero CUDA:** `wgpu` + `35` WGSL shaders validated by `naga` to SPIR-V, MSL, and HLSL (Vulkan, Metal, DX12, CPU Lavapipe).
+- **Any GPU, zero CUDA:** `wgpu` + `37` WGSL shaders validated by `naga` to SPIR-V, MSL, and HLSL (Vulkan, Metal, DX12, CPU Lavapipe).
 - **Zero C++ dependencies:** Pure-Rust `WordPiece`, `BPE`, and `Unigram` tokenizers plus SafeTensors and GGUF (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) loaders.
 - **Compact quantization:** `f32`, `f16` (packed), `f16_hw` (`SHADER_F16`), `i8` (`4x`), `i4` (`8x`), and native `q4_k`.
 - **Built-in durable semantic router:** L1 exact cache (`~6 µs`), L1.5 semantic cache, L2 flat cosine, spherical K-Means `IVF` (`EMRTIDX2`), hybrid BM25+dense (`EMRTIDX3`), and a CRC32-framed WAL with generation fencing.

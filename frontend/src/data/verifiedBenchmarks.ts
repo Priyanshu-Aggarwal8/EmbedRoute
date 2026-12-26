@@ -70,7 +70,7 @@ export interface VerifiedDeviceProfile {
 export const BENCHMARK_META = {
   commit: '71bcbc8',
   t4Commit: '3193d75',
-  release: 'v7.0.0',
+  release: 'v7.2.0',
   model: 'BAAI/bge-small-en-v1.5',
   dim: 384,
   cpu: 'Intel(R) Core(TM) 5 210H (8C / 12T)',
@@ -400,11 +400,11 @@ export interface HeadToHeadBgeBaseRow {
 }
 
 export const HEAD_TO_HEAD_T4_BGE_BASE: readonly HeadToHeadBgeBaseRow[] = [
-  { id: 'bb-er-f16_hw', backend: 'EmbedRoute (f16_hw, Vulkan)', coldS: 3.67, shortVecPerSec: 433.2, shortP50Ms: 143.72, longVecPerSec: 14.5, longP50Ms: 4370.0, isEmbedRoute: true },
-  { id: 'bb-er-i8', backend: 'EmbedRoute (i8_packed, Vulkan)', coldS: 3.13, shortVecPerSec: 343.4, shortP50Ms: 184.37, longVecPerSec: 10.3, longP50Ms: 6202.78, isEmbedRoute: true },
+  { id: 'bb-er-f16_hw', backend: 'EmbedRoute (f16_hw FA2, Vulkan)', coldS: 3.10, shortVecPerSec: 432.8, shortP50Ms: 142.40, longVecPerSec: 20.9, longP50Ms: 3057.17, isEmbedRoute: true },
+  { id: 'bb-er-i8', backend: 'EmbedRoute (i8_packed, Vulkan)', coldS: 2.57, shortVecPerSec: 342.5, shortP50Ms: 183.41, longVecPerSec: 10.3, longP50Ms: 6189.17, isEmbedRoute: true },
   { id: 'bb-er-f32', backend: 'EmbedRoute (f32, Vulkan)', coldS: 2.57, shortVecPerSec: 324.4, shortP50Ms: 194.01, longVecPerSec: 10.0, longP50Ms: 6364.78, isEmbedRoute: true },
   { id: 'bb-er-i4', backend: 'EmbedRoute (i4_packed, Vulkan)', coldS: 2.56, shortVecPerSec: 328.9, shortP50Ms: 192.10, longVecPerSec: 10.1, longP50Ms: 6329.43, isEmbedRoute: true },
-  { id: 'bb-er-q4k', backend: 'EmbedRoute (q4_k, Vulkan)', coldS: 4.18, shortVecPerSec: 73.0, shortP50Ms: 875.12, longVecPerSec: 3.4, longP50Ms: 18994.18, isEmbedRoute: true },
+  { id: 'bb-er-q4k', backend: 'EmbedRoute (q4_k BM=4, Vulkan)', coldS: 3.59, shortVecPerSec: 216.7, shortP50Ms: 292.28, longVecPerSec: 7.5, longP50Ms: 8580.97, isEmbedRoute: true },
   { id: 'bb-inf', backend: 'Infinity (CUDA/PyTorch)', coldS: 39.64, shortVecPerSec: 419.8, shortP50Ms: 136.42, longVecPerSec: 39.9, longP50Ms: 1603.04, isEmbedRoute: false },
   { id: 'bb-vllm', backend: 'vLLM (CUDA fp16)', coldS: 92.08, shortVecPerSec: 569.1, shortP50Ms: 109.77, longVecPerSec: 26.7, longP50Ms: 2459.22, isEmbedRoute: false },
 ];

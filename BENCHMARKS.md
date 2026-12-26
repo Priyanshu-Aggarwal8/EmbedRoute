@@ -640,9 +640,31 @@ Honest takeaways from the `768`-dim sweep:
 
 - **Cold start stays `10.8×–36×` faster:** `embedroute-f16_hw` starts in `3.67s` (`i4` in `2.56s`) vs `39.64s` for Infinity and `92.08s` for vLLM.
 - **Short-prompt regime (`bge-base`, `--prompt-repeat 1`):** `embedroute-f16_hw` (`433.2 vec/s`) still edges out Infinity (`419.8 vec/s`, lower p95/p99), while CUDA vLLM leads by `~31%` (`569.1 vec/s`).
-- **Compute-bound long-prompt regime (`bge-base`, `--prompt-repeat 20`):** Infinity (`39.9 vec/s`) and vLLM (`26.7 vec/s`) are `2.75×` and `1.84×` faster than `embedroute-f16_hw` (`14.5 vec/s`). Portable WGSL currently lacks Tensor Core MMA, and the `v7.1.0` `f16_hw` attention kernel was the dominant bottleneck (`64%` of wall time at `seq=512`). See §4.3 for the FlashAttention-2 `d32`/`d64` follow-up (`MX450 Vulkan`).
+- **Compute-bound long-prompt regime (`bge-base`, `--prompt-repeat 20`):** On `0b81f7d`, Infinity (`39.9 vec/s`) and vLLM (`26.7 vec/s`) were `2.75×` and `1.84×` faster than `embedroute-f16_hw` (`14.5 vec/s`). Re-running on `68b5b21` (`v7.2.0`, §4.3) with `attention_fa2_d64.wgsl` + `BM=4, BN=64` `matmul_bias_q4_k.wgsl` lifted `f16_hw` long-prompt throughput by **`+44.1%` (`20.9 vec/s`)** and `q4_k` by **`2.97×` short / `2.21×` long** (`216.7` / `7.5 vec/s`).
 
-### 4.3 FlashAttention-2 `d32`/`d64` Long-Prompt Optimization (`MX450 Vulkan`, post-`v7.1.0`)
+### 4.3 Follow-Up Tesla T4 Capture: `FA2 d64` & `BM=4` `Q4_K` (`main` @ `68b5b21`, `v7.2.0`)
+
+Re-captured on a fresh Google Colab `Tesla T4` (`15,360 MiB`, driver `580.82.07`, CUDA `13.0`, Vulkan API `1.4.312`) using the exact same `§4.2` config (`models/bge-base-en-v1.5`, `hidden_size: 768`, `num_hidden_layers: 12`, `EMBEDROUTE_MAX_SEQ_LEN=512`, `BATCH_SIZE=8`, `REQUESTS=120`, `CONCURRENCY=8`, all runs `120 OK / 0 Err`, zero warnings or CPU fallbacks). `embedroute-i8` served as an unchanged control (`342.5`/`10.3 vec/s` vs `343.4`/`10.3 vec/s` in `§4.2`, confirming apples-to-apples parity across sessions).
+
+#### Short prompts (`--prompt-repeat 1`)
+
+| Backend | Cold start (s) | OK | Err | req/s | vec/s | p50 (ms) | p95 (ms) | p99 (ms) | vs `§4.2` (`0b81f7d`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `embedroute-f16_hw` (Vulkan, `FA2 d64`) | **3.10** | 120 | 0 | **54.1** | **432.8** | **142.40** | **161.04** | **180.23** | parity (`-5.4 ms` p99, `-0.57 s` cold) |
+| `embedroute-i8` (Vulkan, control) | **2.57** | 120 | 0 | 42.8 | 342.5 | 183.41 | 187.56 | 227.77 | parity (`343.4` in `§4.2`) |
+| `embedroute-q4_k` (Vulkan, `BM=4, BN=64`) | **3.59** | 120 | 0 | 27.1 | **216.7** | **292.28** | **299.81** | **321.88** | **`2.97×`** (`73.0` → `216.7 vec/s`) |
+
+#### Long prompts (`--prompt-repeat 20`, ~256–320 tokens)
+
+| Backend | Cold start (s) | OK | Err | req/s | vec/s | p50 (ms) | p95 (ms) | p99 (ms) | vs `§4.2` (`0b81f7d`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `embedroute-f16_hw` (Vulkan, `FA2 d64`) | **3.10** | 120 | 0 | **2.6** | **20.9** | **3,057.17** | **3,133.93** | **3,148.85** | **`1.44×`** (`14.5` → `20.9 vec/s`, `-1,313 ms` p50) |
+| `embedroute-i8` (Vulkan, control) | **2.57** | 120 | 0 | 1.3 | 10.3 | 6,189.17 | 6,326.14 | 6,337.39 | exact control (`10.3` in `§4.2`) |
+| `embedroute-q4_k` (Vulkan, `BM=4, BN=64`) | **3.59** | 120 | 0 | 0.9 | **7.5** | **8,580.97** | **8,745.24** | **8,749.14** | **`2.21×`** (`3.4` → `7.5 vec/s`) |
+
+Compared against the `§4.2` same-T4 CUDA baselines: `embedroute-f16_hw` narrows the long-prompt gap to **`1.28×` vs `vllm-embed`** (`20.9` vs `26.7 vec/s`, **`29.7×` faster cold start**) and **`1.91×` vs `infinity`** (`20.9` vs `39.9 vec/s`, **`12.8×` faster cold start** while beating Infinity on short prompts `432.8` vs `419.8 vec/s`).
+
+### 4.4 FlashAttention-2 `d32`/`d64` Long-Prompt Optimization (`MX450 Vulkan`, `v7.2.0`)
 
 Profiling `bge-small-en-v1.5` (`bs=8, seq=512`, `m=4096`, `12` layers) on `NVIDIA GeForce MX450 (Vulkan)` isolated `attention_hw_f16_varlen.wgsl` at `869.88 ms` (`64.4%` of total) vs `271.07 ms` for `matmul_bias_hw_f16.wgsl` (`4×HH + HI + IH`). Adding `16×32` FlashAttention-2 WGSL kernels (`attention_fa2_d64.wgsl` & `attention_fa2_d32.wgsl`, `16×` K/V reuse, register `vec4<f32>`/`vec2<f32>` output accumulators, 4-barrier row reductions):
 
@@ -658,9 +680,9 @@ Profiling `bge-small-en-v1.5` (`bs=8, seq=512`, `m=4096`, `12` layers) on `NVIDI
 | `long260_bs16` (`464` tok/seq, `bs=16`) | `2,321.6 ms` (`6.9`) | **`1,087.8 ms` (`14.7`)** | **`2.13×`** |
 | `long450_bs8` (`512` tok/seq, `bs=8`) | `1,377.3 ms` (`5.8`) | **`631.9 ms` (`12.7`)** | **`2.18×`** |
 
-*(Parity improved vs CPU golden: `bge-small` `f16_hw` `cos = 0.9999993` / `max_abs_diff = 5.81e-4`; `nomic-embed-text-v1.5` `f16_hw` `cos = 0.9999980` / `max_abs_diff = 2.28e-4`. Tesla T4 `bge-base` re-capture pending next Colab run.)*
+*(Parity improved vs CPU golden: `bge-small` `f16_hw` `cos = 0.9999993` / `max_abs_diff = 5.81e-4`; `nomic-embed-text-v1.5` `f16_hw` `cos = 0.9999980` / `max_abs_diff = 2.28e-4`.)*
 
-### 4.4 Real `Qwen2.5-0.5B-Instruct` Parity on 2 GB `MX450` (Vulkan, `--release`)
+### 4.5 Real `Qwen2.5-0.5B-Instruct` Parity on 2 GB `MX450` (Vulkan, `--release`)
 
 `real_qwen2_gqa_causal_decode_matches_cpu_golden` now honors `EMBEDROUTE_PRECISION` (defaulting to `F32`, which OOMs at layer 10 on 2 GB VRAM). Measured on `NVIDIA GeForce MX450 (Vulkan)` against prompt `"The capital of France is"` (`151,936`-vocab logits, `24` GQA layers, `head_dim=64`, `FA2 d64` active for `f16_hw`):
 
